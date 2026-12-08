@@ -393,14 +393,71 @@ function wellKnownX402(env: Env) {
   };
 }
 
+function renderOgSvg(env: Env): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07080b"/>
+      <stop offset="55%" stop-color="#0e1420"/>
+      <stop offset="100%" stop-color="#07120e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#52ffa8"/>
+      <stop offset="55%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#6ea8fe"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect x="28" y="28" width="1144" height="574" rx="22" fill="#0d1118" stroke="#222836" stroke-width="2"/>
+  <rect x="28" y="28" width="1144" height="6" rx="3" fill="url(#accent)"/>
+  <rect x="72" y="78" width="520" height="36" rx="18" fill="#0b1a14" stroke="#52ffa8" stroke-width="1.5"/>
+  <text x="94" y="102" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">HOLOSOL · x402 v2 · SOLANA + 5 EVM CHAINS + E8 ARCHIVE</text>
+  <text x="72" y="198" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="60" font-weight="800">holosol.xyz</text>
+  <text x="72" y="254" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="24">1,499.6 RPS live mainnet (0.46ms p50 · 0 err · +6 slots ahead) + 1-click bare metal</text>
+  <rect x="72" y="294" width="330" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
+  <text x="96" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">HELIUS $49/MO (5.74K REQS)</text>
+  <text x="96" y="378" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="38" font-weight="800">$0.14 x402</text>
+  <text x="96" y="406" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">341x cheaper · zero subscription</text>
+  <rect x="424" y="294" width="340" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
+  <text x="448" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">MULTI-CHAIN EVM + E8 ARCHIVE</text>
+  <text x="448" y="374" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="26" font-weight="700">base · eth · arb · hyper · elysium</text>
+  <text x="448" y="406" fill="#6ea8fe" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">exec_us + resp_bytes · 16.48x E8</text>
+  <rect x="786" y="294" width="342" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
+  <text x="810" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">3 NATIVE x402 v2 RAILS</text>
+  <text x="810" y="374" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="26" font-weight="700">NOFLOWERS · USDC · SOL</text>
+  <text x="810" y="406" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">CA: ${env.NOFLOWERS_CA.slice(0, 14)}...${env.NOFLOWERS_CA.slice(-6)}</text>
+  <rect x="72" y="458" width="1056" height="96" rx="14" fill="#091314" stroke="#1f3b36" stroke-width="1.5"/>
+  <text x="98" y="498" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="20" font-weight="700">ECOSYSTEM: holosol.xyz  &lt;-&gt;  noflowers.fyi  &lt;-&gt;  torosol.fun</text>
+  <text x="98" y="532" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16">POST https://rpc.holosol.xyz/ · /.well-known/x402.json · github.com/staccDOTsol/holosol-iaas</text>
+</svg>`;
+}
+
 function renderHtml(env: Env): string {
+  const ogTitle = "Holosol — Zero-Signup Solana & 5-Chain EVM Bare-Metal x402 RPC + E8 Archive";
+  const ogDesc =
+    "Live Solana Mainnet x402 RPC (1,499.6 RPS, 0.46ms p50, 0 errors, +6 slots ahead of public RPC) + 5 EVM chains (Base, Ethereum, Arbitrum, HyperEVM, Elysium), 16.48x Reth E8 archive, and 1-click Cherry bare metal. Pay in NOFLOWERS (noflowers.fyi), USDC, or SOL.";
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Holosol — x402 v2 Solana &amp; Multi-Chain EVM RPC + Reth E8 Archive</title>
-<meta name="description" content="Open x402 v2 Solana + Multi-Chain EVM RPC (Base, Ethereum, Arbitrum, HyperEVM, Elysium), WebSockets, Agave v5 scan indexer, Reth ExEx E8 holographic archive, and 1-click Cherry bare metal. Pay in Solana USDC, SOL, or NOFLOWERS (Elysium 99901)." />
+<meta name="description" content="${ogDesc}" />
+<link rel="canonical" href="https://holosol.xyz/" />
+<link rel="icon" type="image/svg+xml" href="/og.svg" />
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="Holosol" />
+<meta property="og:title" content="${ogTitle}" />
+<meta property="og:description" content="${ogDesc}" />
+<meta property="og:url" content="https://holosol.xyz/" />
+<meta property="og:image" content="https://holosol.xyz/og.svg" />
+<meta property="og:image:type" content="image/svg+xml" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="${ogTitle}" />
+<meta name="twitter:description" content="${ogDesc}" />
+<meta name="twitter:image" content="https://holosol.xyz/og.svg" />
 <style>
   :root { --bg:#07080b; --card:#10131a; --line:#222836; --fg:#e8edf7; --mut:#8b95ab; --acc:#52ffa8; --acc2:#6ea8fe; --warn:#ffd166; }
   * { box-sizing:border-box; }
@@ -418,7 +475,7 @@ function renderHtml(env: Env): string {
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--acc); margin-right:6px; vertical-align:middle; box-shadow:0 0 8px var(--acc); }
   .dot.warn { background:var(--warn); box-shadow:0 0 8px var(--warn); }
   .dot.bad { background:#ff6b6b; box-shadow:0 0 8px #ff6b6b; }
-  .kpi .sub { font-size:11px; color:var(--mut); margin-top:3px; }
+  .kpi .sub { font-size:10.5px; line-height:1.35; letter-spacing:-0.01em; color:var(--mut); margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .plane-strip { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 14px; font-size:12px; color:var(--mut); }
   .plane-chip { background:#0b0d13; border:1px solid var(--line); border-radius:6px; padding:4px 9px; }
   .plane-chip b { color:var(--fg); }
@@ -446,6 +503,18 @@ function renderHtml(env: Env): string {
   .fill-util { height:100%; background:#0066b3; min-width:3px; }
   .slider-box { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
   input[type=range] { width:100%; accent-color:var(--acc); }
+  .eco-banner { background:linear-gradient(135deg,#0c1614 0%,#101522 100%); border:1px solid #1e3f35; border-radius:12px; padding:14px 16px; margin:18px 0 6px; display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; align-items:center; }
+  .eco-banner-copy { flex:1 1 420px; font-size:13px; color:#c8d3e6; }
+  .eco-banner-copy b { color:var(--acc); }
+  .eco-links { display:flex; flex-wrap:wrap; gap:8px; }
+  .eco-pill { display:inline-block; padding:6px 10px; border-radius:7px; border:1px solid var(--line); background:#090c12; color:var(--fg); font-size:12px; font-weight:600; }
+  .eco-pill:hover { border-color:var(--acc); color:var(--acc); text-decoration:none; }
+  .eco-pill.hi-pill { border-color:#265f4b; color:var(--acc); background:#091813; }
+  .eco-footer-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; margin:14px 0 18px; }
+  .eco-foot-card { display:block; background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; color:var(--fg); }
+  .eco-foot-card:hover { border-color:var(--acc); text-decoration:none; }
+  .eco-foot-card .t { color:var(--acc); font-weight:700; font-size:12.5px; display:block; margin-bottom:3px; }
+  .eco-foot-card .d { color:var(--mut); font-size:11.5px; line-height:1.4; }
   footer { margin-top:48px; padding-top:20px; border-top:1px solid var(--line); color:var(--mut); font-size:12px; }
 </style>
 </head>
@@ -453,12 +522,25 @@ function renderHtml(env: Env): string {
 <div class="wrap">
   <span class="badge">HOLOSOL · x402 v2 · SOLANA MAINNET + MULTI-CHAIN EVM + E8 ARCHIVE</span>
   <h1>holosol.xyz — zero-signup Solana &amp; EVM RPC + 1-click bare metal</h1>
-  <p>Built on <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> (live mainnet + RPC proven in 32–64 GiB RAM, -81.4% gossip TX, 0.26 ms getSlot / 0.31 ms getAccountInfo) and <code>holo-evm-archive</code> (Reth ExEx E8 holographic storage-diff archive). No accounts. No API dashboards. No forgotten Helius or Alchemy invoices.</p>
+  <p>Built on <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> (live on Solana Mainnet at <b>1,499.6 RPS</b> sustained, <b>0.46 ms p50 / 1.09 ms p95 / 3.44 ms p99</b>, 0 errors across 11,456 reqs, <b>+6 slots ahead</b> of public RPC, 0.53 ms <code>getSlot</code>, 4.09 ms Plane-2 <code>getTokenAccountsByOwner</code>) and <code>holo-evm-archive</code> (Reth ExEx E8 archive: <b>16.48&times;</b> vs raw, <b>-67.04%</b> vs plain LZ4). No accounts. No API dashboards. No forgotten Helius or Alchemy invoices.</p>
   <div>
     <a class="btn" href="/.well-known/x402.json">/.well-known/x402.json</a>
     <a class="btn sec" href="/api/fleet-stats">/api/fleet-stats</a>
-    <a class="btn sec" href="${env.REPO_IAAS}">GitHub: holosol-iaas</a>
-    <a class="btn sec" href="https://noflowers.fyi">NOFLOWERS (noflowers.fyi)</a>
+    <a class="btn sec" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">NOFLOWERS (noflowers.fyi) &#8599;</a>
+    <a class="btn sec" href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun &#8599;</a>
+    <a class="btn sec" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">GitHub: holosol-iaas &#8599;</a>
+  </div>
+
+  <div class="eco-banner">
+    <div class="eco-banner-copy">
+      <b>LIVE ECOSYSTEM UTILITY:</b> Get <code>NOFLOWERS</code> (<code>${env.NOFLOWERS_CA.slice(0, 10)}...${env.NOFLOWERS_CA.slice(-6)}</code> on Elysium 99901 / Montra Markets) at <a href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi</a> to pay directly for zero-subscription Solana + 5-chain EVM RPC &amp; 1-click bare metal. Live production dApp rescued from Helius $49/mo outage: <a href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun</a>.
+    </div>
+    <div class="eco-links">
+      <a class="eco-pill hi-pill" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi &#8599;</a>
+      <a class="eco-pill" href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun &#8599;</a>
+      <a class="eco-pill" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">holosol-iaas &#8599;</a>
+      <a class="eco-pill" href="${env.REPO_AGAVE}" target="_blank" rel="noopener noreferrer">agave &#8599;</a>
+    </div>
   </div>
 
   <h2>1. Live Fleetwide Usage &amp; Financials</h2>
@@ -487,7 +569,7 @@ function renderHtml(env: Env): string {
       <div class="kpi">
         <div class="lbl">Credits Spent</div>
         <div class="val" id="fl-credits">&mdash;</div>
-        <div class="sub" id="fl-credits-sub">&mdash; remaining · &mdash; tips</div>
+        <div class="sub" id="fl-credits-sub">&mdash; rem · &mdash; tips</div>
       </div>
     </div>
 
@@ -495,12 +577,12 @@ function renderHtml(env: Env): string {
       <div class="kpi">
         <div class="lbl">Implied Revenue (Live)</div>
         <div class="val hi" id="fl-rev">&mdash;</div>
-        <div class="sub" id="fl-rev-sub">USDC: &mdash; · SOL: &mdash; · NOFLOWERS: &mdash;</div>
+        <div class="sub" id="fl-rev-sub">USDC &mdash; · SOL &mdash; · NF &mdash;</div>
       </div>
       <div class="kpi">
         <div class="lbl">Cherry Hardware Burn</div>
         <div class="val" style="color:var(--warn);" id="fl-burn">&mdash;</div>
-        <div class="sub" id="fl-burn-sub">&mdash; /hr USD · &mdash; /day EUR</div>
+        <div class="sub" id="fl-burn-sub">&mdash;/hr · &mdash;/day</div>
       </div>
       <div class="kpi">
         <div class="lbl">Net Run Rate</div>
@@ -535,6 +617,22 @@ function renderHtml(env: Env): string {
   <script>
     (function(){
       function fmtInt(n){ return Number(n || 0).toLocaleString(); }
+      function fmtCompact(n){
+        var v = Number(n || 0);
+        var abs = Math.abs(v);
+        var sign = v < 0 ? "-" : "";
+        if (abs >= 1e9) return sign + (abs / 1e9).toFixed(1).replace(/\\.0$/, "") + "B";
+        if (abs >= 1e6) return sign + (abs / 1e6).toFixed(1).replace(/\\.0$/, "") + "M";
+        if (abs >= 1e3) return sign + (abs / 1e3).toFixed(1).replace(/\\.0$/, "") + "k";
+        return Math.round(v).toLocaleString();
+      }
+      function fmtSolCompact(lamports){
+        var sol = Number(lamports || 0) / 1e9;
+        if (sol === 0) return "0";
+        if (sol < 0.01) return sol.toFixed(4);
+        if (sol < 100) return sol.toFixed(2).replace(/\\.?0+$/, "");
+        return fmtCompact(sol);
+      }
       function fmtUsd(n, d){
         var v = Number(n || 0);
         var abs = Math.abs(v);
@@ -544,12 +642,19 @@ function renderHtml(env: Env): string {
       function fmtWeiShort(s){
         var str = String(s || "0");
         if (str === "0") return "0";
-        if (str.length <= 18) return "0." + str.padStart(18, "0").slice(0, 4);
-        var whole = str.slice(0, str.length - 18);
-        var frac = str.slice(str.length - 18, str.length - 16);
-        return Number(whole).toLocaleString() + "." + frac;
+        if (str.length <= 18) return "0." + str.padStart(18, "0").slice(0, 4).replace(/0+$/, "");
+        var whole = Number(str.slice(0, str.length - 18));
+        if (whole >= 1000) return fmtCompact(whole);
+        var frac = str.slice(str.length - 18, str.length - 16).replace(/0+$/, "");
+        return whole.toLocaleString() + (frac ? "." + frac : "");
       }
-      function setTxt(id, val){ var el = document.getElementById(id); if (el) el.textContent = val; }
+      function setTxt(id, val, title){
+        var el = document.getElementById(id);
+        if (el) {
+          el.textContent = val;
+          if (title != null) el.title = title;
+        }
+      }
       function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 
       async function loadFleetStats(){
@@ -573,13 +678,26 @@ function renderHtml(env: Env): string {
           setTxt("fl-cache", Number(u.cacheHitRatePct || 0).toFixed(2) + "%");
           setTxt("fl-cache-sub", fmtInt(u.totalCacheHits) + " cache hits");
           setTxt("fl-credits", fmtInt(u.totalCreditsSpent));
-          setTxt("fl-credits-sub", fmtInt(u.totalCreditsRemaining) + " rem · " + fmtInt(f.tipCreditsMinted) + " tip cr");
+          setTxt(
+            "fl-credits-sub",
+            fmtCompact(u.totalCreditsRemaining) + " rem · " + fmtCompact(f.tipCreditsMinted) + " tip cr",
+            fmtInt(u.totalCreditsRemaining) + " credits remaining · " + fmtInt(f.tipCreditsMinted) + " tip credits minted"
+          );
 
           setTxt("fl-rev", fmtUsd(f.impliedRevenueUsd));
-          var solVal = (Number(f.solSettledLamports || 0) / 1e9);
-          setTxt("fl-rev-sub", "USDC " + fmtUsd(f.usdcSettledUsd) + " · SOL " + solVal.toFixed(4) + " · NF " + fmtWeiShort(f.noflowersSettledWei));
+          var solFull = (Number(f.solSettledLamports || 0) / 1e9).toFixed(4);
+          var nfShort = fmtWeiShort(f.noflowersSettledWei);
+          setTxt(
+            "fl-rev-sub",
+            "USDC " + fmtUsd(f.usdcSettledUsd) + " · SOL " + fmtSolCompact(f.solSettledLamports) + " · NF " + nfShort,
+            "USDC " + fmtUsd(f.usdcSettledUsd) + " · SOL " + solFull + " · NOFLOWERS " + nfShort
+          );
           setTxt("fl-burn", "€" + Number(f.fleetHourlyBurnEur || 0).toFixed(3) + "/hr");
-          setTxt("fl-burn-sub", fmtUsd(f.fleetHourlyBurnUsd) + "/hr (@" + (f.eurToUsd || 1.08) + ") · €" + Number(f.fleetDailyBurnEur || 0).toFixed(2) + "/day");
+          setTxt(
+            "fl-burn-sub",
+            fmtUsd(f.fleetHourlyBurnUsd) + "/hr · €" + Number(f.fleetDailyBurnEur || 0).toFixed(2) + "/day",
+            fmtUsd(f.fleetHourlyBurnUsd) + "/hr (@" + (f.eurToUsd || 1.08) + " EUR/USD) · €" + Number(f.fleetDailyBurnEur || 0).toFixed(2) + "/day"
+          );
 
           var netEl = document.getElementById("fl-net");
           if (netEl) {
@@ -728,7 +846,7 @@ function renderHtml(env: Env): string {
       <div class="card" style="background:#0b0d13;">
         <b>Reth ExEx + E8 Holographic Archive</b>
         <p style="margin-bottom:6px;"><code>holo-evm-archive</code> ingests Reth Execution Extension (ExEx) block headers, txs, receipts &amp; <code>(address, slot_key)</code> storage diffs via E8 neighbor-delta + parity + LZ4 encoding.</p>
-        <p style="margin-bottom:0;"><span class="pill">Self-Healing</span> single-byte bit-flip recovery + <span class="hi">19–24% smaller than plain zstd</span> on repeated ERC-20 balance/reserve diffs with historical <code>eth_getStorageAt</code> reconstruction.</p>
+        <p style="margin-bottom:0;"><span class="pill">Self-Healing</span> GF(256) single-byte recovery · <span class="hi">16.48&times; vs raw (-67.04% vs LZ4)</span> full sealed volumes &amp; <span class="hi">30.28&times; (-81.91% vs LZ4)</span> on ERC-20/AMM storage diffs with historical <code>eth_getStorageAt</code>.</p>
       </div>
     </div>
   </div>
@@ -768,7 +886,32 @@ curl -i https://rpc.holosol.xyz/evm/base \\
 # -&gt; HTTP 402 + PAYMENT-REQUIRED (base64) + extensions.agentGuide (full E2E instructions)</pre>
 
   <footer>
-    Holosol IaaS · <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> · <a href="${env.REPO_IAAS}">staccDOTsol/holosol-iaas</a> · NOFLOWERS CA: <code>${env.NOFLOWERS_CA}</code> (Elysium 99901 — experimental ERC-20, no financial or yield guarantees).
+    <div style="color:var(--fg);font-weight:700;text-transform:uppercase;letter-spacing:0.06em;font-size:11.5px;">Bidirectional Ecosystem &amp; Open-Source Stack (to &harr; from)</div>
+    <div class="eco-footer-grid">
+      <a class="eco-foot-card" href="https://holosol.xyz">
+        <span class="t">holosol.xyz</span>
+        <span class="d">Zero-signup bare-metal Solana + 5-chain EVM x402 RPC, E8 archive &amp; 1-click Cherry servers.</span>
+      </a>
+      <a class="eco-foot-card" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">
+        <span class="t">noflowers.fyi &#8599;</span>
+        <span class="d">Get NOFLOWERS on Elysium 99901 / Montra Markets — Day-1 x402 payment rail for Holosol RPC &amp; metal.</span>
+      </a>
+      <a class="eco-foot-card" href="https://torosol.fun" target="_blank" rel="noopener noreferrer">
+        <span class="t">torosol.fun &#8599;</span>
+        <span class="d">Live Solana dApp rescued from $49/mo Helius Dev outage via Holosol x402 + 80/20 swap tip piggybacks.</span>
+      </a>
+      <a class="eco-foot-card" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">
+        <span class="t">staccDOTsol/holosol-iaas &#8599;</span>
+        <span class="d">Open-source x402 gateway, Fjall scan indexer, Reth ExEx E8 archive &amp; TypeScript SDK.</span>
+      </a>
+      <a class="eco-foot-card" href="${env.REPO_AGAVE}" target="_blank" rel="noopener noreferrer">
+        <span class="t">staccDOTsol/agave &#8599;</span>
+        <span class="d">Holosol Agave validator fork (32–64 GiB RAM, -81.4% gossip TX, E8-LZ4 archive).</span>
+      </a>
+    </div>
+    <div>
+      Holosol IaaS · <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> · <a href="${env.REPO_IAAS}">staccDOTsol/holosol-iaas</a> · <a href="https://noflowers.fyi">noflowers.fyi</a> · <a href="https://torosol.fun">torosol.fun</a> · NOFLOWERS CA: <code>${env.NOFLOWERS_CA}</code> (Elysium 99901 — experimental ERC-20, no financial or yield guarantees).
+    </div>
   </footer>
 </div>
 </body>
@@ -794,6 +937,14 @@ export default {
           "content-type": "application/json; charset=utf-8",
           "access-control-allow-origin": "*",
           "cache-control": "no-store, max-age=0",
+        },
+      });
+    }
+    if (url.pathname === "/og.svg") {
+      return new Response(renderOgSvg(env), {
+        headers: {
+          "content-type": "image/svg+xml; charset=utf-8",
+          "cache-control": "public, max-age=3600",
         },
       });
     }
