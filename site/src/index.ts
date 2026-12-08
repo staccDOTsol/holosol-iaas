@@ -484,7 +484,7 @@ function renderHtml(env: Env): string {
   a { color:var(--acc2); text-decoration:none; }
   a:hover { text-decoration:underline; }
   .badge { display:inline-block; padding:3px 9px; border:1px solid var(--acc); color:var(--acc); border-radius:999px; font-size:12px; margin-bottom:14px; }
-  .pill { display:inline-block; padding:2px 7px; border:1px solid var(--line); background:#0b0d13; color:var(--acc); border-radius:5px; font-size:11px; }
+  .pill { display:inline-block; padding:2px 6px; border:1px solid var(--line); background:#0b0d13; color:var(--acc); border-radius:5px; font-size:11px; white-space:nowrap; }
   .pill.warn { color:var(--warn); border-color:#4d3f1a; }
   .pill.bad { color:#ff6b6b; border-color:#4a1d1d; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--acc); margin-right:6px; vertical-align:middle; box-shadow:0 0 8px var(--acc); }
@@ -495,19 +495,23 @@ function renderHtml(env: Env): string {
   .plane-chip { background:#0b0d13; border:1px solid var(--line); border-radius:6px; padding:4px 9px; }
   .plane-chip b { color:var(--fg); }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin:18px 0; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; min-width:0; overflow-wrap:anywhere; }
   .card b { color:var(--fg); display:block; margin-bottom:6px; }
+  .card code, p code { font-size:11.5px; overflow-wrap:anywhere; word-break:break-word; }
+  .addr-code { font-size:11px; overflow-wrap:anywhere; word-break:break-all; background:#0b0d13; padding:1px 5px; border-radius:4px; border:1px solid var(--line); color:#d8e6ff; }
   pre { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:14px; overflow-x:auto; color:#d8e6ff; font-size:13px; }
   table { width:100%; border-collapse:collapse; margin:12px 0; font-size:13px; }
   th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); }
   th { color:var(--mut); font-weight:600; }
+  .fleet-table { font-size:12px; margin:8px 0 4px; }
+  .fleet-table th, .fleet-table td { padding:8px 6px; white-space:nowrap; }
   .hi { color:var(--acc); font-weight:700; }
   .btn { display:inline-block; background:var(--acc); color:#05130c; font-weight:700; padding:9px 14px; border-radius:7px; margin-right:8px; margin-top:6px; cursor:pointer; border:0; font-family:inherit; }
   .btn.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
   .viz { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin:18px 0; }
   .viz-top { display:flex; flex-wrap:wrap; gap:14px; justify-content:space-between; align-items:baseline; margin-bottom:14px; }
   .kpi-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin:14px 0 18px; }
-  .kpi { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .kpi { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; min-width:0; }
   .kpi .lbl { font-size:11px; color:var(--mut); text-transform:uppercase; }
   .kpi .val { font-size:20px; font-weight:700; margin-top:2px; }
   .bar-row { margin:11px 0; }
@@ -618,9 +622,9 @@ function renderHtml(env: Env): string {
     </div>
 
     <div style="overflow-x:auto;">
-    <table style="margin-bottom:4px;">
+    <table class="fleet-table">
       <thead>
-        <tr><th>Node</th><th>Region</th><th>Gateway</th><th>Leaf / Slot</th><th>Reqs / Unpaid 402s</th><th>Paid</th><th>Latency</th><th>Cherry Burn</th></tr>
+        <tr><th>Node</th><th>Region</th><th>GW</th><th>Leaf / Slot</th><th>Reqs / 402s</th><th>Paid</th><th>Latency</th><th>Burn</th></tr>
       </thead>
       <tbody id="fl-nodes">
         <tr><td colspan="8" style="color:var(--mut);">Querying live bare-metal nodes…</td></tr>
@@ -749,7 +753,7 @@ function renderHtml(env: Env): string {
                 : (n.healthy ? '<span class="pill warn">SYNCING' + (n.slot > 0 ? ' #' + fmtInt(n.slot) : '') + '</span>' : '<span class="pill bad">OFFLINE</span>');
               var leafLat = Number(n.rttMs || 0) > 0 ? (fmtInt(n.rttMs) + 'ms leaf') : '&lt;1ms leaf';
               var lat = n.healthy
-                ? (fmtInt(n.gatewayRttMs) + 'ms edge · ' + (n.leafHealthy ? leafLat : '<span style="color:var(--mut);">syncing</span>'))
+                ? (fmtInt(n.gatewayRttMs) + 'ms · ' + (n.leafHealthy ? leafLat : '<span style="color:var(--mut);">syncing</span>'))
                 : '<span style="color:#ff6b6b;">offline</span>';
               var paidCount = Number(n.x402Settlements || 0);
               var paidUsd = Number(n.settledUsd || 0);
@@ -762,9 +766,9 @@ function renderHtml(env: Env): string {
                 '<td>' + gwPill + '</td>' +
                 '<td>' + leafPill + '</td>' +
                 '<td>' + fmtInt(n.httpRequests) + ' / ' + fmtInt(n.x402Challenges) + '</td>' +
-                '<td style="white-space:nowrap;">' + paidHtml + '</td>' +
-                '<td style="white-space:nowrap;">' + lat + '</td>' +
-                '<td style="white-space:nowrap;">€' + Number(n.hourlyBurnEur || 0).toFixed(3) + '/hr</td>' +
+                '<td>' + paidHtml + '</td>' +
+                '<td>' + lat + '</td>' +
+                '<td>€' + Number(n.hourlyBurnEur || 0).toFixed(3) + '/hr</td>' +
               '</tr>';
             }).join("");
           }
@@ -782,7 +786,7 @@ function renderHtml(env: Env): string {
   <h2>2. Drop-in dApp Delegation (Zero Helius Bill)</h2>
   <pre>&lt;!-- 1. Point any Solana SDK at https://rpc.holosol.xyz/?app=yourapp.xyz --&gt;
 &lt;script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"&gt;&lt;/script&gt;</pre>
-  <p>Or append a <b>50,000-lamport (~$0.007) piggyback tip</b> on user swaps to <code>${env.TREASURY_SOL}</code>: <b>80%</b> auto-credits the signer's portable wallet session (0 extra popups) and <b>20%</b> funds your <code>?app=</code> anonymous visitor pool.</p>
+  <p>Or append a <b>50,000-lamport (~$0.007) piggyback tip</b> on user swaps to <code class="addr-code">${env.TREASURY_SOL}</code>: <b>80%</b> auto-credits the signer's portable wallet session (0 extra popups) and <b>20%</b> funds your <code>?app=</code> anonymous visitor pool.</p>
 
   <h2>3. Three Native x402 v2 Rails (Zero New Solana Coin)</h2>
   <div class="grid">
@@ -796,7 +800,7 @@ function renderHtml(env: Env): string {
     </div>
     <div class="card">
       <b>NOFLOWERS (Elysium 99901)</b>
-      <p>Plain immutable ERC-20 <code>${env.NOFLOWERS_CA}</code> on Montra Markets (<code>${env.ELYSIUM_RPC}</code>). Direct transfer receipt &rarr; Solana &amp; EVM RPC credits or dedicated metal.</p>
+      <p>Plain immutable ERC-20 <code class="addr-code">${env.NOFLOWERS_CA}</code> on Montra Markets (<code class="addr-code">${env.ELYSIUM_RPC}</code>). Direct transfer receipt &rarr; Solana &amp; EVM RPC credits or dedicated metal.</p>
     </div>
   </div>
 
