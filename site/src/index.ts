@@ -122,12 +122,13 @@ function renderHtml(env: Env): string {
 
   <h2>3. Side-by-Side (Honest Numbers)</h2>
   <table>
-    <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput</th><th>Agave v5 Scans + gRPC + Archive</th></tr></thead>
+    <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput / Quota</th><th>Agave v5 Scans + gRPC + Archive</th></tr></thead>
     <tbody>
-      <tr><td>Helius Business / Pro</td><td>$499 / $999 mo</td><td>200 / 500 RPS (credit caps)</td><td>Shared multi-tenant, 10x flat GPA/DAS credits</td></tr>
+      <tr><td>Helius Developer</td><td>$49/mo flat (breaks if unpaid)</td><td>50 RPS / 10M cr (5.74k real reqs/mo still costs $49)</td><td>No mainnet gRPC; 10x flat GPA/DAS credits; 67ms avg WS connect</td></tr>
+      <tr><td>Helius Business / Pro</td><td>$499 / $999 mo</td><td>200 / 500 RPS (100M / 200M cr)</td><td>Shared multi-tenant, 10x flat GPA/DAS credits</td></tr>
       <tr><td>Helius Dedicated</td><td>~$2,900+ mo</td><td>Single-tenant node</td><td>Custom enterprise contract</td></tr>
       <tr><td>Triton One PAYG / Ded</td><td>$0.08/GB + $10/M / $3k+</td><td>Flexible burst / Dedicated</td><td>Yellowstone gRPC, high-4-fig dedicated</td></tr>
-      <tr><td class="hi">Holosol Shared x402</td><td class="hi">Dynamic exec_us + bytes</td><td class="hi">Cherry FRA+CHI 10G fleet</td><td class="hi">Fjall LSM (all 6 Agave v5 scans) + E8-LZ4 + SWQoS</td></tr>
+      <tr><td class="hi">Holosol Shared x402</td><td class="hi">Dynamic exec_us + bytes (~$0.03–$0.15 for 5.74k reqs, or $0 w/ 80/20 swap tips)</td><td class="hi">Cherry bare-metal 10G fleet (zero monthly subscription)</td><td class="hi">Fjall LSM (all 6 Agave v5 scans) + E8-LZ4 + SWQoS</td></tr>
       <tr><td class="hi">Holosol 1-Click Dedicated</td><td class="hi">~$299/mo via POST /x402/nodes</td><td class="hi">Isolated 64GB Cherry leaf</td><td class="hi">Public domain or private WireGuard + shared Planes 2–4</td></tr>
     </tbody>
   </table>
