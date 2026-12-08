@@ -85,6 +85,20 @@ function renderHtml(env: Env): string {
   .hi { color:var(--acc); font-weight:700; }
   .btn { display:inline-block; background:var(--acc); color:#05130c; font-weight:700; padding:9px 14px; border-radius:7px; margin-right:8px; margin-top:6px; cursor:pointer; border:0; font-family:inherit; }
   .btn.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
+  .viz { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin:18px 0; }
+  .viz-top { display:flex; flex-wrap:wrap; gap:14px; justify-content:space-between; align-items:baseline; margin-bottom:14px; }
+  .kpi-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin:14px 0 18px; }
+  .kpi { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .kpi .lbl { font-size:11px; color:var(--mut); text-transform:uppercase; }
+  .kpi .val { font-size:20px; font-weight:700; margin-top:2px; }
+  .bar-row { margin:11px 0; }
+  .bar-meta { display:flex; justify-content:space-between; font-size:12px; margin-bottom:4px; }
+  .track { height:24px; background:#090b10; border:1px solid var(--line); border-radius:6px; overflow:hidden; position:relative; }
+  .fill-bad { height:100%; background:linear-gradient(90deg,#e05353,#ff8a4c); }
+  .fill-ok { height:100%; background:var(--acc); min-width:3px; }
+  .fill-util { height:100%; background:#0066b3; min-width:3px; }
+  .slider-box { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+  input[type=range] { width:100%; accent-color:var(--acc); }
   footer { margin-top:48px; padding-top:20px; border-top:1px solid var(--line); color:var(--mut); font-size:12px; }
 </style>
 </head>
@@ -120,7 +134,58 @@ function renderHtml(env: Env): string {
     </div>
   </div>
 
-  <h2>3. Side-by-Side (Honest Numbers)</h2>
+  <h2>3. Real Receipt: 1 Month on $49 Helius Dev vs Holosol x402</h2>
+  <div class="viz">
+    <div class="viz-top">
+      <div><b style="color:var(--fg);font-size:16px;">Actual Mainnet Dashboard · Past 30 Days</b></div>
+      <div style="font-size:12px;color:var(--warn);">5,740 requests (<code>websocketconnect</code>) · 100.000% success · 67.2ms avg (22ms min / 235ms max)</div>
+    </div>
+
+    <div class="kpi-row">
+      <div class="kpi"><div class="lbl">Helius Dev Flat Bill</div><div class="val" style="color:#ff6b6b;">$49.00</div></div>
+      <div class="kpi"><div class="lbl">Credits Actually Used</div><div class="val" style="color:var(--warn);">0.057%</div></div>
+      <div class="kpi"><div class="lbl">Holosol x402 (Exact Same 5.74k)</div><div class="val hi">$0.14</div></div>
+      <div class="kpi"><div class="lbl">Savings / Multiplier</div><div class="val hi">341&times; cheaper</div></div>
+    </div>
+
+    <div class="bar-row">
+      <div class="bar-meta"><span><b>Helius Developer ($49/mo flat)</b> · $8.54 per 1,000 reqs · hard outage when unpaid</span><span style="color:#ff6b6b;font-weight:700;">$49.00 (100%)</span></div>
+      <div class="track"><div class="fill-bad" style="width:100%"></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-meta"><span><b>Holosol x402 Dynamic</b> · 5,740 WS opens &times; 5 cr &times; $0.000005/cr · never expires</span><span class="hi">$0.14 (0.29%)</span></div>
+      <div class="track"><div class="fill-ok" style="width:0.29%"></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-meta"><span><b>Holosol + 80/20 Swap Tip Piggyback</b> (<code>?app=torosol.fun</code>, ~100 user swaps @ 50k lamports)</span><span class="hi">$0.00 (net positive)</span></div>
+      <div class="track"><div class="fill-ok" style="width:0.05%"></div></div>
+    </div>
+
+    <div class="bar-row" style="margin-top:16px;">
+      <div class="bar-meta"><span><b>Monthly Subscription Waste</b> · 5,740 used out of 10,000,000 paid Helius Dev credits</span><span style="color:var(--warn);">99.943% unused</span></div>
+      <div class="track"><div class="fill-util" style="width:0.15%"></div></div>
+    </div>
+
+    <div class="slider-box">
+      <div class="bar-meta"><span><b>Compare your own monthly calls:</b> <span id="calc-reqs" class="hi">5,740</span> reqs/mo</span><span id="calc-out">Helius: <b>$49.00</b> &middot; Holosol x402: <b class="hi">$0.14</b></span></div>
+      <input id="req-slider" type="range" min="3" max="8.3" step="0.05" value="3.76" />
+    </div>
+  </div>
+  <script>
+    (function(){
+      var s = document.getElementById("req-slider"), rEl = document.getElementById("calc-reqs"), oEl = document.getElementById("calc-out");
+      function upd(){
+        var n = Math.round(Math.pow(10, parseFloat(s.value)));
+        var helius = n <= 10e6 ? 49 : (n <= 100e6 ? 499 : (n <= 200e6 ? 999 : 999 + Math.ceil((n - 200e6)/1e6)*5));
+        var holo = n * 0.0000075; // ~1.5 avg dynamic credits/call * $0.000005
+        rEl.textContent = n.toLocaleString();
+        oEl.innerHTML = 'Helius: <b style="color:#ff6b6b">$' + helius.toLocaleString() + '/mo</b> &middot; Holosol x402: <b class="hi">$' + (holo < 1 ? holo.toFixed(2) : Math.round(holo).toLocaleString()) + '</b>';
+      }
+      if (s) { s.addEventListener("input", upd); }
+    })();
+  </script>
+
+  <h2>4. Side-by-Side Plans (Honest Numbers)</h2>
   <table>
     <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput / Quota</th><th>Agave v5 Scans + gRPC + Archive</th></tr></thead>
     <tbody>
@@ -133,7 +198,7 @@ function renderHtml(env: Env): string {
     </tbody>
   </table>
 
-  <h2>4. AI Agent Cold-Start (Self-Describing 402)</h2>
+  <h2>5. AI Agent Cold-Start (Self-Describing 402)</h2>
   <pre>curl -i https://rpc.holosol.xyz/ \\
   -H "Content-Type: application/json" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}'
