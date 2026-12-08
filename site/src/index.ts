@@ -17,6 +17,8 @@ interface Env {
 
 const EUR_TO_USD = 1.08;
 const USD_PER_CREDIT = 0.000005; // 5 micro-USDC per credit (200,000 credits = $1)
+const LAMPORTS_PER_CREDIT = 35; // matches holo-gw default lamports_per_credit
+const NOFLOWERS_WEI_PER_USD = 1e20; // matches holo-gw default 100 NOFLOWERS = $1 session
 const NODE_FETCH_TIMEOUT_MS = 4000;
 
 const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
@@ -169,10 +171,11 @@ async function computeFleetStats(env: Env) {
   let plane4SendTx = 0;
   let evmRequests = 0;
 
-  let impliedRevenueUsd = 0;
+  let settledRevenueUsd = 0;
   let usdcMicroSettled = 0;
   let solSettledLamports = 0;
   let noflowersSettledWei = 0n;
+  let dedicatedNodesRevenueMicroUsdc = 0;
   let tipCreditsMinted = 0;
   let pendingVoucherMicroUsdc = 0;
   let fleetHourlyBurnEur = 0;
@@ -232,23 +235,30 @@ async function computeFleetStats(env: Env) {
     plane4SendTx += asNum(m?.plane4SendTx);
     evmRequests += asNum(m?.evmRequests);
 
+    const nodeUsdcMicro = asNum(m?.x402UsdcMicroSettled);
+    const nodeSolLamports = asNum(m?.x402SolLamportsSettled);
+    const nodeNoflowersWei = asBigInt(m?.x402NoflowersWeiSettled);
     const nodeDedicatedRevMicro = asNum(m?.dedicatedNodesRevenueMicroUsdc);
-    const nodeImpliedRevUsd =
-      m && typeof m.impliedRevenueUsd === "number" && Number.isFinite(m.impliedRevenueUsd)
-        ? m.impliedRevenueUsd
-        : nodeCreditsSpent * USD_PER_CREDIT + nodeDedicatedRevMicro / 1_000_000;
 
-    impliedRevenueUsd += nodeImpliedRevUsd;
-    usdcMicroSettled += asNum(m?.x402UsdcMicroSettled);
-    solSettledLamports += asNum(m?.x402SolLamportsSettled);
-    noflowersSettledWei += asBigInt(m?.x402NoflowersWeiSettled);
+    const nodeUsdcUsd = nodeUsdcMicro / 1_000_000;
+    const nodeSolUsd = (nodeSolLamports / LAMPORTS_PER_CREDIT) * USD_PER_CREDIT;
+    const nodeNoflowersUsd = Number(nodeNoflowersWei) / NOFLOWERS_WEI_PER_USD;
+    const nodeDedicatedRevUsd = nodeDedicatedRevMicro / 1_000_000;
+    const nodeSettledRevUsd =
+      nodeUsdcUsd + nodeSolUsd + nodeNoflowersUsd + nodeDedicatedRevUsd;
+
+    settledRevenueUsd += nodeSettledRevUsd;
+    usdcMicroSettled += nodeUsdcMicro;
+    solSettledLamports += nodeSolLamports;
+    noflowersSettledWei += nodeNoflowersWei;
+    dedicatedNodesRevenueMicroUsdc += nodeDedicatedRevMicro;
     tipCreditsMinted += asNum(m?.tipCreditsMinted);
     pendingVoucherMicroUsdc += asNum(m?.pendingVoucherMicroUsdc);
 
     const startedAtUnix = asNum(m?.startedAtUnix);
-    if (nodeImpliedRevUsd > 0 && startedAtUnix > 0 && nowUnix > startedAtUnix) {
+    if (nodeSettledRevUsd > 0 && startedAtUnix > 0 && nowUnix > startedAtUnix) {
       const uptimeHours = Math.max(nowUnix - startedAtUnix, 60) / 3600;
-      revenueRunRateUsdPerHour += nodeImpliedRevUsd / uptimeHours;
+      revenueRunRateUsdPerHour += nodeSettledRevUsd / uptimeHours;
     }
 
     const errors: string[] = [];
@@ -307,10 +317,14 @@ async function computeFleetStats(env: Env) {
       evmRequests,
     },
     financials: {
-      impliedRevenueUsd: Number(impliedRevenueUsd.toFixed(6)),
+      settledRevenueUsd: Number(settledRevenueUsd.toFixed(6)),
+      meteredCreditValueUsd: Number((totalCreditsSpent * USD_PER_CREDIT).toFixed(6)),
       usdcSettledUsd: Number((usdcMicroSettled / 1_000_000).toFixed(6)),
       solSettledLamports,
+      solSettledUsd: Number(((solSettledLamports / LAMPORTS_PER_CREDIT) * USD_PER_CREDIT).toFixed(6)),
       noflowersSettledWei: noflowersSettledWei.toString(),
+      noflowersSettledUsd: Number((Number(noflowersSettledWei) / NOFLOWERS_WEI_PER_USD).toFixed(6)),
+      dedicatedNodesRevenueUsd: Number((dedicatedNodesRevenueMicroUsdc / 1_000_000).toFixed(6)),
       tipCreditsMinted,
       pendingVoucherUsd: Number((pendingVoucherMicroUsdc / 1_000_000).toFixed(6)),
       fleetHourlyBurnEur: roundedHourlyBurnEur,
@@ -569,13 +583,13 @@ function renderHtml(env: Env): string {
       <div class="kpi">
         <div class="lbl">Credits Spent</div>
         <div class="val" id="fl-credits">&mdash;</div>
-        <div class="sub" id="fl-credits-sub">&mdash; rem · &mdash; tips</div>
+        <div class="sub" id="fl-credits-sub">&mdash; rem · &mdash; metered</div>
       </div>
     </div>
 
     <div class="kpi-row" style="margin-top:0;">
       <div class="kpi">
-        <div class="lbl">Implied Revenue (Live)</div>
+        <div class="lbl">Settled Revenue (Live)</div>
         <div class="val hi" id="fl-rev">&mdash;</div>
         <div class="sub" id="fl-rev-sub">USDC &mdash; · SOL &mdash; · NF &mdash;</div>
       </div>
@@ -680,11 +694,11 @@ function renderHtml(env: Env): string {
           setTxt("fl-credits", fmtInt(u.totalCreditsSpent));
           setTxt(
             "fl-credits-sub",
-            fmtCompact(u.totalCreditsRemaining) + " rem · " + fmtCompact(f.tipCreditsMinted) + " tip cr",
-            fmtInt(u.totalCreditsRemaining) + " credits remaining · " + fmtInt(f.tipCreditsMinted) + " tip credits minted"
+            fmtCompact(u.totalCreditsRemaining) + " rem · " + fmtUsd(f.meteredCreditValueUsd) + " metered",
+            fmtInt(u.totalCreditsRemaining) + " credits remaining · " + fmtUsd(f.meteredCreditValueUsd, 4) + " metered credit value (incl. internal/bootstrap keys) · " + fmtInt(f.tipCreditsMinted) + " tip credits"
           );
 
-          setTxt("fl-rev", fmtUsd(f.impliedRevenueUsd));
+          setTxt("fl-rev", fmtUsd(f.settledRevenueUsd));
           var solFull = (Number(f.solSettledLamports || 0) / 1e9).toFixed(4);
           var nfShort = fmtWeiShort(f.noflowersSettledWei);
           setTxt(
