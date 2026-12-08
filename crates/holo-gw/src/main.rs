@@ -36,8 +36,9 @@ async fn main() -> anyhow::Result<()> {
     let bind = cfg.bind.clone();
     let state = AppState::new(cfg);
 
-    // Background slot-lag health monitor across Plane 1 leaves + batch-settlement voucher sweeper
+    // Background slot-lag health monitor across Plane 1 leaves + batch-settlement voucher sweeper + active-active peer CRDT sync
     state.clone().spawn_health_loop();
+    state.clone().spawn_peer_sync_loop();
     sweeper::spawn_voucher_sweeper(state.clone());
 
     let app = Router::new()
@@ -58,9 +59,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/x402/nodes/{node_id}", get(cherry::get_node))
         .route("/x402/nodes/{node_id}/bind", post(cherry::bind_node_ready))
         .route("/x402/vouchers", get(http_rpc::handle_list_vouchers))
-        // Health, telemetry, and admin API key bootstrap
+        // Health, telemetry, internal peer CRDT sync, and admin API key bootstrap
         .route("/health", get(http_rpc::handle_health))
         .route("/metrics", get(http_rpc::handle_metrics))
+        .route(
+            "/internal/sync",
+            get(http_rpc::handle_internal_sync_get).post(http_rpc::handle_internal_sync_post),
+        )
         .route("/admin/keys", post(http_rpc::handle_admin_mint_key))
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
         .layer(
@@ -75,8 +80,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     info!(
         bind = %bind,
+        node_id = %state.cfg.node_id,
         fee_payer = %state.fee_payer_pubkey,
         public_url = %state.cfg.public_url,
+        peers = ?state.cfg.peer_urls,
         leaves = ?state.cfg.leaf_urls,
         evm_chains = ?state.evm_upstreams.keys().collect::<Vec<_>>(),
         indexer = %state.cfg.indexer_url,

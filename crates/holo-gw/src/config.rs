@@ -137,6 +137,14 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_DEV_OFFLINE_SETTLE", default_value_t = false)]
     pub dev_offline_settle: bool,
 
+    /// Unique gateway node identifier for active-active CRDT peer sync (e.g. `holosol-eu-1`, `holosol-fra-1`)
+    #[arg(long, env = "HOLO_NODE_ID", default_value = "holosol-node-1")]
+    pub node_id: String,
+
+    /// Comma-separated peer gateway base URLs for active-active CRDT session/credit/tx sync
+    #[arg(long, env = "HOLO_PEER_URLS", value_delimiter = ',')]
+    pub peer_urls: Vec<String>,
+
     /// Path to persist API keys, balances, vouchers, and dedicated nodes (JSON snapshot)
     #[arg(long, env = "HOLO_STATE_PATH", default_value = "./holo-gw-state.json")]
     pub state_path: String,

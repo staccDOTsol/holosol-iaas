@@ -226,29 +226,7 @@ pub async fn handle_evm_rpc_post(
     // Step 5: Reconcile actual execution cost vs pre-reserved admission floor
     let mut credits_remaining = 0u64;
     if let Some(ref k) = active_key {
-        if actual_cost > pre_reserved {
-            let extra = actual_cost - pre_reserved;
-            if let Some(mut rec) = state.tenants.get_mut(k) {
-                let take = extra.min(rec.credits);
-                rec.credits -= take;
-                rec.total_credits_spent += take;
-                credits_remaining = rec.credits;
-                drop(rec);
-                state
-                    .metrics
-                    .total_credits_spent
-                    .fetch_add(take, Ordering::Relaxed);
-            }
-        } else {
-            let refund = pre_reserved - actual_cost;
-            if let Some(mut rec) = state.tenants.get_mut(k) {
-                rec.credits += refund;
-                rec.total_credits_spent = rec.total_credits_spent.saturating_sub(refund);
-                credits_remaining = rec.credits;
-                drop(rec);
-                state.metrics.sub_credits_spent(refund);
-            }
-        }
+        credits_remaining = state.reconcile_execution_cost(k, pre_reserved, actual_cost);
     }
 
     let pay_resp = if let Some(mut sr) = settlement_resp {

@@ -144,11 +144,21 @@ pub async fn handle_rpc_post(
                 .metrics
                 .tip_credits_minted
                 .fetch_add(total_credits, Ordering::Relaxed);
-            let (user_key, _) = state.credit_wallet(&payer, user_share);
+            let (user_key, _) = state.credit_wallet_with_grant(
+                format!("tip:user:{tx_sig}"),
+                &payer,
+                user_share,
+                0,
+            );
             if let Some(ref app_k) = app_bucket
                 && app_share > 0
             {
-                let _ = state.credit_wallet(app_k, app_share);
+                let _ = state.credit_wallet_with_grant(
+                    format!("tip:app:{tx_sig}"),
+                    app_k,
+                    app_share,
+                    0,
+                );
             }
             tip_credits_minted = total_credits;
             tip_user_session = Some(user_key.clone());
@@ -253,30 +263,7 @@ pub async fn handle_rpc_post(
     // Step 5: Reconcile actual execution cost vs pre-reserved admission floor
     let mut credits_remaining = 0u64;
     if let Some(ref k) = active_key {
-        if actual_cost > pre_reserved {
-            let extra = actual_cost - pre_reserved;
-            // Best-effort debit of actual execution overage (never fails a completed call; drains down to 0)
-            if let Some(mut rec) = state.tenants.get_mut(k) {
-                let take = extra.min(rec.credits);
-                rec.credits -= take;
-                rec.total_credits_spent += take;
-                credits_remaining = rec.credits;
-                drop(rec);
-                state
-                    .metrics
-                    .total_credits_spent
-                    .fetch_add(take, Ordering::Relaxed);
-            }
-        } else {
-            let refund = pre_reserved - actual_cost;
-            if let Some(mut rec) = state.tenants.get_mut(k) {
-                rec.credits += refund;
-                rec.total_credits_spent = rec.total_credits_spent.saturating_sub(refund);
-                credits_remaining = rec.credits;
-                drop(rec);
-                state.metrics.sub_credits_spent(refund);
-            }
-        }
+        credits_remaining = state.reconcile_execution_cost(k, pre_reserved, actual_cost);
     }
 
     let pay_resp = if let Some(mut sr) = settlement_resp {
@@ -575,15 +562,11 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
     };
 
     let mut total_credits_remaining: u64 = 0;
-    let mut tenant_credits_spent_sum: u64 = 0;
     for t in state.tenants.iter() {
         total_credits_remaining = total_credits_remaining.saturating_add(t.credits);
-        tenant_credits_spent_sum = tenant_credits_spent_sum.saturating_add(t.total_credits_spent);
     }
-    let total_credits_spent = m
-        .total_credits_spent
-        .load(Ordering::Relaxed)
-        .max(tenant_credits_spent_sum);
+    // Strictly local credits spent on this node so fleet-wide aggregation never double-counts
+    let total_credits_spent = m.total_credits_spent.load(Ordering::Relaxed);
 
     let dedicated_rev_micro = m.dedicated_nodes_revenue_micro_usdc.load(Ordering::Relaxed);
     let credits_rev_micro = total_credits_spent.saturating_mul(state.cfg.micro_usdc_per_credit);
@@ -662,30 +645,49 @@ pub async fn handle_admin_mint_key(
     let key = req
         .api_key
         .unwrap_or_else(|| format!("hk_admin_{}", uuid::Uuid::new_v4().simple()));
-    let now = chrono::Utc::now().timestamp();
-    let mut entry = state
-        .tenants
-        .entry(key.clone())
-        .or_insert(crate::state::TenantRecord {
-            api_key: key.clone(),
-            owner_wallet: req.owner_wallet.clone(),
-            credits: 0,
-            total_requests: 0,
-            total_credits_spent: 0,
-            dedicated_leaf_http: None,
-            dedicated_leaf_ws: None,
-            dedicated_evm_http: Default::default(),
-            dedicated_node_id: None,
-            created_at_unix: now,
-        });
-    entry.credits = entry.credits.saturating_add(req.credits);
-    let rec = entry.clone();
-    drop(entry);
-    if let Some(w) = req.owner_wallet {
-        state.wallet_to_key.insert(w, key);
-    }
-    state.save_snapshot();
+    let grant_id = format!(
+        "admin:{}:{}",
+        state.cfg.node_id,
+        uuid::Uuid::new_v4().simple()
+    );
+    let rec = state.grant_api_key_credits(grant_id, &key, req.owner_wallet, req.credits);
+    state.push_sync_to_peers().await;
     (StatusCode::OK, Json(rec)).into_response()
+}
+
+fn check_internal_sync_auth(state: &AppState, headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+        .map(|tok| tok.trim() == state.cfg.admin_secret)
+        .unwrap_or(false)
+}
+
+/// `GET /internal/sync` — exports active-active CRDT sessions, grants, per-node spends, settled_txs, and vouchers.
+/// Strictly gated by `Authorization: Bearer <HOLO_ADMIN_SECRET>`.
+pub async fn handle_internal_sync_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_internal_sync_auth(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    (StatusCode::OK, Json(state.export_peer_sync())).into_response()
+}
+
+/// `POST /internal/sync` — merges an incoming peer CRDT payload and returns local CRDT state in 1 RTT.
+/// Strictly gated by `Authorization: Bearer <HOLO_ADMIN_SECRET>`.
+pub async fn handle_internal_sync_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(incoming): Json<crate::state::PeerSyncPayload>,
+) -> Response {
+    if !check_internal_sync_auth(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    state.merge_peer_sync(incoming);
+    (StatusCode::OK, Json(state.export_peer_sync())).into_response()
 }
 
 /// Returns pending off-chain `batch-settlement` vouchers ready to be swept on-chain via `holo-escrow`.
@@ -860,5 +862,370 @@ mod tests {
         assert!((rev - 299.00051).abs() < 1e-9, "got impliedRevenueUsd={rev}");
 
         let _ = std::fs::remove_file(&snap_path);
+    }
+
+    fn build_signed_sol_transfer_wire_tx(
+        payer_sk: &SigningKey,
+        dest_b58: &str,
+        lamports: u64,
+    ) -> String {
+        use ed25519_dalek::Signer;
+        let payer_pk = payer_sk.verifying_key().to_bytes();
+        let dest_pk = holo_common::x402::decode_pubkey32(dest_b58).unwrap();
+        let sys_pk = [0u8; 32]; // SystemProgram = 11111111111111111111111111111111
+        let blockhash = [7u8; 32];
+
+        let mut ix_data = Vec::with_capacity(12);
+        ix_data.extend_from_slice(&2u32.to_le_bytes()); // SystemProgram::Transfer
+        ix_data.extend_from_slice(&lamports.to_le_bytes());
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[1, 0, 1, 3]); // 1 req sig, 0 ro signed, 1 ro unsigned, 3 keys
+        msg.extend_from_slice(&payer_pk);
+        msg.extend_from_slice(&dest_pk);
+        msg.extend_from_slice(&sys_pk);
+        msg.extend_from_slice(&blockhash);
+        msg.push(1); // 1 ix
+        msg.extend_from_slice(&[2, 2, 0, 1, ix_data.len() as u8]);
+        msg.extend_from_slice(&ix_data);
+
+        let sig = payer_sk.sign(&msg).to_bytes();
+        let mut wire = Vec::with_capacity(1 + 64 + msg.len());
+        wire.push(1);
+        wire.extend_from_slice(&sig);
+        wire.extend_from_slice(&msg);
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, wire)
+    }
+
+    #[tokio::test]
+    async fn active_active_two_node_peer_sync_prevents_double_charge_and_replay() {
+        use axum::routing::post;
+        use ed25519_dalek::Signer;
+        use holo_common::rpc::JsonRpcRequest;
+        use holo_common::x402::SignInWithXPayload;
+
+        // 1. Spawn a mock Solana leaf responding to getSlot
+        let leaf_app = Router::new().route(
+            "/",
+            post(|Json(req): Json<JsonRpcRequest>| async move {
+                Json(json!({ "jsonrpc": "2.0", "id": req.id, "result": 478_900_000u64 }))
+            }),
+        );
+        let leaf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leaf_url = format!("http://{}", leaf_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(leaf_listener, leaf_app).await;
+        });
+
+        // 2. Bind two TCP listeners first so node_a and node_b know each other's URLs
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_a = format!("http://{}", listener_a.local_addr().unwrap());
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_b = format!("http://{}", listener_b.local_addr().unwrap());
+
+        let shared_seed = "1111111111111111111111111111111111111111111111111111111111111111";
+        let shared_admin = "fleet-sync-secret";
+        let snap_a = format!("/tmp/holo-gw-sync-a-{}.json", uuid::Uuid::new_v4().simple());
+        let snap_b = format!("/tmp/holo-gw-sync-b-{}.json", uuid::Uuid::new_v4().simple());
+
+        let mk_cfg = |node_id: &str, peer: &str, snap: &str| {
+            let mut cfg = GwConfig::parse_from(["holo-gw"]);
+            cfg.node_id = node_id.into();
+            cfg.peer_urls = vec![peer.into()];
+            cfg.leaf_urls = vec![leaf_url.clone()];
+            cfg.fee_payer_seed_hex = Some(shared_seed.into());
+            cfg.admin_secret = shared_admin.into();
+            cfg.bootstrap_api_keys = vec!["hk_shared_boot:1000000".into()];
+            cfg.dev_offline_settle = true;
+            cfg.state_path = snap.into();
+            cfg
+        };
+
+        let state_a = AppState::new(mk_cfg("holosol-fra-1", &url_b, &snap_a));
+        let state_b = AppState::new(mk_cfg("holosol-eu-1", &url_a, &snap_b));
+        assert_eq!(state_a.fee_payer_pubkey, state_b.fee_payer_pubkey);
+
+        let mk_router = |st: Arc<AppState>| {
+            Router::new()
+                .route("/", post(handle_rpc_post))
+                .route("/metrics", get(handle_metrics))
+                .route(
+                    "/internal/sync",
+                    get(handle_internal_sync_get).post(handle_internal_sync_post),
+                )
+                .with_state(st)
+        };
+
+        let app_a = mk_router(state_a.clone());
+        let app_b = mk_router(state_b.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // Guard check: /internal/sync rejects missing/wrong Bearer auth
+        let unauth = client.get(format!("{url_b}/internal/sync")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Client settles 7,000,000 lamports (0.007 SOL = 200,000 credits @ 35 lamports/cr) on node_a
+        let payer_sk = SigningKey::from_bytes(&[42u8; 32]);
+        let payer_pub = bs58::encode(payer_sk.verifying_key().as_bytes()).into_string();
+        let tx_b64 = build_signed_sol_transfer_wire_tx(&payer_sk, &state_a.cfg.pay_to_sol, 7_000_000);
+        let pr = build_rpc_payment_required(&state_a, "/", "test".into(), 1, None);
+        let sol_exact_accepted = pr.accepts[3].clone();
+        let pay_payload = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: sol_exact_accepted,
+            payload: json!({ "transaction": tx_b64 }),
+            extensions: None,
+        };
+        let pay_sig_hdr = encode_header_json(&pay_payload).unwrap();
+
+        let rpc_req = r#"{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}"#;
+        let resp_a = client
+            .post(&url_a)
+            .header(HEADER_PAYMENT_SIGNATURE, &pay_sig_hdr)
+            .body(rpc_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let pr_hdr = resp_a
+            .headers()
+            .get(HEADER_PAYMENT_RESPONSE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let pay_resp: PaymentResponse = decode_header_json(pr_hdr).unwrap();
+        assert!(pay_resp.success);
+        let session_token = pay_resp.session_token.expect("minted sessionToken");
+        assert_eq!(pay_resp.credits_remaining, Some(199_999));
+
+        // 4. Immediately hit node_b with sessionToken -> 200 OK, ZERO double charge!
+        let resp_b_tok = client
+            .post(&url_b)
+            .header("authorization", format!("Bearer {session_token}"))
+            .body(rpc_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b_tok.status(), StatusCode::OK);
+
+        // 5. Immediately hit node_b via SIGN-IN-WITH-X with same wallet -> 200 OK, ZERO double charge!
+        let mut siwx = SignInWithXPayload {
+            domain: "rpc.holosol.xyz".into(),
+            address: payer_pub.clone(),
+            uri: "https://rpc.holosol.xyz/".into(),
+            version: "1".into(),
+            chain_id: state_b.cfg.solana_network.clone(),
+            sig_type: "ed25519".into(),
+            nonce: "syncnonce1".into(),
+            issued_at: "2026-12-08T00:00:00Z".into(),
+            expiration_time: None,
+            statement: Some("Sign in".into()),
+            signature: String::new(),
+        };
+        let sig = payer_sk.sign(siwx.canonical_message().as_bytes());
+        siwx.signature = bs58::encode(sig.to_bytes()).into_string();
+        let siwx_hdr = encode_header_json(&siwx).unwrap();
+
+        let resp_b_siwx = client
+            .post(&url_b)
+            .header(HEADER_SIGN_IN_WITH_X, siwx_hdr)
+            .body(rpc_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b_siwx.status(), StatusCode::OK);
+
+        // 6. Replaying the EXACT same PAYMENT-SIGNATURE tx on node_b -> rejected 402 ("already redeemed")!
+        let replay_b = client
+            .post(&url_b)
+            .header(HEADER_PAYMENT_SIGNATURE, &pay_sig_hdr)
+            .body(rpc_req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_b.status(), StatusCode::PAYMENT_REQUIRED);
+        let replay_body: Value = replay_b.json().await.unwrap();
+        let err_str = replay_body["error"]["data"]["paymentRequired"]["error"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            err_str.contains("already redeemed"),
+            "expected 'already redeemed' on peer replay, got: {err_str}"
+        );
+
+        // 7. Sync spends from node_b back to node_a: balances converge AND bootstrap key NOT doubled!
+        state_b.push_sync_to_peers().await;
+        let bal_a = state_a.tenants.get(&session_token).unwrap().credits;
+        let bal_b = state_b.tenants.get(&session_token).unwrap().credits;
+        assert_eq!(bal_a, 199_997); // 200,000 - 1 (node_a) - 2 (node_b)
+        assert_eq!(bal_b, 199_997);
+        assert_eq!(state_a.tenants.get("hk_shared_boot").unwrap().credits, 1_000_000);
+        assert_eq!(state_b.tenants.get("hk_shared_boot").unwrap().credits, 1_000_000);
+
+        // 8. Check /metrics on node_a vs node_b: NO double-counting of settled revenue!
+        let m_a: Value = client
+            .get(format!("{url_a}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let m_b: Value = client
+            .get(format!("{url_b}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(m_a["x402SolLamportsSettled"], 7_000_000);
+        assert_eq!(m_a["totalCreditsSpent"], 1);
+        assert_eq!(m_b["x402SolLamportsSettled"], 0);
+        assert_eq!(m_b["x402UsdcMicroSettled"], 0);
+        assert_eq!(m_b["x402NoflowersWeiSettled"], "0");
+        assert_eq!(m_b["totalCreditsSpent"], 2); // Only local spends on node_b
+
+        let _ = std::fs::remove_file(&snap_a);
+        let _ = std::fs::remove_file(&snap_b);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_crdt_fields_upgrades_and_merges_cleanly() {
+        let snap_fra = format!("/tmp/holo-gw-leg-fra-{}.json", uuid::Uuid::new_v4().simple());
+        let snap_eu = format!("/tmp/holo-gw-leg-eu-{}.json", uuid::Uuid::new_v4().simple());
+
+        // Pre-CRDT snapshot JSON (no `credit_grants` or `spend_by_node` fields at all!)
+        let legacy_fra_json = json!({
+            "tenants": [
+                {
+                    "apiKey": "hk_boot_prod",
+                    "ownerWallet": null,
+                    "credits": 950_000,
+                    "totalRequests": 500,
+                    "totalCreditsSpent": 50_000,
+                    "dedicatedLeafHttp": null,
+                    "dedicatedLeafWs": null,
+                    "dedicatedNodeId": null,
+                    "createdAtUnix": 1700000000
+                },
+                {
+                    "apiKey": "hk_x402_legacy_fra_key",
+                    "ownerWallet": "ArbInducerWallet111111111111111111111111111",
+                    "credits": 180_000,
+                    "totalRequests": 100,
+                    "totalCreditsSpent": 20_000,
+                    "dedicatedLeafHttp": null,
+                    "dedicatedLeafWs": null,
+                    "dedicatedNodeId": null,
+                    "createdAtUnix": 1700000100
+                }
+            ],
+            "wallet_to_key": [
+                ["ArbInducerWallet111111111111111111111111111", "hk_x402_legacy_fra_key"]
+            ],
+            "voucher_channels": [],
+            "dedicated_nodes": [],
+            "settled_txs": [["tx_fra_1", 1700000100]]
+        });
+        let legacy_eu_json = json!({
+            "tenants": [
+                {
+                    "apiKey": "hk_boot_prod",
+                    "ownerWallet": null,
+                    "credits": 999_000,
+                    "totalRequests": 10,
+                    "totalCreditsSpent": 1_000,
+                    "dedicatedLeafHttp": null,
+                    "dedicatedLeafWs": null,
+                    "dedicatedNodeId": null,
+                    "createdAtUnix": 1700000000
+                },
+                {
+                    "apiKey": "hk_x402_legacy_eu_key",
+                    "ownerWallet": "ArbInducerWallet111111111111111111111111111",
+                    "credits": 199_500,
+                    "totalRequests": 5,
+                    "totalCreditsSpent": 500,
+                    "dedicatedLeafHttp": null,
+                    "dedicatedLeafWs": null,
+                    "dedicatedNodeId": null,
+                    "createdAtUnix": 1700000200
+                }
+            ],
+            "wallet_to_key": [
+                ["ArbInducerWallet111111111111111111111111111", "hk_x402_legacy_eu_key"]
+            ],
+            "voucher_channels": [],
+            "dedicated_nodes": [],
+            "settled_txs": [["tx_eu_1", 1700000200]]
+        });
+
+        std::fs::write(&snap_fra, serde_json::to_vec_pretty(&legacy_fra_json).unwrap()).unwrap();
+        std::fs::write(&snap_eu, serde_json::to_vec_pretty(&legacy_eu_json).unwrap()).unwrap();
+
+        let mut cfg_fra = GwConfig::parse_from(["holo-gw"]);
+        cfg_fra.node_id = "holosol-fra-1".into();
+        cfg_fra.bootstrap_api_keys = vec!["hk_boot_prod:1000000".into()];
+        cfg_fra.state_path = snap_fra.clone();
+
+        let mut cfg_eu = GwConfig::parse_from(["holo-gw"]);
+        cfg_eu.node_id = "holosol-eu-1".into();
+        cfg_eu.bootstrap_api_keys = vec!["hk_boot_prod:1000000".into()];
+        cfg_eu.state_path = snap_eu.clone();
+
+        let fra = AppState::new(cfg_fra);
+        let eu = AppState::new(cfg_eu);
+
+        // Before merge, each node preserves its exact legacy balances
+        assert_eq!(fra.tenants.get("hk_boot_prod").unwrap().credits, 950_000);
+        assert_eq!(fra.tenants.get("hk_x402_legacy_fra_key").unwrap().credits, 180_000);
+        assert_eq!(eu.tenants.get("hk_boot_prod").unwrap().credits, 999_000);
+        assert_eq!(eu.tenants.get("hk_x402_legacy_eu_key").unwrap().credits, 199_500);
+
+        // Bidirectional CRDT merge across upgraded nodes
+        fra.merge_peer_sync(eu.export_peer_sync());
+        eu.merge_peer_sync(fra.export_peer_sync());
+
+        // 1. Shared bootstrap key NOT doubled: 1_000_000 - 50_000 - 1_000 = 949_000 on BOTH nodes!
+        assert_eq!(fra.tenants.get("hk_boot_prod").unwrap().credits, 949_000);
+        assert_eq!(eu.tenants.get("hk_boot_prod").unwrap().credits, 949_000);
+
+        // 2. BOTH legacy paid keys for the same wallet stay valid on BOTH nodes!
+        assert_eq!(fra.tenants.get("hk_x402_legacy_fra_key").unwrap().credits, 180_000);
+        assert_eq!(fra.tenants.get("hk_x402_legacy_eu_key").unwrap().credits, 199_500);
+        assert_eq!(eu.tenants.get("hk_x402_legacy_fra_key").unwrap().credits, 180_000);
+        assert_eq!(eu.tenants.get("hk_x402_legacy_eu_key").unwrap().credits, 199_500);
+
+        // 3. wallet_to_key converges deterministically to the key with the larger balance (199_500)
+        assert_eq!(
+            fra.wallet_to_key
+                .get("ArbInducerWallet111111111111111111111111111")
+                .unwrap()
+                .value(),
+            "hk_x402_legacy_eu_key"
+        );
+        assert_eq!(
+            eu.wallet_to_key
+                .get("ArbInducerWallet111111111111111111111111111")
+                .unwrap()
+                .value(),
+            "hk_x402_legacy_eu_key"
+        );
+
+        // 4. Both settled_txs replicated across both nodes
+        assert!(fra.settled_txs.contains_key("tx_eu_1"));
+        assert!(eu.settled_txs.contains_key("tx_fra_1"));
+
+        let _ = std::fs::remove_file(&snap_fra);
+        let _ = std::fs::remove_file(&snap_eu);
     }
 }

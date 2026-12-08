@@ -1,13 +1,15 @@
 use crate::config::GwConfig;
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
+use futures_util::future::join_all;
 use holo_common::x402::BatchVoucher;
 use moka::future::Cache;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -145,12 +147,45 @@ impl GwMetrics {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditGrant {
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<String>,
+    pub credits: u64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerSyncPayload {
+    pub source_node_id: String,
+    pub exported_at_unix: i64,
+    #[serde(default)]
+    pub credit_grants: Vec<(String, CreditGrant)>,
+    #[serde(default)]
+    pub spend_by_node: Vec<(String, BTreeMap<String, u64>)>,
+    #[serde(default)]
+    pub wallet_to_key: Vec<(String, String)>,
+    #[serde(default)]
+    pub settled_txs: Vec<(String, i64)>,
+    #[serde(default)]
+    pub voucher_channels: Vec<VoucherChannelState>,
+    #[serde(default)]
+    pub dedicated_nodes: Vec<DedicatedNodeRecord>,
+}
+
 pub struct AppState {
     pub cfg: GwConfig,
     pub http: Client,
     pub fee_payer_key: SigningKey,
     pub fee_payer_pubkey: String,
     pub tenants: DashMap<String, TenantRecord>,
+    /// Grow-only CRDT set of idempotent credit grants (`grant_id -> CreditGrant`)
+    pub credit_grants: DashMap<String, CreditGrant>,
+    /// Per-node G-Counter spend ledger (`api_key -> { node_id -> credits_spent }`)
+    pub spend_by_node: DashMap<String, BTreeMap<String, u64>>,
     /// Maps wallet pubkey / EVM address -> primary api_key (used by `sign-in-with-x`)
     pub wallet_to_key: DashMap<String, String>,
     /// Tracks settled exact tx signatures/hashes to prevent replay
@@ -226,6 +261,10 @@ struct PersistedSnapshot {
     dedicated_nodes: Vec<DedicatedNodeRecord>,
     settled_txs: Vec<(String, i64)>,
     #[serde(default)]
+    credit_grants: Vec<(String, CreditGrant)>,
+    #[serde(default)]
+    spend_by_node: Vec<(String, BTreeMap<String, u64>)>,
+    #[serde(default)]
     metrics: Option<PersistedMetrics>,
 }
 
@@ -270,6 +309,8 @@ impl AppState {
             fee_payer_key,
             fee_payer_pubkey,
             tenants: DashMap::new(),
+            credit_grants: DashMap::new(),
+            spend_by_node: DashMap::new(),
             wallet_to_key: DashMap::new(),
             settled_txs: DashMap::new(),
             voucher_channels: DashMap::new(),
@@ -306,32 +347,58 @@ impl AppState {
         // Load persisted snapshot if present
         state.load_snapshot();
 
-        // Seed bootstrap API keys (e.g. for torosol.fun immediate Day-1 cutover)
+        // Seed bootstrap API keys with idempotent grant_id (`bootstrap:{k}`) so active-active
+        // peers sharing HOLO_BOOTSTRAP_API_KEYS never double bootstrap balances on CRDT merge.
         let now = chrono::Utc::now().timestamp();
-        for entry in &cfg.bootstrap_api_keys {
+        for (k, c) in state.parsed_bootstrap_keys() {
+            let grant_id = format!("bootstrap:{k}");
+            state
+                .credit_grants
+                .entry(grant_id)
+                .or_insert_with(|| CreditGrant {
+                    api_key: k.clone(),
+                    wallet: None,
+                    credits: c,
+                    created_at: now,
+                });
+            state.recompute_tenant_from_crdt(&k);
+        }
+
+        state
+    }
+
+    fn parsed_bootstrap_keys(&self) -> BTreeMap<String, u64> {
+        let mut out = BTreeMap::new();
+        for entry in &self.cfg.bootstrap_api_keys {
             let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
             let (k, c) = match entry.split_once(':') {
-                Some((k, c)) => (k.trim().to_string(), c.trim().parse::<u64>().unwrap_or(1_000_000)),
+                Some((k, c)) => (
+                    k.trim().to_string(),
+                    c.trim().parse::<u64>().unwrap_or(1_000_000),
+                ),
                 None => (entry.to_string(), 10_000_000),
             };
-            state.tenants.entry(k.clone()).or_insert(TenantRecord {
-                api_key: k,
-                owner_wallet: None,
-                credits: c,
-                total_requests: 0,
-                total_credits_spent: 0,
-                dedicated_leaf_http: None,
-                dedicated_leaf_ws: None,
-                dedicated_evm_http: BTreeMap::new(),
-                dedicated_node_id: None,
-                created_at_unix: now,
-            });
+            if !k.is_empty() {
+                out.insert(k, c);
+            }
         }
+        out
+    }
 
-        state
+    /// Generates a deterministic, secret-keyed API key for `wallet` so all peers sharing
+    /// `HOLO_FEE_PAYER_SEED_HEX` converge to the exact same `sessionToken` for new wallets
+    /// without allowing external parties to predict keys from public addresses.
+    pub fn deterministic_api_key_for_wallet(&self, wallet: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"holosol-x402-apikey-v1:");
+        hasher.update(self.fee_payer_key.to_bytes());
+        hasher.update(b":");
+        hasher.update(wallet.as_bytes());
+        let digest = hasher.finalize();
+        format!("hk_x402_{}", hex::encode(&digest[..16]))
     }
 
     pub fn load_snapshot(&self) {
@@ -345,9 +412,9 @@ impl AppState {
         {
             Some(snap) => {
                 let mut tenant_spent_sum: u64 = 0;
-                for t in snap.tenants {
+                for t in &snap.tenants {
                     tenant_spent_sum = tenant_spent_sum.saturating_add(t.total_credits_spent);
-                    self.tenants.insert(t.api_key.clone(), t);
+                    self.tenants.insert(t.api_key.clone(), t.clone());
                 }
                 for (w, k) in snap.wallet_to_key {
                     self.wallet_to_key.insert(w, k);
@@ -361,6 +428,36 @@ impl AppState {
                 for (tx, ts) in snap.settled_txs {
                     self.settled_txs.insert(tx, ts);
                 }
+
+                let has_crdt_state = !snap.credit_grants.is_empty() || !snap.spend_by_node.is_empty();
+                if has_crdt_state {
+                    for (gid, grant) in snap.credit_grants {
+                        self.credit_grants.insert(gid, grant);
+                    }
+                    for (api_key, node_map) in snap.spend_by_node {
+                        self.spend_by_node.insert(api_key, node_map);
+                    }
+                    // Ensure any pre-CRDT tenant without a grant still gets a legacy backfill
+                    let bootstrap_keys = self.parsed_bootstrap_keys();
+                    let granted_keys: HashSet<String> = self
+                        .credit_grants
+                        .iter()
+                        .map(|e| e.value().api_key.clone())
+                        .collect();
+                    for t in &snap.tenants {
+                        if !granted_keys.contains(&t.api_key) {
+                            self.seed_legacy_crdt_for_tenant(t, &bootstrap_keys);
+                        }
+                    }
+                } else {
+                    // Seamless upgrade from pre-CRDT `holo-gw-state.json` snapshot:
+                    // preserve every existing paid session balance & spend without doubling bootstrap keys!
+                    let bootstrap_keys = self.parsed_bootstrap_keys();
+                    for t in &snap.tenants {
+                        self.seed_legacy_crdt_for_tenant(t, &bootstrap_keys);
+                    }
+                }
+
                 if let Some(m) = snap.metrics {
                     self.metrics
                         .total_http_requests
@@ -395,10 +492,14 @@ impl AppState {
                     self.metrics
                         .total_evm_cache_hits
                         .store(m.total_evm_cache_hits, Ordering::Relaxed);
-                    self.metrics.total_credits_spent.store(
-                        m.total_credits_spent.max(tenant_spent_sum),
-                        Ordering::Relaxed,
-                    );
+                    let local_spent = if has_crdt_state {
+                        m.total_credits_spent
+                    } else {
+                        m.total_credits_spent.max(tenant_spent_sum)
+                    };
+                    self.metrics
+                        .total_credits_spent
+                        .store(local_spent, Ordering::Relaxed);
                     self.metrics
                         .x402_usdc_micro_settled
                         .store(m.x402_usdc_micro_settled, Ordering::Relaxed);
@@ -424,9 +525,68 @@ impl AppState {
                         .total_credits_spent
                         .store(tenant_spent_sum, Ordering::Relaxed);
                 }
-                info!(path = %self.cfg.state_path, tenants = self.tenants.len(), "loaded persisted holo-gw state");
+
+                let all_keys: Vec<String> = self
+                    .tenants
+                    .iter()
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in all_keys {
+                    self.recompute_tenant_from_crdt(&k);
+                }
+
+                info!(
+                    path = %self.cfg.state_path,
+                    tenants = self.tenants.len(),
+                    grants = self.credit_grants.len(),
+                    "loaded persisted holo-gw state"
+                );
             }
             None => warn!(path = %self.cfg.state_path, "failed to parse existing state snapshot"),
+        }
+    }
+
+    fn seed_legacy_crdt_for_tenant(
+        &self,
+        t: &TenantRecord,
+        bootstrap_keys: &BTreeMap<String, u64>,
+    ) {
+        let total_historical_granted = t.credits.saturating_add(t.total_credits_spent);
+        if let Some(&boot_amt) = bootstrap_keys.get(&t.api_key) {
+            self.credit_grants
+                .entry(format!("bootstrap:{}", t.api_key))
+                .or_insert_with(|| CreditGrant {
+                    api_key: t.api_key.clone(),
+                    wallet: t.owner_wallet.clone(),
+                    credits: boot_amt,
+                    created_at: t.created_at_unix,
+                });
+            if total_historical_granted > boot_amt {
+                self.credit_grants.insert(
+                    format!("legacy:{}:{}", self.cfg.node_id, t.api_key),
+                    CreditGrant {
+                        api_key: t.api_key.clone(),
+                        wallet: t.owner_wallet.clone(),
+                        credits: total_historical_granted - boot_amt,
+                        created_at: t.created_at_unix,
+                    },
+                );
+            }
+        } else {
+            self.credit_grants.insert(
+                format!("legacy:{}:{}", self.cfg.node_id, t.api_key),
+                CreditGrant {
+                    api_key: t.api_key.clone(),
+                    wallet: t.owner_wallet.clone(),
+                    credits: total_historical_granted,
+                    created_at: t.created_at_unix,
+                },
+            );
+        }
+        if t.total_credits_spent > 0 {
+            let mut spends = self.spend_by_node.entry(t.api_key.clone()).or_default();
+            let entry = spends.entry(self.cfg.node_id.clone()).or_insert(0);
+            *entry = (*entry).max(t.total_credits_spent);
         }
     }
 
@@ -476,6 +636,16 @@ impl AppState {
                 .iter()
                 .map(|e| (e.key().clone(), *e.value()))
                 .collect(),
+            credit_grants: self
+                .credit_grants
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            spend_by_node: self
+                .spend_by_node
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
             metrics: Some(persisted_metrics),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
@@ -486,35 +656,160 @@ impl AppState {
         }
     }
 
-    /// Credits a wallet (or creates a new session API key if none exists yet). Returns `(api_key, new_balance)`.
-    pub fn credit_wallet(&self, wallet: &str, credits: u64) -> (String, u64) {
+    fn add_local_spend(&self, api_key: &str, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let mut entry = self.spend_by_node.entry(api_key.to_string()).or_default();
+        let slot = entry.entry(self.cfg.node_id.clone()).or_insert(0);
+        *slot = slot.saturating_add(amount);
+    }
+
+    fn sub_local_spend(&self, api_key: &str, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        if let Some(mut entry) = self.spend_by_node.get_mut(api_key)
+            && let Some(slot) = entry.get_mut(&self.cfg.node_id)
+        {
+            *slot = slot.saturating_sub(amount);
+        }
+    }
+
+    /// Recomputes `tenants[api_key].credits` and `.total_credits_spent` from the PN-Counter CRDT:
+    /// `credits = sum(credit_grants[api_key]) - sum(spend_by_node[api_key].values())`.
+    pub fn recompute_tenant_from_crdt(&self, api_key: &str) -> u64 {
+        let mut total_granted: u64 = 0;
+        let mut wallet_opt: Option<String> = None;
+        let mut earliest_created: Option<i64> = None;
+
+        for g in self.credit_grants.iter() {
+            let grant = g.value();
+            if grant.api_key == api_key {
+                total_granted = total_granted.saturating_add(grant.credits);
+                if wallet_opt.is_none() && grant.wallet.is_some() {
+                    wallet_opt = grant.wallet.clone();
+                }
+                earliest_created = Some(match earliest_created {
+                    Some(prev) => prev.min(grant.created_at),
+                    None => grant.created_at,
+                });
+            }
+        }
+
+        let total_spent: u64 = self
+            .spend_by_node
+            .get(api_key)
+            .map(|m| m.values().copied().fold(0u64, u64::saturating_add))
+            .unwrap_or(0);
+        let new_balance = total_granted.saturating_sub(total_spent);
+        let now = chrono::Utc::now().timestamp();
+
+        let mut rec = self
+            .tenants
+            .entry(api_key.to_string())
+            .or_insert_with(|| TenantRecord {
+                api_key: api_key.to_string(),
+                owner_wallet: wallet_opt.clone(),
+                credits: new_balance,
+                total_requests: 0,
+                total_credits_spent: total_spent,
+                dedicated_leaf_http: None,
+                dedicated_leaf_ws: None,
+                dedicated_evm_http: BTreeMap::new(),
+                dedicated_node_id: None,
+                created_at_unix: earliest_created.unwrap_or(now),
+            });
+        rec.credits = new_balance;
+        rec.total_credits_spent = total_spent;
+        if rec.owner_wallet.is_none() && wallet_opt.is_some() {
+            rec.owner_wallet = wallet_opt;
+        }
+        new_balance
+    }
+
+    /// Idempotently grants `grant_credits` to `wallet` under `grant_id`, records any `inline_spend`
+    /// under this node's CRDT spend counter, recomputes the live balance, and saves snapshot.
+    /// Returns `(api_key, new_balance)`.
+    pub fn credit_wallet_with_grant(
+        &self,
+        grant_id: impl Into<String>,
+        wallet: &str,
+        grant_credits: u64,
+        inline_spend: u64,
+    ) -> (String, u64) {
         let now = chrono::Utc::now().timestamp();
         let api_key = if let Some(existing) = self.wallet_to_key.get(wallet) {
             existing.value().clone()
         } else {
-            let new_key = format!("hk_x402_{}", uuid::Uuid::new_v4().simple());
+            let new_key = self.deterministic_api_key_for_wallet(wallet);
             self.wallet_to_key
                 .insert(wallet.to_string(), new_key.clone());
             new_key
         };
 
-        let mut entry = self.tenants.entry(api_key.clone()).or_insert(TenantRecord {
-            api_key: api_key.clone(),
-            owner_wallet: Some(wallet.to_string()),
-            credits: 0,
-            total_requests: 0,
-            total_credits_spent: 0,
-            dedicated_leaf_http: None,
-            dedicated_leaf_ws: None,
-            dedicated_evm_http: BTreeMap::new(),
-            dedicated_node_id: None,
-            created_at_unix: now,
-        });
-        entry.credits = entry.credits.saturating_add(credits);
-        let bal = entry.credits;
-        drop(entry);
+        self.credit_grants
+            .entry(grant_id.into())
+            .or_insert_with(|| CreditGrant {
+                api_key: api_key.clone(),
+                wallet: Some(wallet.to_string()),
+                credits: grant_credits,
+                created_at: now,
+            });
+
+        if inline_spend > 0 {
+            self.add_local_spend(&api_key, inline_spend);
+            self.metrics
+                .total_credits_spent
+                .fetch_add(inline_spend, Ordering::Relaxed);
+        }
+
+        let bal = self.recompute_tenant_from_crdt(&api_key);
+        if inline_spend > 0
+            && let Some(mut rec) = self.tenants.get_mut(&api_key)
+        {
+            rec.total_requests = rec.total_requests.saturating_add(1);
+        }
         self.save_snapshot();
         (api_key, bal)
+    }
+
+    /// Credits a wallet (or creates a deterministic session API key if none exists yet). Returns `(api_key, new_balance)`.
+    pub fn credit_wallet(&self, wallet: &str, credits: u64) -> (String, u64) {
+        let grant_id = format!(
+            "grant:{}:{}",
+            self.cfg.node_id,
+            uuid::Uuid::new_v4().simple()
+        );
+        self.credit_wallet_with_grant(grant_id, wallet, credits, 0)
+    }
+
+    /// Grants credits directly to a specific `api_key` (e.g. `POST /admin/keys`), persisting in the CRDT.
+    pub fn grant_api_key_credits(
+        &self,
+        grant_id: impl Into<String>,
+        api_key: &str,
+        owner_wallet: Option<String>,
+        credits: u64,
+    ) -> TenantRecord {
+        let now = chrono::Utc::now().timestamp();
+        self.credit_grants
+            .entry(grant_id.into())
+            .or_insert_with(|| CreditGrant {
+                api_key: api_key.to_string(),
+                wallet: owner_wallet.clone(),
+                credits,
+                created_at: now,
+            });
+        if let Some(ref w) = owner_wallet {
+            self.wallet_to_key.insert(w.clone(), api_key.to_string());
+        }
+        self.recompute_tenant_from_crdt(api_key);
+        self.save_snapshot();
+        self.tenants
+            .get(api_key)
+            .map(|r| r.value().clone())
+            .expect("tenant created by recompute_tenant_from_crdt")
     }
 
     /// Atomically debits `cost` credits from `api_key`. Returns `Ok(remaining)` or `Err(current_balance)`.
@@ -530,24 +825,321 @@ impl AppState {
         rec.total_credits_spent += cost;
         let rem = rec.credits;
         drop(rec);
+        self.add_local_spend(api_key, cost);
         self.metrics
             .total_credits_spent
             .fetch_add(cost, Ordering::Relaxed);
         Ok(rem)
     }
 
-    /// Records credits charged inline during an x402 settlement (bypassing `try_debit`).
-    pub fn record_inline_spend(&self, api_key: &str, credits: u64) {
-        if credits == 0 {
+    /// Reconciles post-execution dynamic cost (`actual_cost`) vs `pre_reserved` admission floor.
+    /// Keeps `tenants`, `spend_by_node[api_key][node_id]`, and local `metrics.total_credits_spent` in lockstep.
+    pub fn reconcile_execution_cost(
+        &self,
+        api_key: &str,
+        pre_reserved: u64,
+        actual_cost: u64,
+    ) -> u64 {
+        if actual_cost > pre_reserved {
+            let extra = actual_cost - pre_reserved;
+            let mut take = 0u64;
+            let mut rem = 0u64;
+            if let Some(mut rec) = self.tenants.get_mut(api_key) {
+                take = extra.min(rec.credits);
+                rec.credits -= take;
+                rec.total_credits_spent += take;
+                rem = rec.credits;
+            }
+            if take > 0 {
+                self.add_local_spend(api_key, take);
+                self.metrics
+                    .total_credits_spent
+                    .fetch_add(take, Ordering::Relaxed);
+            }
+            rem
+        } else {
+            let refund = pre_reserved - actual_cost;
+            let mut rem = 0u64;
+            if let Some(mut rec) = self.tenants.get_mut(api_key) {
+                rec.credits += refund;
+                rec.total_credits_spent = rec.total_credits_spent.saturating_sub(refund);
+                rem = rec.credits;
+            }
+            if refund > 0 {
+                self.sub_local_spend(api_key, refund);
+                self.metrics.sub_credits_spent(refund);
+            }
+            rem
+        }
+    }
+
+    /// Exports CRDT session, credit grant, per-node spend, replay-protection, and voucher state
+    /// for active-active peer replication. Intentionally excludes local `metrics` so each node
+    /// reports strictly its own locally settled revenue and `/api/fleet-stats` never double-counts.
+    pub fn export_peer_sync(&self) -> PeerSyncPayload {
+        PeerSyncPayload {
+            source_node_id: self.cfg.node_id.clone(),
+            exported_at_unix: chrono::Utc::now().timestamp(),
+            credit_grants: self
+                .credit_grants
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            spend_by_node: self
+                .spend_by_node
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            wallet_to_key: self
+                .wallet_to_key
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            settled_txs: self
+                .settled_txs
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect(),
+            voucher_channels: self
+                .voucher_channels
+                .iter()
+                .map(|e| e.value().clone())
+                .collect(),
+            dedicated_nodes: self
+                .dedicated_nodes
+                .iter()
+                .map(|e| e.value().clone())
+                .collect(),
+        }
+    }
+
+    /// Commutatively & idempotently merges an incoming peer CRDT payload into local state.
+    /// NEVER mutates local `self.metrics`. Returns `true` if any replicated state changed.
+    pub fn merge_peer_sync(&self, incoming: PeerSyncPayload) -> bool {
+        let mut changed = false;
+        let mut dirty_keys: HashSet<String> = HashSet::new();
+        let mut wallet_candidates: Vec<(String, String)> = incoming.wallet_to_key;
+
+        // 1. G-Set union of idempotent credit_grants
+        for (grant_id, grant) in incoming.credit_grants {
+            if let Some(ref w) = grant.wallet {
+                wallet_candidates.push((w.clone(), grant.api_key.clone()));
+            }
+            if !self.credit_grants.contains_key(&grant_id) {
+                dirty_keys.insert(grant.api_key.clone());
+                self.credit_grants.insert(grant_id, grant);
+                changed = true;
+            }
+        }
+
+        // 2. Per-node G-Counter max of spend_by_node
+        for (api_key, peer_spends) in incoming.spend_by_node {
+            let mut local_map = self.spend_by_node.entry(api_key.clone()).or_default();
+            for (node_id, spent) in peer_spends {
+                let slot = local_map.entry(node_id).or_insert(0);
+                if spent > *slot {
+                    *slot = spent;
+                    dirty_keys.insert(api_key.clone());
+                    changed = true;
+                }
+            }
+        }
+
+        // 3. Recompute affected tenants cleanly from CRDT grants & spends
+        for api_key in dirty_keys {
+            self.recompute_tenant_from_crdt(&api_key);
+        }
+
+        // 4. Merge wallet_to_key cleanly: both old & new api_keys stay valid in `tenants`,
+        //    and `wallet_to_key` deterministically converges on (largest balance, newest created_at, key).
+        for (wallet, candidate_key) in wallet_candidates {
+            if !self.tenants.contains_key(&candidate_key) {
+                self.recompute_tenant_from_crdt(&candidate_key);
+            }
+            let current = self.wallet_to_key.get(&wallet).map(|v| v.value().clone());
+            match current {
+                None => {
+                    self.wallet_to_key.insert(wallet, candidate_key);
+                    changed = true;
+                }
+                Some(existing_key) if existing_key != candidate_key => {
+                    let score = |k: &str| -> (u64, i64, String) {
+                        self.tenants
+                            .get(k)
+                            .map(|t| (t.credits, t.created_at_unix, t.api_key.clone()))
+                            .unwrap_or((0, 0, k.to_string()))
+                    };
+                    if score(&candidate_key) > score(&existing_key) {
+                        self.wallet_to_key.insert(wallet, candidate_key);
+                        changed = true;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 5. G-Set union of settled_txs (cross-node double-redemption prevention!)
+        for (tx_id, ts) in incoming.settled_txs {
+            if !self.settled_txs.contains_key(&tx_id) {
+                self.settled_txs.insert(tx_id, ts);
+                changed = true;
+            }
+        }
+
+        // 6. Max-register per channel_pda for voucher_channels
+        for vc in incoming.voucher_channels {
+            match self.voucher_channels.get_mut(&vc.channel_pda) {
+                Some(mut existing) => {
+                    if vc.highest_seq > existing.highest_seq
+                        || (vc.highest_seq == existing.highest_seq
+                            && vc.latest_cumulative > existing.latest_cumulative)
+                    {
+                        let max_settled = existing.settled_cumulative.max(vc.settled_cumulative);
+                        existing.highest_seq = vc.highest_seq;
+                        existing.latest_cumulative = vc.latest_cumulative;
+                        existing.latest_voucher = vc.latest_voucher;
+                        existing.settled_cumulative = max_settled;
+                        changed = true;
+                    } else if vc.settled_cumulative > existing.settled_cumulative {
+                        existing.settled_cumulative = vc.settled_cumulative;
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.voucher_channels.insert(vc.channel_pda.clone(), vc);
+                    changed = true;
+                }
+            }
+        }
+
+        // 7. Replicate dedicated node bindings
+        for dn in incoming.dedicated_nodes {
+            let should_insert = match self.dedicated_nodes.get(&dn.node_id) {
+                None => true,
+                Some(cur) => cur.status != "active" && dn.status == "active",
+            };
+            if should_insert {
+                self.dedicated_nodes.insert(dn.node_id.clone(), dn);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save_snapshot();
+        }
+        changed
+    }
+
+    /// Immediately pushes local CRDT state to all configured peers with a short 600ms timeout
+    /// (called right after `verify_and_settle` so the customer's next request never 402s on another node).
+    pub async fn push_sync_to_peers(&self) {
+        let peers: Vec<String> = self
+            .cfg
+            .peer_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if peers.is_empty() {
             return;
         }
-        if let Some(mut rec) = self.tenants.get_mut(api_key) {
-            rec.total_requests = rec.total_requests.saturating_add(1);
-            rec.total_credits_spent = rec.total_credits_spent.saturating_add(credits);
+        let payload = self.export_peer_sync();
+        let futs = peers.into_iter().map(|peer| {
+            let url = format!("{peer}/internal/sync");
+            let payload_ref = &payload;
+            async move {
+                match self
+                    .http
+                    .post(&url)
+                    .bearer_auth(&self.cfg.admin_secret)
+                    .timeout(Duration::from_millis(600))
+                    .json(payload_ref)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(peer_reply) = resp.json::<PeerSyncPayload>().await {
+                            self.merge_peer_sync(peer_reply);
+                        }
+                    }
+                    Ok(resp) => {
+                        warn!(peer = %url, status = %resp.status(), "peer sync push rejected");
+                    }
+                    Err(e) => {
+                        warn!(peer = %url, error = %e, "peer sync push failed (non-fatal)");
+                    }
+                }
+            }
+        });
+        join_all(futs).await;
+    }
+
+    /// Background active-active CRDT sync loop: every 5s pulls `GET /internal/sync` and pushes
+    /// `POST /internal/sync` across all configured `HOLO_PEER_URLS`.
+    pub fn spawn_peer_sync_loop(self: Arc<Self>) {
+        let peers: Vec<String> = self
+            .cfg
+            .peer_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if peers.is_empty() {
+            return;
         }
-        self.metrics
-            .total_credits_spent
-            .fetch_add(credits, Ordering::Relaxed);
+        tokio::spawn(async move {
+            loop {
+                for peer in &peers {
+                    let url = format!("{peer}/internal/sync");
+                    // 1. Pull peer state
+                    match self
+                        .http
+                        .get(&url)
+                        .bearer_auth(&self.cfg.admin_secret)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(incoming) = resp.json::<PeerSyncPayload>().await {
+                                self.merge_peer_sync(incoming);
+                            }
+                        }
+                        Ok(resp) => {
+                            warn!(peer = %url, status = %resp.status(), "peer sync pull HTTP error");
+                        }
+                        Err(e) => {
+                            warn!(peer = %url, error = %e, "peer sync pull unreachable");
+                        }
+                    }
+
+                    // 2. Push local state
+                    let payload = self.export_peer_sync();
+                    match self
+                        .http
+                        .post(&url)
+                        .bearer_auth(&self.cfg.admin_secret)
+                        .timeout(Duration::from_secs(2))
+                        .json(&payload)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(reply) = resp.json::<PeerSyncPayload>().await {
+                                self.merge_peer_sync(reply);
+                            }
+                        }
+                        Ok(resp) => {
+                            warn!(peer = %url, status = %resp.status(), "peer sync push HTTP error");
+                        }
+                        Err(e) => {
+                            warn!(peer = %url, error = %e, "peer sync push unreachable");
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
     }
 
     /// Selects a healthy Plane 1 leaf node (or tenant's pinned dedicated leaf if provisioned!).

@@ -423,6 +423,7 @@ pub async fn verify_and_settle(
         .metrics
         .total_x402_settlements
         .fetch_add(1, Ordering::Relaxed);
+    state.push_sync_to_peers().await;
     Ok(outcome)
 }
 
@@ -509,14 +510,11 @@ fn settle_solana_voucher(
             .fetch_add(delta_paid, Ordering::Relaxed);
     }
 
-    // Convert any excess voucher delta into prepaid credits on the wallet's session
+    // Record idempotent CRDT credit grant + inline spend so active-active peers converge cleanly
     let credits_minted = delta_paid / unit_price.max(1);
-    let net_mint = credits_minted.saturating_sub(credits_to_charge);
-    let (api_key, remaining) = state.credit_wallet(&voucher.payer, net_mint);
-    if credits_to_charge > 0 {
-        state.record_inline_spend(&api_key, credits_to_charge);
-        state.save_snapshot();
-    }
+    let grant_id = format!("x402:voucher:{}:{}", voucher.channel_pda, voucher.seq);
+    let (api_key, remaining) =
+        state.credit_wallet_with_grant(grant_id, &voucher.payer, credits_minted, credits_to_charge);
 
     Ok(SettlementOutcome {
         api_key,
@@ -638,16 +636,14 @@ async fn settle_solana_exact(
             .fetch_add(transfer.amount, Ordering::Relaxed);
     }
 
-    let minted = if override_min_usdc.is_some() {
+    let grant_credits = if override_min_usdc.is_some() {
         0 // Fixed-SKU purchase (e.g. dedicated node)
     } else {
-        (transfer.amount / unit_price.max(1)).saturating_sub(credits_to_charge)
+        transfer.amount / unit_price.max(1)
     };
-    let (api_key, remaining) = state.credit_wallet(&transfer.payer, minted);
-    if credits_to_charge > 0 {
-        state.record_inline_spend(&api_key, credits_to_charge);
-        state.save_snapshot();
-    }
+    let grant_id = format!("x402:exact:{tx_sig}");
+    let (api_key, remaining) =
+        state.credit_wallet_with_grant(grant_id, &transfer.payer, grant_credits, credits_to_charge);
 
     Ok(SettlementOutcome {
         api_key,
@@ -831,19 +827,14 @@ async fn settle_elysium_noflowers(
         .insert(tx_hash.clone(), chrono::Utc::now().timestamp());
     state.metrics.add_noflowers_wei(settled_wei);
 
-    let net_mint = if override_min_usdc.is_some() {
+    let grant_credits = if override_min_usdc.is_some() {
         0 // Fixed-SKU purchase (e.g. dedicated Cherry node)
     } else {
-        state
-            .cfg
-            .session_topup_credits
-            .saturating_sub(credits_to_charge)
+        state.cfg.session_topup_credits
     };
-    let (api_key, remaining) = state.credit_wallet(&payer_evm, net_mint);
-    if credits_to_charge > 0 {
-        state.record_inline_spend(&api_key, credits_to_charge);
-        state.save_snapshot();
-    }
+    let grant_id = format!("x402:elysium:{tx_hash}");
+    let (api_key, remaining) =
+        state.credit_wallet_with_grant(grant_id, &payer_evm, grant_credits, credits_to_charge);
 
     Ok(SettlementOutcome {
         api_key,
