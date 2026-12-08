@@ -278,6 +278,7 @@ async function computeFleetStats(env: Env) {
       httpRequests: nodeHttpRequests,
       x402Challenges: nodeX402Challenges,
       x402Settlements: nodeX402Settlements,
+      settledUsd: Number(nodeSettledRevUsd.toFixed(6)),
       cacheHits: nodeCacheHits,
       ...(errors.length > 0 ? { error: errors.join("; ") } : {}),
     };
@@ -619,14 +620,16 @@ function renderHtml(env: Env): string {
       <span class="plane-chip">Dedicated Nodes: <b id="fl-ded">&mdash;</b></span>
     </div>
 
+    <div style="overflow-x:auto;">
     <table style="margin-bottom:4px;">
       <thead>
-        <tr><th>Node</th><th>Region</th><th>Gateway</th><th>Leaf / Slot</th><th>Reqs / 402s</th><th>Latency</th><th>Cherry Burn</th></tr>
+        <tr><th>Node</th><th>Region</th><th>Gateway</th><th>Leaf / Slot</th><th>Reqs / Unpaid 402s</th><th>Paid</th><th>Latency</th><th>Cherry Burn</th></tr>
       </thead>
       <tbody id="fl-nodes">
-        <tr><td colspan="7" style="color:var(--mut);">Querying live bare-metal nodes…</td></tr>
+        <tr><td colspan="8" style="color:var(--mut);">Querying live bare-metal nodes…</td></tr>
       </tbody>
     </table>
+    </div>
   </div>
   <script>
     (function(){
@@ -738,12 +741,18 @@ function renderHtml(env: Env): string {
                 ? '<span class="pill">TIP #' + fmtInt(n.slot) + '</span>'
                 : (n.healthy ? '<span class="pill warn">SYNCING' + (n.slot > 0 ? ' #' + fmtInt(n.slot) : '') + '</span>' : '<span class="pill bad">OFFLINE</span>');
               var lat = n.leafHealthy ? (fmtInt(n.rttMs) + 'ms leaf') : (fmtInt(n.gatewayRttMs) + 'ms gw');
+              var paidCount = Number(n.x402Settlements || 0);
+              var paidUsd = Number(n.settledUsd || 0);
+              var paidHtml = (paidCount > 0 || paidUsd > 0)
+                ? '<span class="hi">' + fmtInt(paidCount) + ' · ' + fmtUsd(paidUsd) + '</span>'
+                : '<span style="color:var(--mut);">0 · $0.00</span>';
               return '<tr>' +
                 '<td><a href="' + esc(n.url) + '/health">' + esc(n.name) + '</a></td>' +
                 '<td>' + esc(n.region) + '</td>' +
                 '<td>' + gwPill + '</td>' +
                 '<td>' + leafPill + '</td>' +
                 '<td>' + fmtInt(n.httpRequests) + ' / ' + fmtInt(n.x402Challenges) + '</td>' +
+                '<td>' + paidHtml + '</td>' +
                 '<td>' + lat + '</td>' +
                 '<td>€' + Number(n.hourlyBurnEur || 0).toFixed(3) + '/hr</td>' +
               '</tr>';
