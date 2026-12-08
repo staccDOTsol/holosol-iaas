@@ -635,39 +635,89 @@ impl AppState {
         self.evm_upstreams.get(chain).cloned()
     }
 
-    /// Background task: probes every Plane 1 leaf every 2s for `getSlot` & drains lagging nodes (> max_slot_lag).
+    /// Probes every configured Plane 1 Solana leaf via `getHealth` AND `getSlot` concurrently.
+    /// Marks a leaf `healthy = true` ONLY when `getHealth` returns `"ok"` AND its slot lag
+    /// relative to the highest observed leaf slot is `<= max_slot_lag`.
+    pub async fn probe_leaves_once(&self) {
+        let slot_body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
+        let health_body = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"getHealth"});
+        let count = self.cfg.leaf_urls.len();
+        let mut results: Vec<(usize, bool, Option<u64>, u64)> = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let url = self.cfg.leaf_urls[i].clone();
+            let t0 = Instant::now();
+            let (health_res, slot_res) = tokio::join!(
+                self.http
+                    .post(&url)
+                    .timeout(Duration::from_secs(3))
+                    .json(&health_body)
+                    .send(),
+                self.http
+                    .post(&url)
+                    .timeout(Duration::from_secs(3))
+                    .json(&slot_body)
+                    .send(),
+            );
+            let rtt = t0.elapsed().as_millis() as u64;
+
+            let health_ok = match health_res {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("result")
+                            .and_then(|res| res.as_str())
+                            .map(|s| s == "ok")
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+
+            let slot_opt = match slot_res {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("result").and_then(|s| s.as_u64())),
+                _ => None,
+            };
+
+            results.push((i, health_ok, slot_opt, rtt));
+        }
+
+        let max_slot = results
+            .iter()
+            .filter_map(|(_, _, slot, _)| *slot)
+            .max()
+            .unwrap_or(0);
+
+        for (i, health_ok, slot_opt, rtt) in results {
+            if let Some(mut h) = self.leaf_health.get_mut(&i) {
+                h.last_checked = Instant::now();
+                h.last_rtt_ms = rtt;
+                if let Some(slot) = slot_opt {
+                    h.slot = slot;
+                }
+                let lag_ok = match slot_opt {
+                    Some(slot) => {
+                        max_slot == 0 || max_slot.saturating_sub(slot) <= self.cfg.max_slot_lag
+                    }
+                    None => false,
+                };
+                h.healthy = health_ok && lag_ok;
+            }
+        }
+    }
+
+    /// Background task: probes every Plane 1 leaf every 2s for `getHealth` + `getSlot` & drains lagging nodes (> max_slot_lag).
     /// Also periodically flushes metrics + tenant snapshot every 30s so counters survive restarts.
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
-            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
             let mut ticks: u64 = 0;
             loop {
-                let count = self.cfg.leaf_urls.len();
-                for i in 0..count {
-                    let url = self.cfg.leaf_urls[i].clone();
-                    let t0 = Instant::now();
-                    let res = self.http.post(&url).json(&body).send().await;
-                    let rtt = t0.elapsed().as_millis() as u64;
-                    if let Some(mut h) = self.leaf_health.get_mut(&i) {
-                        h.last_checked = Instant::now();
-                        h.last_rtt_ms = rtt;
-                        match res {
-                            Ok(r) if r.status().is_success() => {
-                                if let Ok(v) = r.json::<Value>().await
-                                    && let Some(slot) = v.get("result").and_then(|s| s.as_u64())
-                                {
-                                    h.healthy = true;
-                                    h.slot = slot;
-                                } else {
-                                    h.healthy = false;
-                                }
-                            }
-                            _ => {
-                                h.healthy = false;
-                            }
-                        }
-                    }
-                }
+                self.probe_leaves_once().await;
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(15) {
                     self.save_snapshot();
@@ -675,5 +725,81 @@ impl AppState {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use clap::Parser;
+    use holo_common::rpc::JsonRpcRequest;
+    use serde_json::json;
+
+    async fn spawn_mock_solana_leaf(health_ok: bool, slot: u64) -> String {
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<JsonRpcRequest>| async move {
+                match req.method.as_str() {
+                    "getHealth" if health_ok => {
+                        Json(json!({"jsonrpc": "2.0", "id": req.id, "result": "ok"}))
+                    }
+                    "getHealth" => Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "error": {
+                            "code": -32005,
+                            "message": "Node is behind by 4200 slots",
+                            "data": { "numSlotsBehind": 4200 }
+                        }
+                    })),
+                    "getSlot" => Json(json!({"jsonrpc": "2.0", "id": req.id, "result": slot})),
+                    _ => Json(json!({"jsonrpc": "2.0", "id": req.id, "result": null})),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn single_leaf_health_probe_stays_unhealthy_while_agave_is_behind() {
+        let lagging_url = spawn_mock_solana_leaf(false, 478_800_000).await;
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.leaf_urls = vec![lagging_url];
+        cfg.state_path = format!(
+            "/tmp/holo-gw-health-single-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        let state = AppState::new(cfg);
+
+        state.probe_leaves_once().await;
+        let h = state.leaf_health.get(&0).unwrap();
+        assert!(!h.healthy, "single leaf behind on getHealth must NOT be marked healthy");
+        assert_eq!(h.slot, 478_800_000);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn multi_leaf_health_probe_requires_both_gethealth_ok_and_slot_lag_within_limit() {
+        let tip_url = spawn_mock_solana_leaf(true, 478_900_100).await;
+        let lag_url = spawn_mock_solana_leaf(true, 478_900_050).await; // 50 slots behind (> 8)
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.leaf_urls = vec![tip_url, lag_url];
+        cfg.max_slot_lag = 8;
+        cfg.state_path = format!(
+            "/tmp/holo-gw-health-multi-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        let state = AppState::new(cfg);
+
+        state.probe_leaves_once().await;
+        assert!(state.leaf_health.get(&0).unwrap().healthy);
+        assert!(!state.leaf_health.get(&1).unwrap().healthy);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 }

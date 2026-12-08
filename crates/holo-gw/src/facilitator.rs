@@ -275,6 +275,25 @@ pub fn build_agent_guide(state: &AppState) -> Value {
     })
 }
 
+/// Computes the NOFLOWERS wei amount corresponding to `target_micro_usdc`, scaled proportionally
+/// from `cfg.noflowers_session_wei` (which buys `session_topup_credits * micro_usdc_per_credit`).
+/// Uses ceiling division so rounding never under-prices fixed SKUs (e.g. $299 dedicated nodes).
+pub fn scaled_noflowers_wei_for_micro_usdc(
+    cfg: &crate::config::GwConfig,
+    target_micro_usdc: u64,
+) -> u128 {
+    let session_nf_wei: u128 = cfg
+        .noflowers_session_wei
+        .parse()
+        .unwrap_or(100_000_000_000_000_000_000u128);
+    let session_usdc = (cfg.session_topup_credits as u128)
+        .saturating_mul(cfg.micro_usdc_per_credit as u128)
+        .max(1);
+    session_nf_wei
+        .saturating_mul(target_micro_usdc as u128)
+        .div_ceil(session_usdc)
+}
+
 /// Builds a `PaymentRequired` challenge specifically for 1-click Cherry dedicated node deployment.
 pub fn build_node_deploy_payment_required(
     state: &AppState,
@@ -290,6 +309,7 @@ pub fn build_node_deploy_payment_required(
         .saturating_mul(cfg.lamports_per_credit)
         .checked_div(cfg.micro_usdc_per_credit.max(1))
         .unwrap_or(2_000_000_000);
+    let nf_amt = scaled_noflowers_wei_for_micro_usdc(cfg, usdc_amt);
 
     PaymentRequired {
         x402_version: X402_VERSION,
@@ -335,7 +355,7 @@ pub fn build_node_deploy_payment_required(
             PaymentRequirements {
                 scheme: "exact".into(),
                 network: cfg.elysium_network.clone(),
-                amount: cfg.noflowers_session_wei.clone(),
+                amount: nf_amt.to_string(),
                 asset: cfg.noflowers_token.clone(),
                 pay_to: cfg.pay_to_evm.clone(),
                 max_timeout_seconds: 120,
@@ -389,7 +409,7 @@ pub async fn verify_and_settle(
             settle_solana_exact(state, payload, credits_to_charge, override_min_usdc).await?
         }
         ("exact", n) if n == state.cfg.elysium_network => {
-            settle_elysium_noflowers(state, payload, credits_to_charge).await?
+            settle_elysium_noflowers(state, payload, credits_to_charge, override_min_usdc).await?
         }
         _ => {
             return Err(format!(
@@ -639,12 +659,90 @@ async fn settle_solana_exact(
     })
 }
 
+/// Verifies an EVM `eth_getTransactionReceipt` JSON object for a qualifying ERC-20 `Transfer`
+/// log of `target_token` to exact 32-byte padded `pay_to_evm` with value `>= min_wei`.
+/// Accepts both `"0x1"` and `"0x01"` receipt statuses. Returns `(from_address, amount_wei)`.
+pub fn verify_erc20_transfer_receipt(
+    receipt: &Value,
+    target_token: &str,
+    pay_to_evm: &str,
+    min_wei: u128,
+) -> Result<(String, u128), String> {
+    let status_ok = receipt
+        .get("status")
+        .and_then(|s| s.as_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "0x1" | "0x01"))
+        .unwrap_or(false);
+    if !status_ok {
+        return Err("Elysium tx reverted (status != 0x1)".into());
+    }
+
+    let target_token_norm = target_token.trim().to_ascii_lowercase();
+    let target_to_suffix = pay_to_evm
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_lowercase();
+    if target_to_suffix.len() != 40 || !target_to_suffix.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("invalid EVM recipient address: {pay_to_evm}"));
+    }
+    let expected_to_topic = format!("0x{:0>64}", target_to_suffix);
+
+    if let Some(logs) = receipt.get("logs").and_then(|l| l.as_array()) {
+        for log in logs {
+            let addr = log
+                .get("address")
+                .and_then(|a| a.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if addr != target_token_norm {
+                continue;
+            }
+            let Some(topics) = log.get("topics").and_then(|t| t.as_array()) else {
+                continue;
+            };
+            if topics.len() < 3 {
+                continue;
+            }
+            let t0 = topics[0].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let t1 = topics[1].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let t2 = topics[2].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            if t0 != ERC20_TRANSFER_TOPIC0 || t2 != expected_to_topic {
+                continue;
+            }
+            // Enforce canonical 32-byte topic for `from` address as well
+            let t1_hex = t1.strip_prefix("0x").unwrap_or("");
+            if t1_hex.len() != 64 || !t1_hex[..24].chars().all(|c| c == '0') {
+                continue;
+            }
+            let data_hex = log
+                .get("data")
+                .and_then(|d| d.as_str())
+                .unwrap_or("0x0")
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            let amount_wei = u128::from_str_radix(data_hex, 16).unwrap_or(0);
+            if amount_wei >= min_wei {
+                let from_addr = format!("0x{}", &t1_hex[24..]);
+                return Ok((from_addr, amount_wei));
+            }
+        }
+    }
+
+    Err(format!(
+        "no qualifying NOFLOWERS Transfer >= {min_wei} wei to {pay_to_evm}"
+    ))
+}
+
 /// Mode A/C (Multi-chain): Elysium `eip155:99901` `NOFLOWERS` (`0xF761f24d99Df4717DE6ba8d5543b39440a6B726b`)
 /// ERC-20 transfer receipt verification against `https://rpc.montramarkets.xyz`.
 async fn settle_elysium_noflowers(
     state: &Arc<AppState>,
     payload: &PaymentPayload,
     credits_to_charge: u64,
+    override_min_usdc: Option<u64>,
 ) -> Result<SettlementOutcome, String> {
     let tx_hash = payload
         .payload
@@ -661,11 +759,15 @@ async fn settle_elysium_noflowers(
         return Err(format!("Elysium tx {tx_hash} already redeemed"));
     }
 
-    let min_wei: u128 = state
-        .cfg
-        .noflowers_session_wei
-        .parse()
-        .unwrap_or(100_000_000_000_000_000_000u128);
+    let min_wei: u128 = if let Some(ov_usdc) = override_min_usdc {
+        scaled_noflowers_wei_for_micro_usdc(&state.cfg, ov_usdc)
+    } else {
+        state
+            .cfg
+            .noflowers_session_wei
+            .parse()
+            .unwrap_or(100_000_000_000_000_000_000u128)
+    };
 
     let (payer_evm, settled_wei) = if state.cfg.dev_offline_settle {
         let payer = payload
@@ -674,12 +776,20 @@ async fn settle_elysium_noflowers(
             .and_then(|v| v.as_str())
             .unwrap_or("0x0000000000000000000000000000000000000001")
             .to_lowercase();
-        let wei = payload
-            .payload
-            .get("amountWei")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<u128>().ok())
-            .unwrap_or(min_wei);
+        let wei = match payload.payload.get("amountWei").and_then(|v| v.as_str()) {
+            Some(s) => {
+                let parsed = s
+                    .parse::<u128>()
+                    .map_err(|_| format!("invalid payload.amountWei: {s}"))?;
+                if parsed < min_wei {
+                    return Err(format!(
+                        "tx {tx_hash} NOFLOWERS amount {parsed} < required {min_wei} wei"
+                    ));
+                }
+                parsed
+            }
+            None => min_wei,
+        };
         (payer, wei)
     } else {
         let rpc_body = json!({
@@ -704,59 +814,15 @@ async fn settle_elysium_noflowers(
             .filter(|v| !v.is_null())
             .ok_or_else(|| format!("Elysium tx {tx_hash} not yet confirmed"))?;
 
-        if receipt.get("status").and_then(|s| s.as_str()) != Some("0x1") {
-            return Err("Elysium tx reverted (status != 0x1)".into());
-        }
-
-        let target_token = state.cfg.noflowers_token.to_lowercase();
-        let target_to_suffix = state
-            .cfg
-            .pay_to_evm
-            .trim_start_matches("0x")
-            .to_lowercase();
-        let mut matched: Option<(String, u128)> = None;
-
-        if let Some(logs) = receipt.get("logs").and_then(|l| l.as_array()) {
-            for log in logs {
-                let addr = log
-                    .get("address")
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if addr != target_token {
-                    continue;
-                }
-                let Some(topics) = log.get("topics").and_then(|t| t.as_array()) else {
-                    continue;
-                };
-                if topics.len() < 3 {
-                    continue;
-                }
-                let t0 = topics[0].as_str().unwrap_or("").to_lowercase();
-                let t1 = topics[1].as_str().unwrap_or("").to_lowercase();
-                let t2 = topics[2].as_str().unwrap_or("").to_lowercase();
-                if t0 != ERC20_TRANSFER_TOPIC0 || !t2.ends_with(&target_to_suffix) {
-                    continue;
-                }
-                let data_hex = log
-                    .get("data")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("0x0")
-                    .trim_start_matches("0x");
-                let amount_wei = u128::from_str_radix(data_hex, 16).unwrap_or(0);
-                if amount_wei >= min_wei {
-                    let from_addr = format!("0x{}", &t1[t1.len().saturating_sub(40)..]);
-                    matched = Some((from_addr, amount_wei));
-                    break;
-                }
-            }
-        }
-        matched.ok_or_else(|| {
-            warn!(tx = %tx_hash, "no qualifying NOFLOWERS Transfer log found on Elysium");
-            format!(
-                "tx {tx_hash} has no NOFLOWERS Transfer >= {min_wei} wei to {}",
-                state.cfg.pay_to_evm
-            )
+        verify_erc20_transfer_receipt(
+            receipt,
+            &state.cfg.noflowers_token,
+            &state.cfg.pay_to_evm,
+            min_wei,
+        )
+        .map_err(|reason| {
+            warn!(tx = %tx_hash, reason = %reason, "NOFLOWERS receipt verification rejected");
+            format!("tx {tx_hash}: {reason}")
         })?
     };
 
@@ -765,10 +831,14 @@ async fn settle_elysium_noflowers(
         .insert(tx_hash.clone(), chrono::Utc::now().timestamp());
     state.metrics.add_noflowers_wei(settled_wei);
 
-    let net_mint = state
-        .cfg
-        .session_topup_credits
-        .saturating_sub(credits_to_charge);
+    let net_mint = if override_min_usdc.is_some() {
+        0 // Fixed-SKU purchase (e.g. dedicated Cherry node)
+    } else {
+        state
+            .cfg
+            .session_topup_credits
+            .saturating_sub(credits_to_charge)
+    };
     let (api_key, remaining) = state.credit_wallet(&payer_evm, net_mint);
     if credits_to_charge > 0 {
         state.record_inline_spend(&api_key, credits_to_charge);
@@ -795,5 +865,207 @@ pub fn outcome_to_payment_response(o: &SettlementOutcome) -> PaymentResponse {
         credits_remaining: Some(o.credits_remaining),
         session_token: Some(o.api_key.clone()),
         error_reason: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GwConfig;
+    use axum::{Json, Router, routing::post};
+    use clap::Parser;
+    use holo_common::rpc::JsonRpcRequest;
+
+    const TEST_PAY_TO: &str = "0x8A19000000000000000000000000000000003FC1";
+    const TEST_FROM_TOPIC: &str =
+        "0x000000000000000000000000111111111111111111111111111111111111cafe";
+    const TEST_TO_TOPIC: &str =
+        "0x0000000000000000000000008a19000000000000000000000000000000003fc1";
+
+    #[test]
+    fn dedicated_node_noflowers_quote_scales_by_299x_for_299_usd_node() {
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = format!(
+            "/tmp/holo-gw-fac-quote-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        cfg.noflowers_session_wei = "100000000000000000000".into(); // 100 NOFLOWERS ($1)
+        cfg.session_topup_credits = 200_000;
+        cfg.micro_usdc_per_credit = 5; // $1 session
+        cfg.dedicated_node_micro_usdc = 299_000_000; // $299 dedicated node
+        let state = AppState::new(cfg);
+
+        let pr = build_node_deploy_payment_required(&state, "solana", "DE-Frankfurt", "epyc");
+        let nf_req = pr
+            .accepts
+            .iter()
+            .find(|a| a.network == state.cfg.elysium_network)
+            .expect("NOFLOWERS payment requirement");
+        // 299 * 100 NOFLOWERS = 29,900 * 10^18 wei
+        assert_eq!(nf_req.amount, "29900000000000000000000");
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[test]
+    fn erc20_transfer_receipt_verification_enforces_status_and_exact_padded_topics() {
+        let token = holo_common::x402::NOFLOWERS_TOKEN_ADDRESS;
+        let hundred_nf: u128 = 100_000_000_000_000_000_000;
+        let data_100_nf = format!("0x{:064x}", hundred_nf);
+
+        // 1. Accepts status "0x1"
+        let receipt_ok = json!({
+            "status": "0x1",
+            "logs": [{
+                "address": token,
+                "topics": [ERC20_TRANSFER_TOPIC0, TEST_FROM_TOPIC, TEST_TO_TOPIC],
+                "data": data_100_nf
+            }]
+        });
+        let (from, amt) =
+            verify_erc20_transfer_receipt(&receipt_ok, token, TEST_PAY_TO, hundred_nf).unwrap();
+        assert_eq!(from, "0x111111111111111111111111111111111111cafe");
+        assert_eq!(amt, hundred_nf);
+
+        // 2. Accepts status "0x01"
+        let receipt_0x01 = json!({
+            "status": "0x01",
+            "logs": [{
+                "address": token.to_lowercase(),
+                "topics": [ERC20_TRANSFER_TOPIC0, TEST_FROM_TOPIC, TEST_TO_TOPIC],
+                "data": data_100_nf
+            }]
+        });
+        assert!(verify_erc20_transfer_receipt(&receipt_0x01, token, TEST_PAY_TO, hundred_nf).is_ok());
+
+        // 3. Rejects reverted status "0x0"
+        let receipt_reverted = json!({
+            "status": "0x0",
+            "logs": [{
+                "address": token,
+                "topics": [ERC20_TRANSFER_TOPIC0, TEST_FROM_TOPIC, TEST_TO_TOPIC],
+                "data": data_100_nf
+            }]
+        });
+        assert!(
+            verify_erc20_transfer_receipt(&receipt_reverted, token, TEST_PAY_TO, hundred_nf).is_err()
+        );
+
+        // 4. Rejects spoofed topics[2] with non-zero upper 12 bytes (would have bypassed `.ends_with`)
+        let spoofed_to_topic =
+            "0xdeadbeef00000000000000008a19000000000000000000000000000000003fc1";
+        let receipt_spoof = json!({
+            "status": "0x1",
+            "logs": [{
+                "address": token,
+                "topics": [ERC20_TRANSFER_TOPIC0, TEST_FROM_TOPIC, spoofed_to_topic],
+                "data": data_100_nf
+            }]
+        });
+        assert!(
+            verify_erc20_transfer_receipt(&receipt_spoof, token, TEST_PAY_TO, hundred_nf).is_err()
+        );
+
+        // 5. Rejects underpayment (e.g. $1 session tx submitted for $299 dedicated node)
+        let dedicated_min: u128 = 29_900_000_000_000_000_000_000;
+        assert!(
+            verify_erc20_transfer_receipt(&receipt_ok, token, TEST_PAY_TO, dedicated_min).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_elysium_noflowers_enforces_scaled_dedicated_node_min_wei_and_mints_zero_credits() {
+        let token = holo_common::x402::NOFLOWERS_TOKEN_ADDRESS;
+        let tx_underpaid = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let tx_full = "0x2222222222222222222222222222222222222222222222222222222222222222";
+        let underpaid_wei: u128 = 100_000_000_000_000_000_000; // 100 NOFLOWERS ($1)
+        let full_wei: u128 = 29_900_000_000_000_000_000_000; // 29,900 NOFLOWERS ($299)
+
+        let mock_app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<JsonRpcRequest>| async move {
+                let tx = req
+                    .params
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let amount = if tx == tx_full { full_wei } else { underpaid_wei };
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req.id,
+                    "result": {
+                        "status": "0x01",
+                        "logs": [{
+                            "address": token,
+                            "topics": [ERC20_TRANSFER_TOPIC0, TEST_FROM_TOPIC, TEST_TO_TOPIC],
+                            "data": format!("0x{:064x}", amount)
+                        }]
+                    }
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = format!(
+            "/tmp/holo-gw-nf-ded-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        cfg.dev_offline_settle = false; // Real JSON-RPC receipt path!
+        cfg.elysium_rpc = format!("http://{addr}");
+        cfg.pay_to_evm = TEST_PAY_TO.into();
+        cfg.dedicated_node_micro_usdc = 299_000_000;
+        let state = AppState::new(cfg);
+
+        let pr = build_node_deploy_payment_required(&state, "base", "DE-Frankfurt", "epyc");
+        let nf_accepted = pr
+            .accepts
+            .iter()
+            .find(|a| a.network == state.cfg.elysium_network)
+            .unwrap()
+            .clone();
+
+        // 1. $1 (100 NOFLOWERS) tx MUST be rejected for $299 dedicated node
+        let bad_payload = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: nf_accepted.clone(),
+            payload: json!({ "txHash": tx_underpaid }),
+            extensions: None,
+        };
+        let err = verify_and_settle(&state, &bad_payload, 0, Some(299_000_000))
+            .await
+            .unwrap_err();
+        assert!(err.contains("29900000000000000000000"), "unexpected err: {err}");
+        assert!(!state.settled_txs.contains_key(tx_underpaid));
+
+        // 2. Full 29,900 NOFLOWERS tx succeeds, mints 0 RPC credits (fixed-SKU), and records wei
+        let ok_payload = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: nf_accepted,
+            payload: json!({ "txHash": tx_full }),
+            extensions: None,
+        };
+        let outcome = verify_and_settle(&state, &ok_payload, 0, Some(299_000_000))
+            .await
+            .unwrap();
+        assert_eq!(outcome.credits_remaining, 0);
+        assert_eq!(outcome.payer, "0x111111111111111111111111111111111111cafe");
+        assert_eq!(state.metrics.noflowers_wei_settled(), full_wei);
+
+        // 3. Replay of same txHash rejected
+        assert!(
+            verify_and_settle(&state, &ok_payload, 0, Some(299_000_000))
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 }
