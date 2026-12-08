@@ -5,7 +5,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 echo "=== [1/7] Packages, sysctl & needrestart guard ==="
 apt-get update -y
-apt-get install -y build-essential pkg-config libssl-dev libclang-dev cmake protobuf-compiler \
+apt-get install -y build-essential pkg-config libssl-dev libclang-dev libudev-dev libusb-1.0-0-dev cmake protobuf-compiler \
   curl git jq zstd btrfs-progs nvme-cli wireguard caddy ufw openssl
 
 if [ -d /etc/needrestart/conf.d ]; then
@@ -167,6 +167,7 @@ After=network-online.target
 [Service]
 Type=simple
 LimitNOFILE=1000000
+LimitMEMLOCK=infinity
 MemorySwapMax=0
 ExecStart=/mnt/holosol/bin/agave-validator \
   --no-voting \
@@ -179,9 +180,15 @@ ExecStart=/mnt/holosol/bin/agave-validator \
   --full-rpc-api \
   --enable-rpc-transaction-history \
   --geyser-plugin-config /etc/holosol/geyser.json \
+  --private-rpc \
   --rpc-bind-address 127.0.0.1 \
   --rpc-port 8899 \
-  --dynamic-port-range 8000-8020 \
+  --dynamic-port-range 8000-8030 \
+  --known-validator 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2 \
+  --known-validator GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ \
+  --known-validator DE1bawNcRJB9rVm3buyMVfr8mBEoyyu73NBovf2oXJsJ \
+  --known-validator CakcnaRDHka2gXyfbEd2d3xsvkJkqsLw2akB3zsN1D2S \
+  --only-known-rpc \
   --limit-ledger-size 50000000 \
   --wal-recovery-mode skip_any_corrupted_record \
   --entrypoint entrypoint.mainnet-beta.solana.com:8001 \
