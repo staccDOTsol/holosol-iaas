@@ -1,0 +1,137 @@
+use clap::Parser;
+use holo_common::x402::{
+    ELYSIUM_CAIP2, ELYSIUM_RPC_DEFAULT, NOFLOWERS_TOKEN_ADDRESS, SOLANA_MAINNET_CAIP2,
+    USDC_MAINNET_MINT,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Parser, Serialize, Deserialize)]
+#[command(name = "holo-gw", about = "Holosol Plane 0 x402 v2 Solana RPC + WSS + Cherry 1-Click Gateway")]
+pub struct GwConfig {
+    /// Listen bind address (e.g. 0.0.0.0:8080)
+    #[arg(long, env = "HOLO_GW_BIND", default_value = "0.0.0.0:8080")]
+    pub bind: String,
+
+    /// Public base URL advertised in x402 PaymentRequired resource.url
+    #[arg(long, env = "HOLO_PUBLIC_URL", default_value = "https://rpc.holosol.xyz")]
+    pub public_url: String,
+
+    /// Comma-separated Plane 1 Holosol Agave HTTP RPC leaf URLs
+    #[arg(long, env = "HOLO_LEAF_URLS", value_delimiter = ',', default_value = "http://127.0.0.1:8899")]
+    pub leaf_urls: Vec<String>,
+
+    /// Comma-separated Plane 1 Holosol Agave WebSocket URLs (paired with leaf_urls)
+    #[arg(long, env = "HOLO_LEAF_WS_URLS", value_delimiter = ',', default_value = "ws://127.0.0.1:8900")]
+    pub leaf_ws_urls: Vec<String>,
+
+    /// Plane 2 + Plane 3 Holosol Indexer & E8 Archive HTTP URL
+    #[arg(long, env = "HOLO_INDEXER_URL", default_value = "http://127.0.0.1:8891")]
+    pub indexer_url: String,
+
+    /// Optional separate Plane 3 E8 Archive URL (defaults to indexer_url)
+    #[arg(long, env = "HOLO_ARCHIVE_URL")]
+    pub archive_url: Option<String>,
+
+    /// Optional upstream SWQoS / Jito / Sender endpoints for Plane 4 sendTransaction fanout
+    #[arg(long, env = "HOLO_SENDTX_FANOUT_URLS", value_delimiter = ',')]
+    pub sendtx_fanout_urls: Vec<String>,
+
+    /// Max allowed slot lag before draining a leaf node from rotation
+    #[arg(long, env = "HOLO_MAX_SLOT_LAG", default_value_t = 8)]
+    pub max_slot_lag: u64,
+
+    /// Solana CAIP-2 network id
+    #[arg(long, env = "HOLO_SOLANA_NETWORK", default_value = SOLANA_MAINNET_CAIP2)]
+    pub solana_network: String,
+
+    /// Solana USDC mint accepted for x402
+    #[arg(long, env = "HOLO_USDC_MINT", default_value = USDC_MAINNET_MINT)]
+    pub usdc_mint: String,
+
+    /// Solana USDC ATA receiving x402 payments
+    #[arg(long, env = "HOLO_PAY_TO_USDC", default_value = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv")]
+    pub pay_to_usdc: String,
+
+    /// Solana native SOL pubkey receiving x402 SOL payments
+    #[arg(long, env = "HOLO_PAY_TO_SOL", default_value = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv")]
+    pub pay_to_sol: String,
+
+    /// Solana on-chain holo-escrow program ID for batch-settlement vouchers
+    #[arg(long, env = "HOLO_ESCROW_PROGRAM", default_value = "HoLoEscrow111111111111111111111111111111111")]
+    pub escrow_program: String,
+
+    /// Hex-encoded 32-byte Ed25519 seed for gateway feePayer sponsorship & ticket HMAC
+    /// (generated ephemerally if omitted; set explicitly in production!)
+    #[arg(long, env = "HOLO_FEE_PAYER_SEED_HEX")]
+    pub fee_payer_seed_hex: Option<String>,
+
+    /// Elysium CAIP-2 network for NOFLOWERS ERC-20 x402 rail
+    #[arg(long, env = "HOLO_ELYSIUM_NETWORK", default_value = ELYSIUM_CAIP2)]
+    pub elysium_network: String,
+
+    /// Elysium JSON-RPC URL for verifying NOFLOWERS ERC-20 transfers
+    #[arg(long, env = "HOLO_ELYSIUM_RPC", default_value = ELYSIUM_RPC_DEFAULT)]
+    pub elysium_rpc: String,
+
+    /// NOFLOWERS ERC-20 contract address on Elysium (99901)
+    #[arg(long, env = "HOLO_NOFLOWERS_TOKEN", default_value = NOFLOWERS_TOKEN_ADDRESS)]
+    pub noflowers_token: String,
+
+    /// EVM treasury address receiving NOFLOWERS x402 payments
+    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x000000000000000000000000000000000000dEaD")]
+    pub pay_to_evm: String,
+
+    /// Price per credit in micro-USDC (1e-6 USDC). Default: 5 = $0.000005/credit ($5 / 1M credits)
+    #[arg(long, env = "HOLO_MICRO_USDC_PER_CREDIT", default_value_t = 5)]
+    pub micro_usdc_per_credit: u64,
+
+    /// Price per credit in lamports (1e-9 SOL). Default: 35 (~$0.000005 @ ~$140/SOL)
+    #[arg(long, env = "HOLO_LAMPORTS_PER_CREDIT", default_value_t = 35)]
+    pub lamports_per_credit: u64,
+
+    /// Price for a 200,000-credit ($1) session top-up in NOFLOWERS wei (18 decimals, configurable)
+    #[arg(long, env = "HOLO_NOFLOWERS_SESSION_WEI", default_value = "100000000000000000000")]
+    pub noflowers_session_wei: String,
+
+    /// Credits minted per $1 exact session top-up (default: 200,000 credits)
+    #[arg(long, env = "HOLO_SESSION_TOPUP_CREDITS", default_value_t = 200_000)]
+    pub session_topup_credits: u64,
+
+    /// Micro-USDC charged for a 1-click dedicated Cherry 64GB leaf node (30-day default: $299 = 299_000_000)
+    #[arg(long, env = "HOLO_DEDICATED_NODE_MICRO_USDC", default_value_t = 299_000_000)]
+    pub dedicated_node_micro_usdc: u64,
+
+    /// Pre-seeded API keys in format `key1:credits1,key2:credits2` (for internal apps like torosol.fun)
+    #[arg(long, env = "HOLO_BOOTSTRAP_API_KEYS", value_delimiter = ',')]
+    pub bootstrap_api_keys: Vec<String>,
+
+    /// Admin bearer secret for minting/topping up API keys or inspecting fleet state
+    #[arg(long, env = "HOLO_ADMIN_SECRET", default_value = "holosol-dev-admin")]
+    pub admin_secret: String,
+
+    /// Cherry Servers API token (enables live 1-click POST /x402/nodes bare-metal provisioning)
+    #[arg(long, env = "CHERRY_AUTH_TOKEN")]
+    pub cherry_auth_token: Option<String>,
+
+    /// Cherry Servers Project ID for 1-click deployments
+    #[arg(long, env = "CHERRY_PROJECT_ID")]
+    pub cherry_project_id: Option<String>,
+
+    /// Local VLAN snapshot mirror URL passed to newly deployed dedicated Cherry leaves
+    #[arg(long, env = "HOLO_VLAN_SNAPSHOT_URL", default_value = "http://10.42.0.10:8090")]
+    pub vlan_snapshot_url: String,
+
+    /// If true, allow verifying exact Solana/EVM payment txs in local dev mode without broadcasting to mainnet
+    #[arg(long, env = "HOLO_DEV_OFFLINE_SETTLE", default_value_t = false)]
+    pub dev_offline_settle: bool,
+
+    /// Path to persist API keys, balances, vouchers, and dedicated nodes (JSON snapshot)
+    #[arg(long, env = "HOLO_STATE_PATH", default_value = "./holo-gw-state.json")]
+    pub state_path: String,
+}
+
+impl GwConfig {
+    pub fn archive_endpoint(&self) -> &str {
+        self.archive_url.as_deref().unwrap_or(&self.indexer_url)
+    }
+}

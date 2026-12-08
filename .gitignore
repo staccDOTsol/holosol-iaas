@@ -1,0 +1,9 @@
+/target/
+/programs/holo-escrow/target/
+**/node_modules/
+**/.wrangler/
+*.tmp
+holo-gw-state.json
+holo-indexer-db/
+deploy/cherry/fleet-receipts.json
+.DS_Store

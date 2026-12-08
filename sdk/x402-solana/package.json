@@ -1,0 +1,14 @@
+{
+  "name": "@holosol/x402-solana",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@noble/ed25519": "^2.2.3",
+    "bs58": "^6.0.0"
+  }
+}

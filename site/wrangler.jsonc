@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "holosol-xyz",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-07",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    { "pattern": "holosol.xyz", "custom_domain": true },
+    { "pattern": "www.holosol.xyz", "custom_domain": true }
+  ],
+  "vars": {
+    "RPC_ORIGIN": "https://rpc.holosol.xyz",
+    "NOFLOWERS_CA": "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b",
+    "ELYSIUM_RPC": "https://rpc.montramarkets.xyz",
+    "TREASURY_SOL": "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
+    "REPO_AGAVE": "https://github.com/staccDOTsol/agave",
+    "REPO_IAAS": "https://github.com/staccDOTsol/holosol-iaas"
+  }
+}

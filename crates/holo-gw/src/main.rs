@@ -1,0 +1,82 @@
+mod browser_shim;
+mod cherry;
+mod config;
+mod facilitator;
+mod grpc_auth;
+mod http_rpc;
+mod router;
+mod state;
+mod sweeper;
+mod ws_rpc;
+
+use axum::{
+    Router,
+    routing::{get, post},
+};
+use clap::Parser;
+use config::GwConfig;
+use state::AppState;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    limit::RequestBodyLimitLayer,
+};
+use tracing::info;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "holo_gw=info,tower_http=warn".into()),
+        )
+        .init();
+
+    let cfg = GwConfig::parse();
+    let bind = cfg.bind.clone();
+    let state = AppState::new(cfg);
+
+    // Background slot-lag health monitor across Plane 1 leaves + batch-settlement voucher sweeper
+    state.clone().spawn_health_loop();
+    sweeper::spawn_voucher_sweeper(state.clone());
+
+    let app = Router::new()
+        // Unified Solana RPC HTTP (POST /) & WebSocket (GET / + GET /ws) on one single domain!
+        .route("/", post(http_rpc::handle_rpc_post).get(ws_rpc::handle_ws_upgrade))
+        .route("/ws", get(ws_rpc::handle_ws_upgrade))
+        // x402 v2 discovery, zero-SDK browser shim, session top-up, browser WS ticket, 1-click Cherry dedicated deploy
+        .route("/x402.js", get(browser_shim::handle_x402_browser_script))
+        .route("/.well-known/x402.json", get(http_rpc::handle_pricing))
+        .route("/x402/pricing", get(http_rpc::handle_pricing))
+        .route("/x402/session", post(http_rpc::handle_session_topup))
+        .route("/x402/ws-ticket", post(http_rpc::handle_ws_ticket))
+        .route("/x402/grpc-auth", post(grpc_auth::handle_grpc_ext_authz).get(grpc_auth::handle_grpc_ext_authz))
+        .route("/x402/nodes", post(cherry::deploy_node))
+        .route("/x402/nodes/{node_id}", get(cherry::get_node))
+        .route("/x402/nodes/{node_id}/bind", post(cherry::bind_node_ready))
+        .route("/x402/vouchers", get(http_rpc::handle_list_vouchers))
+        // Health, telemetry, and admin API key bootstrap
+        .route("/health", get(http_rpc::handle_health))
+        .route("/metrics", get(http_rpc::handle_metrics))
+        .route("/admin/keys", post(http_rpc::handle_admin_mint_key))
+        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any)
+                .expose_headers(Any),
+        )
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    info!(
+        bind = %bind,
+        fee_payer = %state.fee_payer_pubkey,
+        public_url = %state.cfg.public_url,
+        leaves = ?state.cfg.leaf_urls,
+        indexer = %state.cfg.indexer_url,
+        "holo-gw Plane 0 x402 v2 gateway listening"
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
