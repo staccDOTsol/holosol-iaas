@@ -182,6 +182,11 @@ pub fn build_agent_guide(state: &AppState) -> Value {
             "pricing": format!("{base}/x402/pricing"),
             "sessionTopup": format!("{base}/x402/session"),
             "wsTicket": format!("{base}/x402/ws-ticket"),
+            "grpcEndpoint": state.cfg.grpc_public_url.trim_end_matches('/'),
+            "wsEndpoint": format!("{ws_base}/ws"),
+            "httpStream": format!("{base}/x402/stream"),
+            "streamInfo": format!("{base}/stream/info"),
+            "webhooks": format!("{base}/webhooks"),
             "deployDedicatedNode": format!("{base}/x402/nodes"),
             "evmEndpoints": evm_endpoints
         },
@@ -246,6 +251,23 @@ pub fn build_agent_guide(state: &AppState) -> Value {
                 "header": "SIGN-IN-WITH-X: <base64(SignInWithXPayload)>",
                 "notes": "Sign the CAIP-122 message from extensions['sign-in-with-x'].info with your previously funded wallet to spend remaining credits without paying again."
             }
+        },
+        "continuousStreaming": {
+            "grpc": {
+                "endpoint": state.cfg.grpc_public_url.trim_end_matches('/'),
+                "protocol": "Yellowstone Dragon's Mouth (geyser.Geyser over HTTP/2 Protobuf)",
+                "authHeaders": ["x-token", "x-api-key", "authorization: Bearer <sessionToken>", "payment-signature"],
+                "pricing": "10 cr open + 1 cr / 64 KiB egress + 1 cr / 100 updates; unary RPCs 1 cr",
+                "features": ["Subscribe", "SubscribeReplayInfo", "Ping", "GetSlot", "GetBlockHeight", "GetLatestBlockhash", "IsBlockhashValid", "GetVersion", "from_slot two-tier replay", "memcmp/datasize/accounts_data_slice", "vote:false", "multi-region first-seen dedupe"]
+            },
+            "httpStream": {
+                "endpoint": format!("POST {base}/x402/stream"),
+                "formats": ["application/x-ndjson", "text/event-stream"],
+                "features": ["fromSlot cursor replay", "accounts/transactions/slots/entries filters", "same x402 Bearer/x-token/PAYMENT-SIGNATURE auth"]
+            },
+            "streamInfo": format!("GET {base}/stream/info"),
+            "webhooks": "Helius-compatible HMAC-SHA256 push webhooks on the same x402 ledger",
+            "plane4SendTx": "Parallel SWQoS + Jito Block Engine sendTransaction fanout on POST /"
         },
         "quickstartWebSocket": {
             "url": format!("{ws_base}/ws"),

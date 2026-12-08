@@ -4,9 +4,12 @@ mod config;
 mod evm_rpc;
 mod facilitator;
 mod grpc_auth;
+mod grpc_server;
 mod http_rpc;
 mod router;
 mod state;
+mod stream_http;
+mod stream_hub;
 mod sweeper;
 mod ws_rpc;
 
@@ -21,7 +24,7 @@ use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
 };
-use tracing::info;
+use tracing::{error, info};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,12 +37,25 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = GwConfig::parse();
     let bind = cfg.bind.clone();
+    let grpc_bind = cfg.grpc_bind.clone();
     let state = AppState::new(cfg);
 
-    // Background slot-lag health monitor across Plane 1 leaves + batch-settlement voucher sweeper + active-active peer CRDT sync
+    // Background slot-lag health monitor + voucher sweeper + active-active CRDT sync + streaming hub pumps
     state.clone().spawn_health_loop();
     state.clone().spawn_peer_sync_loop();
+    state.stream_hub.clone().spawn_background_loops(state.clone());
     sweeper::spawn_voucher_sweeper(state.clone());
+
+    // Spawn Yellowstone Dragon's Mouth HTTP/2 gRPC server on HOLO_GRPC_BIND
+    if !grpc_bind.trim().is_empty() && !grpc_bind.eq_ignore_ascii_case("disabled") {
+        let grpc_addr: std::net::SocketAddr = grpc_bind.parse()?;
+        let grpc_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = grpc_server::serve_grpc(grpc_state, grpc_addr).await {
+                error!(error = %e, bind = %grpc_addr, "Yellowstone gRPC server exited with error");
+            }
+        });
+    }
 
     let app = Router::new()
         // Unified Solana RPC HTTP (POST /) & WebSocket (GET / + GET /ws) on one single domain!
@@ -48,6 +64,17 @@ async fn main() -> anyhow::Result<()> {
         // Multi-chain EVM JSON-RPC 2.0 over x402 v2 (`elysium`, `base`, `ethereum`, `hyperevm`, `arbitrum`, ...)
         .route("/evm/{chain}", post(evm_rpc::handle_evm_rpc_post))
         .route("/evm/{chain}/health", get(evm_rpc::handle_evm_health))
+        // Continuous streaming (NDJSON/SSE + public telemetry + internal multi-region peer relay)
+        .route("/x402/stream", post(stream_http::handle_x402_stream))
+        .route("/stream/info", get(stream_http::handle_stream_info))
+        .route(
+            "/internal/stream/push",
+            post(stream_http::handle_internal_stream_push),
+        )
+        .route(
+            "/internal/stream/replay",
+            get(stream_http::handle_internal_stream_replay),
+        )
         // x402 v2 discovery, zero-SDK browser shim, session top-up, browser WS ticket, 1-click Cherry dedicated deploy
         .route("/x402.js", get(browser_shim::handle_x402_browser_script))
         .route("/.well-known/x402.json", get(http_rpc::handle_pricing))
@@ -80,7 +107,9 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     info!(
         bind = %bind,
+        grpc_bind = %grpc_bind,
         node_id = %state.cfg.node_id,
+        region = %state.cfg.node_region_label(),
         fee_payer = %state.fee_payer_pubkey,
         public_url = %state.cfg.public_url,
         peers = ?state.cfg.peer_urls,

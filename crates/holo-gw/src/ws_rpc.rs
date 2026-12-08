@@ -168,6 +168,7 @@ fn ws_402(state: &AppState, err: Option<String>) -> Response {
 }
 
 async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key: String) {
+    let _ws_guard = state.stream_hub.track_ws_connection();
     let upstream_url = state.pick_leaf_ws(Some(&api_key));
     let upstream = match tokio_tungstenite::connect_async(&upstream_url).await {
         Ok((stream, _)) => stream,

@@ -63,6 +63,12 @@ function asNum(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+function asOptNum(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function asBigInt(v: unknown): bigint {
   if (typeof v === "bigint") return v;
   if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
@@ -137,6 +143,233 @@ interface NodeMetricsPayload {
   openVoucherChannels?: number;
   pendingVoucherMicroUsdc?: number;
   nodeHourlyBurnEur?: number;
+}
+
+interface StreamInfoUpstream {
+  grpcEndpoint?: string;
+  grpc_endpoint?: string;
+  wsEndpoint?: string;
+  ws_endpoint?: string;
+  streamEndpoint?: string;
+  stream_endpoint?: string;
+  ramRingCapacitySlots?: number;
+  ram_ring_capacity_slots?: number;
+  ramRingBufferedSlots?: number;
+  ram_ring_buffered_slots?: number;
+  firstAvailableReplaySlot?: number | null;
+  first_available_replay_slot?: number | null;
+  headSlot?: number | null;
+  head_slot?: number | null;
+  e8ArchiveFirstSlot?: number | null;
+  e8_archive_first_slot?: number | null;
+  e8ArchiveLastSlot?: number | null;
+  e8_archive_last_slot?: number | null;
+  e8ArchiveSlots?: number | null;
+  e8_archive_slots?: number | null;
+  peerRegions?: string[];
+  peer_regions?: string[];
+  peerFailoverActive?: boolean;
+  peer_failover_active?: boolean;
+  activeGrpcStreams?: number | null;
+  active_grpc_streams?: number | null;
+  activeSseStreams?: number | null;
+  active_sse_streams?: number | null;
+  activeWsConnections?: number | null;
+  active_ws_connections?: number | null;
+  firstSeenDedupedCount?: number | null;
+  first_seen_deduped_count?: number | null;
+  replayedEventsTotal?: number | null;
+  replayed_events_total?: number | null;
+  nodeId?: string | null;
+  node_id?: string | null;
+  nodeRegion?: string | null;
+  node_region?: string | null;
+  [key: string]: unknown;
+}
+
+function normalizeStreamNode(d: StreamInfoUpstream, rpcOrigin: string, wsFallback: string) {
+  const rawPeers = d.peerRegions ?? d.peer_regions;
+  const peerRegions = Array.isArray(rawPeers) ? rawPeers.map((r) => String(r)).filter(Boolean) : [];
+  const rawNodeRegion = d.nodeRegion ?? d.node_region;
+  const rawNodeId = d.nodeId ?? d.node_id;
+  return {
+    grpcEndpoint: String(d.grpcEndpoint ?? d.grpc_endpoint ?? "https://grpc.holosol.xyz"),
+    wsEndpoint: String(d.wsEndpoint ?? d.ws_endpoint ?? wsFallback),
+    streamEndpoint: String(d.streamEndpoint ?? d.stream_endpoint ?? `${rpcOrigin}/x402/stream`),
+    ramRingCapacitySlots: asOptNum(d.ramRingCapacitySlots ?? d.ram_ring_capacity_slots),
+    ramRingBufferedSlots: asOptNum(d.ramRingBufferedSlots ?? d.ram_ring_buffered_slots),
+    firstAvailableReplaySlot: asOptNum(d.firstAvailableReplaySlot ?? d.first_available_replay_slot),
+    headSlot: asOptNum(d.headSlot ?? d.head_slot),
+    e8ArchiveFirstSlot: asOptNum(d.e8ArchiveFirstSlot ?? d.e8_archive_first_slot),
+    e8ArchiveLastSlot: asOptNum(d.e8ArchiveLastSlot ?? d.e8_archive_last_slot),
+    e8ArchiveSlots: asOptNum(d.e8ArchiveSlots ?? d.e8_archive_slots),
+    activeGrpcStreams: asOptNum(d.activeGrpcStreams ?? d.active_grpc_streams),
+    activeSseStreams: asOptNum(d.activeSseStreams ?? d.active_sse_streams),
+    activeWsConnections: asOptNum(d.activeWsConnections ?? d.active_ws_connections),
+    firstSeenDedupedCount: asOptNum(d.firstSeenDedupedCount ?? d.first_seen_deduped_count),
+    replayedEventsTotal: asOptNum(d.replayedEventsTotal ?? d.replayed_events_total),
+    peerRegions,
+    peerFailoverActive: Boolean(d.peerFailoverActive ?? d.peer_failover_active ?? false),
+    nodeId: typeof rawNodeId === "string" && rawNodeId.length > 0 ? rawNodeId : null,
+    nodeRegion: typeof rawNodeRegion === "string" && rawNodeRegion.length > 0 ? rawNodeRegion : null,
+  };
+}
+
+function sumOpt(vals: Array<number | null>): number | null {
+  const nums = vals.filter((v): v is number => v !== null);
+  return nums.length > 0 ? nums.reduce((a, b) => a + b, 0) : null;
+}
+
+function maxOpt(vals: Array<number | null>): number | null {
+  const nums = vals.filter((v): v is number => v !== null);
+  return nums.length > 0 ? Math.max(...nums) : null;
+}
+
+function minPositiveOpt(vals: Array<number | null>): number | null {
+  const nums = vals.filter((v): v is number => v !== null && v > 0);
+  return nums.length > 0 ? Math.min(...nums) : null;
+}
+
+async function fetchStreamInfo(env: Env) {
+  const rpcOrigin = env.RPC_ORIGIN.replace(/\/$/, "");
+  const wsFallback = `${rpcOrigin.replace(/^https?:\/\//, "wss://")}/ws`;
+  const configs = parseFleetNodes(env);
+
+  const fleetProbes = await Promise.all(
+    configs.map(async (cfg) => {
+      const base = cfg.url.replace(/\/$/, "");
+      const res = await fetchJsonWithTimeout<StreamInfoUpstream>(`${base}/stream/info`, NODE_FETCH_TIMEOUT_MS);
+      return { name: cfg.name, url: `${base}/stream/info`, res };
+    })
+  );
+
+  const okFleet = fleetProbes.filter((p) => p.res.ok && p.res.data && typeof p.res.data === "object");
+
+  let activeProbes = okFleet;
+  let upstreamLabel = fleetProbes.map((p) => p.url).join(", ");
+
+  if (activeProbes.length === 0) {
+    const fallbackUrl = `${rpcOrigin}/stream/info`;
+    const fb = await fetchJsonWithTimeout<StreamInfoUpstream>(fallbackUrl, NODE_FETCH_TIMEOUT_MS);
+    upstreamLabel = fallbackUrl;
+    if (fb.ok && fb.data && typeof fb.data === "object") {
+      activeProbes = [{ name: "rpc-origin", url: fallbackUrl, res: fb }];
+    } else {
+      const errs = fleetProbes
+        .map((p) => (p.res.error ? `${p.name}: ${p.res.error}` : null))
+        .filter(Boolean);
+      if (fb.error) errs.push(`rpc: ${fb.error}`);
+      return {
+        available: false,
+        updatedAt: new Date().toISOString(),
+        upstream: fallbackUrl,
+        rttMs: fb.rttMs,
+        nodesOnline: 0,
+        nodesTotal: configs.length,
+        error: errs.join("; ") || "stream/info unavailable",
+        grpcEndpoint: "https://grpc.holosol.xyz",
+        wsEndpoint: wsFallback,
+        streamEndpoint: `${rpcOrigin}/x402/stream`,
+        ramRingCapacitySlots: null,
+        ramRingBufferedSlots: null,
+        firstAvailableReplaySlot: null,
+        headSlot: null,
+        e8ArchiveFirstSlot: null,
+        e8ArchiveLastSlot: null,
+        e8ArchiveSlots: null,
+        activeGrpcStreams: null,
+        activeSseStreams: null,
+        activeWsConnections: null,
+        firstSeenDedupedCount: null,
+        replayedEventsTotal: null,
+        peerRegions: [] as string[],
+        peerFailoverActive: false,
+        nodeId: null,
+        nodeRegion: null,
+        nodes: [] as Array<Record<string, unknown>>,
+      };
+    }
+  }
+
+  const normalized = activeProbes.map((p) => ({
+    probe: p,
+    norm: normalizeStreamNode(p.res.data!, rpcOrigin, wsFallback),
+  }));
+
+  const peerSet = new Set<string>();
+  const nodeIds: string[] = [];
+  const nodeRegions: string[] = [];
+  for (const item of normalized) {
+    for (const r of item.norm.peerRegions) peerSet.add(r);
+    if (item.norm.nodeId && !nodeIds.includes(item.norm.nodeId)) nodeIds.push(item.norm.nodeId);
+    if (item.norm.nodeRegion) {
+      peerSet.add(item.norm.nodeRegion);
+      if (!nodeRegions.includes(item.norm.nodeRegion)) nodeRegions.push(item.norm.nodeRegion);
+    }
+  }
+
+  const nodes = fleetProbes.map((p) => {
+    if (p.res.ok && p.res.data && typeof p.res.data === "object") {
+      const n = normalizeStreamNode(p.res.data, rpcOrigin, wsFallback);
+      return {
+        name: p.name,
+        healthy: true,
+        rttMs: p.res.rttMs,
+        nodeId: n.nodeId ?? p.name,
+        nodeRegion: n.nodeRegion,
+        headSlot: n.headSlot,
+        firstAvailableReplaySlot: n.firstAvailableReplaySlot,
+        ramRingBufferedSlots: n.ramRingBufferedSlots,
+        ramRingCapacitySlots: n.ramRingCapacitySlots,
+        e8ArchiveSlots: n.e8ArchiveSlots,
+        e8ArchiveFirstSlot: n.e8ArchiveFirstSlot,
+        e8ArchiveLastSlot: n.e8ArchiveLastSlot,
+        activeGrpcStreams: n.activeGrpcStreams,
+        activeSseStreams: n.activeSseStreams,
+        activeWsConnections: n.activeWsConnections,
+        firstSeenDedupedCount: n.firstSeenDedupedCount,
+        replayedEventsTotal: n.replayedEventsTotal,
+        peerFailoverActive: n.peerFailoverActive,
+      };
+    }
+    return {
+      name: p.name,
+      healthy: false,
+      rttMs: p.res.rttMs,
+      error: p.res.error ?? "unavailable",
+    };
+  });
+
+  const first = normalized[0].norm;
+
+  return {
+    available: true,
+    updatedAt: new Date().toISOString(),
+    upstream: upstreamLabel,
+    rttMs: Math.max(...normalized.map((x) => x.probe.res.rttMs)),
+    nodesOnline: okFleet.length > 0 ? okFleet.length : 1,
+    nodesTotal: configs.length,
+    grpcEndpoint: first.grpcEndpoint,
+    wsEndpoint: first.wsEndpoint,
+    streamEndpoint: first.streamEndpoint,
+    ramRingCapacitySlots: maxOpt(normalized.map((x) => x.norm.ramRingCapacitySlots)),
+    ramRingBufferedSlots: maxOpt(normalized.map((x) => x.norm.ramRingBufferedSlots)),
+    firstAvailableReplaySlot: minPositiveOpt(normalized.map((x) => x.norm.firstAvailableReplaySlot)),
+    headSlot: maxOpt(normalized.map((x) => x.norm.headSlot)),
+    e8ArchiveFirstSlot: minPositiveOpt(normalized.map((x) => x.norm.e8ArchiveFirstSlot)),
+    e8ArchiveLastSlot: maxOpt(normalized.map((x) => x.norm.e8ArchiveLastSlot)),
+    e8ArchiveSlots: maxOpt(normalized.map((x) => x.norm.e8ArchiveSlots)),
+    activeGrpcStreams: sumOpt(normalized.map((x) => x.norm.activeGrpcStreams)),
+    activeSseStreams: sumOpt(normalized.map((x) => x.norm.activeSseStreams)),
+    activeWsConnections: sumOpt(normalized.map((x) => x.norm.activeWsConnections)),
+    firstSeenDedupedCount: sumOpt(normalized.map((x) => x.norm.firstSeenDedupedCount)),
+    replayedEventsTotal: sumOpt(normalized.map((x) => x.norm.replayedEventsTotal)),
+    peerRegions: Array.from(peerSet).sort(),
+    peerFailoverActive: normalized.some((x) => x.norm.peerFailoverActive),
+    nodeId: nodeIds.length > 0 ? nodeIds.join(", ") : null,
+    nodeRegion: nodeRegions.length > 0 ? nodeRegions.join(", ") : null,
+    nodes,
+  };
 }
 
 async function computeFleetStats(env: Env) {
@@ -342,19 +575,51 @@ async function computeFleetStats(env: Env) {
 }
 
 function wellKnownX402(env: Env) {
+  const rpcOrigin = env.RPC_ORIGIN.replace(/\/$/, "");
   return {
     x402Version: 2,
     brand: "Holosol",
     site: "https://holosol.xyz",
-    rpcEndpoint: `${env.RPC_ORIGIN}/`,
-    wsEndpoint: `${env.RPC_ORIGIN.replace("https://", "wss://")}/ws`,
-    grpcEndpoint: "grpc.holosol.xyz:443",
+    rpcEndpoint: `${rpcOrigin}/`,
+    wsEndpoint: `${rpcOrigin.replace(/^https?:\/\//, "wss://")}/ws`,
+    grpcEndpoint: "https://grpc.holosol.xyz",
+    streamEndpoint: `${rpcOrigin}/x402/stream`,
+    streamInfoEndpoint: `${rpcOrigin}/stream/info`,
+    webhooksEndpoint: `${rpcOrigin}/x402/webhooks`,
+    streaming: {
+      yellowstoneGrpc: {
+        endpoint: "https://grpc.holosol.xyz",
+        service: "geyser.Geyser",
+        authHeaders: ["x-token", "x-api-key", "authorization: Bearer", "payment-signature"],
+        methods: ["Subscribe", "SubscribeReplayInfo", "Ping", "GetSlot", "GetLatestBlockhash", "GetBlockHeight", "IsBlockhashValid", "GetVersion"],
+        metering: "10 cr open + 1 cr / 64 KiB egress + 1 cr / 100 updates; unary RPCs 1 cr",
+      },
+      solanaWebSockets: {
+        endpoint: `${rpcOrigin.replace(/^https?:\/\//, "wss://")}/ws`,
+        metering: "5 cr open + 1 cr / 64 KiB egress + 1 cr / 100 frames",
+        midStreamTopUp: "x402PaymentSubmit (30s grace after x402PaymentRequired, close code 4402 on expiry)",
+      },
+      httpContinuousStream: {
+        endpoint: `${rpcOrigin}/x402/stream`,
+        formats: ["application/x-ndjson", "text/event-stream"],
+        replayCursor: "fromSlot",
+      },
+      replayArchitecture: {
+        tier1HotRamRingSlots: 4096,
+        tier2Archive: "fjall LSM + E8-LZ4 .holo slot archives",
+        multiRegionDedupe: ["eu-frankfurt", "eu-stockholm"],
+      },
+      webhooksAndSwqos: {
+        webhooks: "Helius-compatible HMAC-SHA256 push webhooks on the same x402 session",
+        sendTransaction: "Plane 4 SWQoS + Jito Block Engine parallel fanout on the same x402 session",
+      },
+    },
     evmEndpoints: {
-      base: `${env.RPC_ORIGIN}/evm/base`,
-      ethereum: `${env.RPC_ORIGIN}/evm/ethereum`,
-      arbitrum: `${env.RPC_ORIGIN}/evm/arbitrum`,
-      hyperevm: `${env.RPC_ORIGIN}/evm/hyperevm`,
-      elysium: `${env.RPC_ORIGIN}/evm/elysium`,
+      base: `${rpcOrigin}/evm/base`,
+      ethereum: `${rpcOrigin}/evm/ethereum`,
+      arbitrum: `${rpcOrigin}/evm/arbitrum`,
+      hyperevm: `${rpcOrigin}/evm/hyperevm`,
+      elysium: `${rpcOrigin}/evm/elysium`,
     },
     evmArchive: {
       engine: "holo-evm-archive (Reth ExEx + E8 holographic neighbor-delta + LZ4)",
@@ -367,8 +632,8 @@ function wellKnownX402(env: Env) {
         "19-24% smaller than plain zstd on storage-slot diffs",
       ],
     },
-    browserDropInScript: `${env.RPC_ORIGIN}/x402.js`,
-    dedicatedNodeDeployEndpoint: `${env.RPC_ORIGIN}/x402/nodes`,
+    browserDropInScript: `${rpcOrigin}/x402.js`,
+    dedicatedNodeDeployEndpoint: `${rpcOrigin}/x402/nodes`,
     source: {
       validatorFork: env.REPO_AGAVE,
       iaasStack: env.REPO_IAAS,
@@ -401,6 +666,7 @@ function wellKnownX402(env: Env) {
         network: "eip155:99901",
         asset: env.NOFLOWERS_CA,
         symbol: "NOFLOWERS",
+        payTo: "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
         rpcUrl: env.ELYSIUM_RPC,
         notes: "Immutable ERC-20 on Elysium (99901 / Montra Markets). Direct transfer receipt verified on-chain.",
       },
@@ -425,38 +691,102 @@ function renderOgSvg(env: Env): string {
   <rect width="1200" height="630" fill="url(#bg)"/>
   <rect x="28" y="28" width="1144" height="574" rx="22" fill="#0d1118" stroke="#222836" stroke-width="2"/>
   <rect x="28" y="28" width="1144" height="6" rx="3" fill="url(#accent)"/>
-  <rect x="72" y="78" width="520" height="36" rx="18" fill="#0b1a14" stroke="#52ffa8" stroke-width="1.5"/>
-  <text x="94" y="102" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">HOLOSOL · x402 v2 · SOLANA + 5 EVM CHAINS + E8 ARCHIVE</text>
+  <rect x="72" y="78" width="676" height="36" rx="18" fill="#0b1a14" stroke="#52ffa8" stroke-width="1.5"/>
+  <text x="94" y="102" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">HOLOSOL · x402 v2 · YELLOWSTONE gRPC + WSS + E8 REPLAY + 5 EVM</text>
   <text x="72" y="198" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="60" font-weight="800">holosol.xyz</text>
-  <text x="72" y="254" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="24">1,499.6 RPS live mainnet (0.46ms p50 · 0 err · +6 slots ahead) + 1-click bare metal</text>
+  <text x="72" y="252" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="21">Live Yellowstone gRPC + WSS + E8 from_slot replay + 1,499.6 RPS RPC (0.46ms p50)</text>
   <rect x="72" y="294" width="330" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
   <text x="96" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">HELIUS $49/MO (5.74K REQS)</text>
   <text x="96" y="378" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="38" font-weight="800">$0.14 x402</text>
-  <text x="96" y="406" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">341x cheaper · zero subscription</text>
+  <text x="96" y="406" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">341x cheaper · zero $500..3k/mo</text>
   <rect x="424" y="294" width="340" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
-  <text x="448" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">MULTI-CHAIN EVM + E8 ARCHIVE</text>
-  <text x="448" y="374" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="26" font-weight="700">base · eth · arb · hyper · elysium</text>
-  <text x="448" y="406" fill="#6ea8fe" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">exec_us + resp_bytes · 16.48x E8</text>
+  <text x="448" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">4 LIVE STREAMING PLANES</text>
+  <text x="448" y="374" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="20" font-weight="700">gRPC · WSS · SSE · SWQoS</text>
+  <text x="448" y="406" fill="#6ea8fe" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">4,096 RAM ring + E8-LZ4 replay</text>
   <rect x="786" y="294" width="342" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
   <text x="810" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">3 NATIVE x402 v2 RAILS</text>
-  <text x="810" y="374" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="26" font-weight="700">NOFLOWERS · USDC · SOL</text>
+  <text x="810" y="374" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">NOFLOWERS · USDC · SOL</text>
   <text x="810" y="406" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">CA: ${env.NOFLOWERS_CA.slice(0, 14)}...${env.NOFLOWERS_CA.slice(-6)}</text>
   <rect x="72" y="458" width="1056" height="96" rx="14" fill="#091314" stroke="#1f3b36" stroke-width="1.5"/>
   <text x="98" y="498" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="20" font-weight="700">ECOSYSTEM: holosol.xyz  &lt;-&gt;  noflowers.fyi  &lt;-&gt;  torosol.fun</text>
-  <text x="98" y="532" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16">POST https://rpc.holosol.xyz/ · /.well-known/x402.json · github.com/staccDOTsol/holosol-iaas</text>
+  <text x="98" y="532" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16">grpc.holosol.xyz · wss://rpc.holosol.xyz/ws · POST /x402/stream · /.well-known/x402.json</text>
 </svg>`;
 }
 
 function renderHtml(env: Env): string {
-  const ogTitle = "Holosol — Zero-Signup Solana & 5-Chain EVM Bare-Metal x402 RPC + E8 Archive";
+  const rpcOrigin = env.RPC_ORIGIN.replace(/\/$/, "");
+  const wsOrigin = rpcOrigin.replace(/^https?:\/\//, "wss://");
+  const ogTitle = "Holosol: Zero-Signup Solana Yellowstone gRPC Streaming, x402 RPC & 5-Chain EVM + E8 Archive";
   const ogDesc =
-    "Live Solana Mainnet x402 RPC (1,499.6 RPS, 0.46ms p50, 0 errors, +6 slots ahead of public RPC) + 5 EVM chains (Base, Ethereum, Arbitrum, HyperEVM, Elysium), 16.48x Reth E8 archive, and 1-click Cherry bare metal. Pay in NOFLOWERS (noflowers.fyi), USDC, or SOL.";
+    "Live Solana Mainnet continuous streaming (Yellowstone Dragon's Mouth gRPC at grpc.holosol.xyz, Agave v5 WSS, NDJSON/SSE /x402/stream, two-tier 4,096-slot RAM ring + 41k+ slot E8-LZ4 .holo from_slot replay, HMAC webhooks, SWQoS) + 1,499.6 RPS RPC (0.46ms p50) + 5 EVM chains. Pay per egress in SOL, USDC, or NOFLOWERS (Elysium 99901).";
+
+  const snipYellowstone = `import Client, { CommitmentLevel } from "@triton-one/yellowstone-grpc";
+// Or use getYellowstoneGrpcConfig({ sessionToken }) from "@holosol/x402-solana"
+
+// 1-line cutover from Helius LaserStream / Triton One (same proto, same filters)
+const client = new Client("https://grpc.holosol.xyz", process.env.HOLOSOL_X402_TOKEN, {});
+const stream = await client.subscribe();
+
+stream.on("data", (update) => {
+  if (update.transaction) console.log(update.transaction.slot, update.transaction.transaction?.signature);
+});
+
+stream.write({
+  fromSlot: String(lastSeenSlot + 1),
+  commitment: CommitmentLevel.CONFIRMED,
+  transactions: {
+    dex: {
+      vote: false,
+      failed: false,
+      accountInclude: ["whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"],
+      accountExclude: [],
+      accountRequired: [],
+    },
+  },
+  accounts: {},
+  slots: { head: {} },
+  blocks: {},
+  blocksMeta: {},
+  entry: {},
+  accountsDataSlice: [],
+});`;
+
+  const snipSdkStream = `import { connectHoloStream } from "@holosol/x402-solana";
+
+// Auto-reconnect cursor resume (fromSlot = lastProcessedSlot + 1) + HTTP 402 auto-retry
+const stream = connectHoloStream({
+  rpcUrl: "${rpcOrigin}",
+  sessionToken: process.env.HOLOSOL_X402_TOKEN,
+  fromSlot: 478900000,
+  commitment: "confirmed",
+  slots: true,
+  transactions: {
+    vote: false,
+    failed: false,
+    accountInclude: ["whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"],
+  },
+  onReplayComplete: (ev) => console.log("caught up to live tip", ev),
+  onTransaction: (tx) => console.log("tx slot", tx.slot, tx.signature),
+  onReconnect: (info) => console.log("resuming fromSlot", info.fromSlot),
+});
+
+// Inspect cursor or stop cleanly: stream.getLastSlot(), stream.getStats(), stream.close()`;
+
+  const snipCurlStream = `curl -N -sS ${rpcOrigin}/x402/stream \\
+  -H "Content-Type: application/json" \\
+  -H "Accept: application/x-ndjson" \\
+  -H "x-token: $HOLOSOL_X402_TOKEN" \\
+  -d '{"fromSlot":478900000,"commitment":"confirmed","slots":true,"transactions":{"vote":false,"failed":false}}'`;
+
+  const escHtml = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Holosol — x402 v2 Solana &amp; Multi-Chain EVM RPC + Reth E8 Archive</title>
+<title>Holosol: x402 v2 Solana Streaming, gRPC, RPC &amp; Multi-Chain EVM + Reth E8 Archive</title>
 <meta name="description" content="${ogDesc}" />
 <link rel="canonical" href="https://holosol.xyz/" />
 <link rel="icon" type="image/svg+xml" href="/og.svg" />
@@ -480,6 +810,7 @@ function renderHtml(env: Env): string {
   .wrap { max-width:960px; margin:0 auto; padding:40px 20px 80px; }
   h1 { font-size:32px; margin:0 0 8px; letter-spacing:-0.02em; }
   h2 { font-size:18px; margin:36px 0 12px; color:var(--acc); text-transform:uppercase; letter-spacing:0.06em; }
+  h3 { font-size:13.5px; margin:22px 0 10px; color:var(--fg); text-transform:uppercase; letter-spacing:0.05em; }
   p { color:var(--mut); margin:0 0 14px; }
   a { color:var(--acc2); text-decoration:none; }
   a:hover { text-decoration:underline; }
@@ -494,17 +825,31 @@ function renderHtml(env: Env): string {
   .plane-strip { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 14px; font-size:12px; color:var(--mut); }
   .plane-chip { background:#0b0d13; border:1px solid var(--line); border-radius:6px; padding:4px 9px; }
   .plane-chip b { color:var(--fg); }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin:18px 0; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)); gap:14px; margin:18px 0; }
+  .grid-2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr)); gap:14px; margin:16px 0; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; min-width:0; overflow-wrap:anywhere; }
   .card b { color:var(--fg); display:block; margin-bottom:6px; }
-  .card code, p code { font-size:11.5px; overflow-wrap:anywhere; word-break:break-word; }
-  .addr-code { font-size:11px; overflow-wrap:anywhere; word-break:break-all; background:#0b0d13; padding:1px 5px; border-radius:4px; border:1px solid var(--line); color:#d8e6ff; }
-  pre { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:14px; overflow-x:auto; color:#d8e6ff; font-size:13px; }
+  .card code, p code, td code, li code { font-size:11.5px; overflow-wrap:anywhere; word-break:break-word; }
+  .addr-code { font-size:11px; overflow-wrap:anywhere; word-break:break-all; background:#0b0d13; padding:2px 6px; border-radius:4px; border:1px solid var(--line); color:#d8e6ff; }
+  .plane-tag { display:inline-block; padding:2px 7px; border-radius:5px; font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.04em; background:#091813; color:var(--acc); border:1px solid #265f4b; margin-bottom:8px; }
+  .endpoint-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:6px 0 8px; }
+  .copy-btn { background:#0b1a14; color:var(--acc); border:1px solid #265f4b; border-radius:6px; padding:3px 9px; font:600 11px ui-monospace,SFMono-Regular,Menlo,monospace; cursor:pointer; white-space:nowrap; }
+  .copy-btn:hover { background:#11291f; border-color:var(--acc); }
+  .copy-btn.copied { background:var(--acc); color:#05130c; border-color:var(--acc); }
+  .ca-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; background:#0b0d13; border:1px solid #265f4b; border-radius:10px; padding:12px 14px; margin:16px 0 8px; font-size:12px; color:#c8d3e6; }
+  .ca-bar-left { flex:1 1 380px; min-width:0; overflow-wrap:anywhere; }
+  .ca-bar-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .code-wrap { margin:12px 0; }
+  .code-bar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; background:#0d1119; border:1px solid var(--line); border-bottom:0; border-radius:8px 8px 0 0; padding:7px 12px; font-size:11.5px; color:var(--mut); }
+  .code-bar b { color:var(--fg); }
+  .code-wrap pre { margin:0; border-radius:0 0 8px 8px; }
+  pre { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:14px; overflow-x:auto; color:#d8e6ff; font-size:12.5px; line-height:1.5; }
   table { width:100%; border-collapse:collapse; margin:12px 0; font-size:13px; }
-  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); }
+  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--mut); font-weight:600; }
   .fleet-table { font-size:12px; margin:8px 0 4px; }
-  .fleet-table th, .fleet-table td { padding:8px 6px; white-space:nowrap; }
+  .fleet-table th, .fleet-table td { padding:8px 6px; white-space:nowrap; vertical-align:middle; }
+  .cmp-table { font-size:12.5px; }
   .hi { color:var(--acc); font-weight:700; }
   .btn { display:inline-block; background:var(--acc); color:#05130c; font-weight:700; padding:9px 14px; border-radius:7px; margin-right:8px; margin-top:6px; cursor:pointer; border:0; font-family:inherit; }
   .btn.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
@@ -515,42 +860,48 @@ function renderHtml(env: Env): string {
   .kpi .lbl { font-size:11px; color:var(--mut); text-transform:uppercase; }
   .kpi .val { font-size:20px; font-weight:700; margin-top:2px; }
   .bar-row { margin:11px 0; }
-  .bar-meta { display:flex; justify-content:space-between; font-size:12px; margin-bottom:4px; }
+  .bar-meta { display:flex; justify-content:space-between; font-size:12px; margin-bottom:4px; gap:10px; }
   .track { height:24px; background:#090b10; border:1px solid var(--line); border-radius:6px; overflow:hidden; position:relative; }
   .fill-bad { height:100%; background:linear-gradient(90deg,#e05353,#ff8a4c); }
   .fill-ok { height:100%; background:var(--acc); min-width:3px; }
   .fill-util { height:100%; background:#0066b3; min-width:3px; }
   .slider-box { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
   input[type=range] { width:100%; accent-color:var(--acc); }
+  .faq-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr)); gap:14px; margin:14px 0; }
+  .faq-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:15px 16px; min-width:0; overflow-wrap:anywhere; }
+  .faq-q { color:var(--acc); font-weight:700; font-size:13.5px; margin:0 0 8px; }
+  .faq-a { color:#c8d3e6; font-size:12.5px; line-height:1.55; margin:0; }
   .eco-banner { background:linear-gradient(135deg,#0c1614 0%,#101522 100%); border:1px solid #1e3f35; border-radius:12px; padding:14px 16px; margin:18px 0 6px; display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; align-items:center; }
-  .eco-banner-copy { flex:1 1 420px; font-size:13px; color:#c8d3e6; }
+  .eco-banner-copy { flex:1 1 420px; font-size:13px; color:#c8d3e6; min-width:0; overflow-wrap:anywhere; }
   .eco-banner-copy b { color:var(--acc); }
   .eco-links { display:flex; flex-wrap:wrap; gap:8px; }
   .eco-pill { display:inline-block; padding:6px 10px; border-radius:7px; border:1px solid var(--line); background:#090c12; color:var(--fg); font-size:12px; font-weight:600; }
   .eco-pill:hover { border-color:var(--acc); color:var(--acc); text-decoration:none; }
   .eco-pill.hi-pill { border-color:#265f4b; color:var(--acc); background:#091813; }
   .eco-footer-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; margin:14px 0 18px; }
-  .eco-foot-card { display:block; background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; color:var(--fg); }
+  .eco-foot-card { display:block; background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; color:var(--fg); min-width:0; overflow-wrap:anywhere; }
   .eco-foot-card:hover { border-color:var(--acc); text-decoration:none; }
   .eco-foot-card .t { color:var(--acc); font-weight:700; font-size:12.5px; display:block; margin-bottom:3px; }
   .eco-foot-card .d { color:var(--mut); font-size:11.5px; line-height:1.4; }
-  footer { margin-top:48px; padding-top:20px; border-top:1px solid var(--line); color:var(--mut); font-size:12px; }
+  footer { margin-top:48px; padding-top:20px; border-top:1px solid var(--line); color:var(--mut); font-size:12px; overflow-wrap:anywhere; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <span class="badge">HOLOSOL · x402 v2 · SOLANA MAINNET + MULTI-CHAIN EVM + E8 ARCHIVE</span>
-  <h1>holosol.xyz — zero-signup Solana &amp; EVM RPC + 1-click bare metal</h1>
-  <p>Built on <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> (live on Solana Mainnet at <b>1,499.6 RPS</b> sustained, <b>0.46 ms p50 / 1.09 ms p95 / 3.44 ms p99</b>, 0 errors across 11,456 reqs, <b>+6 slots ahead</b> of public RPC, 0.53 ms <code>getSlot</code>, 4.09 ms Plane-2 <code>getTokenAccountsByOwner</code>) and <code>holo-evm-archive</code> (Reth ExEx E8 archive: <b>16.48&times;</b> vs raw, <b>-67.04%</b> vs plain LZ4). No accounts. No API dashboards. No forgotten Helius or Alchemy invoices.</p>
+  <span class="badge">HOLOSOL · x402 v2 · YELLOWSTONE gRPC + WSS + E8 REPLAY + 5 EVM CHAINS</span>
+  <h1>holosol.xyz: zero-signup Solana streaming, RPC &amp; 1-click bare metal</h1>
+  <p>Built on <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a>: live continuous Solana Mainnet streaming (Yellowstone Dragon's Mouth gRPC at <code>grpc.holosol.xyz</code>, Agave v5 WSS, NDJSON/SSE <code>/x402/stream</code>, two-tier <code>from_slot</code> E8-LZ4 replay, HMAC webhooks, SWQoS) plus <b>1,499.6 RPS</b> sustained RPC (<b>0.46 ms p50 / 1.09 ms p95 / 3.44 ms p99</b>, 0 errors across 11,456 reqs, <b>+6 slots ahead</b> of public RPC, 0.53 ms <code>getSlot</code>, 4.09 ms Plane-2 <code>getTokenAccountsByOwner</code>) and <code>holo-evm-archive</code> (Reth ExEx E8 archive: <b>16.48&times;</b> vs raw, <b>-67.04%</b> vs plain LZ4). No accounts. No API dashboards. No forgotten Helius or Alchemy invoices.</p>
   <div>
-    <a class="btn" href="/.well-known/x402.json">/.well-known/x402.json</a>
+    <a class="btn" href="#streaming">Continuous Streaming</a>
+    <a class="btn sec" href="/.well-known/x402.json">/.well-known/x402.json</a>
     <a class="btn sec" href="/api/fleet-stats">/api/fleet-stats</a>
+    <a class="btn sec" href="/api/stream-info">/api/stream-info</a>
     <a class="btn sec" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">GitHub: holosol-iaas &#8599;</a>
   </div>
 
   <div class="eco-banner">
     <div class="eco-banner-copy">
-      <b>LIVE ECOSYSTEM UTILITY:</b> Get <code>NOFLOWERS</code> (<code>${env.NOFLOWERS_CA.slice(0, 10)}...${env.NOFLOWERS_CA.slice(-6)}</code> on Elysium 99901 / Montra Markets) at <a href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi</a> to pay directly for zero-subscription Solana + 5-chain EVM RPC &amp; 1-click bare metal. Live production dApp rescued from Helius $49/mo outage: <a href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun</a>.
+      <b>LIVE ECOSYSTEM UTILITY:</b> Get <code>$NOFLOWERS</code> (<code>${env.NOFLOWERS_CA.slice(0, 10)}...${env.NOFLOWERS_CA.slice(-6)}</code> on Elysium 99901 / Montra Markets) at <a href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi</a> to pay directly for zero-subscription Solana streaming, RPC, 5-chain EVM &amp; 1-click bare metal. Live production dApp rescued from Helius $49/mo outage: <a href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun</a>.
     </div>
     <div class="eco-links">
       <a class="eco-pill hi-pill" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi &#8599;</a>
@@ -563,62 +914,62 @@ function renderHtml(env: Env): string {
   <div class="viz" id="fleet-dashboard">
     <div class="viz-top">
       <div><span id="fl-dot" class="dot warn"></span><b style="color:var(--fg);font-size:16px;">Live Bare-Metal Fleet Telemetry</b></div>
-      <div id="fl-meta" style="font-size:12px;color:var(--mut);">Hydrating live from <code>/api/fleet-stats</code> (auto-refresh 10s)…</div>
+      <div id="fl-meta" style="font-size:12px;color:var(--mut);">Hydrating live from <code>/api/fleet-stats</code> (auto-refresh 10s)...</div>
     </div>
 
     <div class="kpi-row">
       <div class="kpi">
         <div class="lbl">Aggregate Requests</div>
-        <div class="val" id="fl-reqs">&mdash;</div>
-        <div class="sub" id="fl-reqs-sub">WS: &mdash; · EVM: &mdash;</div>
+        <div class="val" id="fl-reqs">-</div>
+        <div class="sub" id="fl-reqs-sub">WS: - · EVM: -</div>
       </div>
       <div class="kpi">
         <div class="lbl">x402 Challenges / Paid</div>
-        <div class="val" id="fl-x402">&mdash;</div>
-        <div class="sub" id="fl-x402-sub">Tenants: &mdash; · Vouchers: &mdash;</div>
+        <div class="val" id="fl-x402">-</div>
+        <div class="sub" id="fl-x402-sub">Tenants: - · Vouchers: -</div>
       </div>
       <div class="kpi">
         <div class="lbl">Cache Hit Rate</div>
-        <div class="val hi" id="fl-cache">&mdash;</div>
-        <div class="sub" id="fl-cache-sub">&mdash; cache hits</div>
+        <div class="val hi" id="fl-cache">-</div>
+        <div class="sub" id="fl-cache-sub">- cache hits</div>
       </div>
       <div class="kpi">
         <div class="lbl">Credits Spent</div>
-        <div class="val" id="fl-credits">&mdash;</div>
-        <div class="sub" id="fl-credits-sub">&mdash; rem · &mdash; metered</div>
+        <div class="val" id="fl-credits">-</div>
+        <div class="sub" id="fl-credits-sub">- rem · - metered</div>
       </div>
     </div>
 
     <div class="kpi-row" style="margin-top:0;">
       <div class="kpi">
         <div class="lbl">Settled Revenue (Live)</div>
-        <div class="val hi" id="fl-rev">&mdash;</div>
-        <div class="sub" id="fl-rev-sub">USDC &mdash; · SOL &mdash; · NF &mdash;</div>
+        <div class="val hi" id="fl-rev">-</div>
+        <div class="sub" id="fl-rev-sub">USDC - · SOL - · NF -</div>
       </div>
       <div class="kpi">
         <div class="lbl">Cherry Hardware Burn</div>
-        <div class="val" style="color:var(--warn);" id="fl-burn">&mdash;</div>
-        <div class="sub" id="fl-burn-sub">&mdash;/hr · &mdash;/day</div>
+        <div class="val" style="color:var(--warn);" id="fl-burn">-</div>
+        <div class="sub" id="fl-burn-sub">-/hr · -/day</div>
       </div>
       <div class="kpi">
         <div class="lbl">Net Run Rate</div>
-        <div class="val" id="fl-net">&mdash;</div>
-        <div class="sub" id="fl-net-sub">Rev rate: &mdash; /hr</div>
+        <div class="val" id="fl-net">-</div>
+        <div class="sub" id="fl-net-sub">Rev rate: - /hr</div>
       </div>
       <div class="kpi">
         <div class="lbl">Break-Even Volume</div>
-        <div class="val" id="fl-be">&mdash;</div>
-        <div class="sub" id="fl-be-sub">Pending vouchers: &mdash;</div>
+        <div class="val" id="fl-be">-</div>
+        <div class="sub" id="fl-be-sub">Pending vouchers: -</div>
       </div>
     </div>
 
     <div class="plane-strip" id="fl-planes">
-      <span class="plane-chip">Plane 1 Leaf: <b id="fl-p1">&mdash;</b></span>
-      <span class="plane-chip">Plane 2 Indexer: <b id="fl-p2">&mdash;</b></span>
-      <span class="plane-chip">Plane 3 Archive: <b id="fl-p3">&mdash;</b></span>
-      <span class="plane-chip">Plane 4 SendTx: <b id="fl-p4">&mdash;</b></span>
-      <span class="plane-chip">EVM RPC: <b id="fl-evm">&mdash;</b></span>
-      <span class="plane-chip">Dedicated Nodes: <b id="fl-ded">&mdash;</b></span>
+      <span class="plane-chip">Plane 1 Leaf: <b id="fl-p1">-</b></span>
+      <span class="plane-chip">Plane 2 Indexer: <b id="fl-p2">-</b></span>
+      <span class="plane-chip">Plane 3 Archive: <b id="fl-p3">-</b></span>
+      <span class="plane-chip">Plane 4 SendTx: <b id="fl-p4">-</b></span>
+      <span class="plane-chip">EVM RPC: <b id="fl-evm">-</b></span>
+      <span class="plane-chip">Dedicated Nodes: <b id="fl-ded">-</b></span>
     </div>
 
     <div style="overflow-x:auto;">
@@ -627,14 +978,223 @@ function renderHtml(env: Env): string {
         <tr><th>Node</th><th>Region</th><th>GW</th><th>Leaf / Slot</th><th>Reqs / 402s</th><th>Paid</th><th>Latency</th><th>Burn</th></tr>
       </thead>
       <tbody id="fl-nodes">
-        <tr><td colspan="8" style="color:var(--mut);">Querying live bare-metal nodes…</td></tr>
+        <tr><td colspan="8" style="color:var(--mut);">Querying live bare-metal nodes...</td></tr>
       </tbody>
     </table>
     </div>
   </div>
+
+  <h2 id="streaming">2. Continuous Streaming &amp; LaserStream Parity</h2>
+  <p>Holosol is not limited to sub-ms point reads. Every bare-metal gateway runs a live continuous streaming plane across Yellowstone Dragon's Mouth gRPC, Agave v5 WebSockets, browser/edge NDJSON &amp; SSE streams, Helius-compatible HMAC webhooks, and Plane 4 SWQoS/Jito landing, all metered per egress on one x402 v2 session.</p>
+
+  <div class="viz" id="stream-dashboard">
+    <div class="viz-top">
+      <div><span id="st-dot" class="dot warn"></span><b style="color:var(--fg);font-size:16px;">Live Continuous Streaming Telemetry</b></div>
+      <div id="st-meta" style="font-size:12px;color:var(--mut);">Hydrating live from <code>/api/stream-info</code> (auto-refresh 10s)...</div>
+    </div>
+
+    <div class="kpi-row" style="margin-bottom:12px;">
+      <div class="kpi">
+        <div class="lbl">Head Slot / Replay Floor</div>
+        <div class="val hi" id="st-head">-</div>
+        <div class="sub" id="st-head-sub">Replay floor: -</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Hot RAM Ring (Tier 1)</div>
+        <div class="val" id="st-ring">-</div>
+        <div class="sub" id="st-ring-sub">4,096-slot &lt;1 ms backfill</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">E8 Archive Depth (Tier 2)</div>
+        <div class="val" id="st-e8">-</div>
+        <div class="sub" id="st-e8-sub">E8-LZ4 .holo historical backfill</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Active Streams (Live)</div>
+        <div class="val" id="st-active">-</div>
+        <div class="sub" id="st-active-sub">gRPC - · SSE - · WS -</div>
+      </div>
+    </div>
+
+    <div class="plane-strip" id="st-strip" style="margin-bottom:0;">
+      <span class="plane-chip">gRPC Streams: <b id="st-grpc">-</b></span>
+      <span class="plane-chip">SSE / NDJSON: <b id="st-sse">-</b></span>
+      <span class="plane-chip">WS Conns: <b id="st-ws">-</b></span>
+      <span class="plane-chip">First-Seen Deduped: <b id="st-dedupe">-</b></span>
+      <span class="plane-chip">Replayed Events: <b id="st-replayed">-</b></span>
+      <span class="plane-chip">Peer Regions: <b id="st-regions">-</b></span>
+      <span class="plane-chip">Failover: <b id="st-failover">-</b></span>
+    </div>
+  </div>
+
+  <h3>4 Live Streaming Planes (One x402 Session)</h3>
+  <div class="grid-2">
+    <div class="card">
+      <span class="plane-tag">Plane A · Yellowstone gRPC</span>
+      <b>Yellowstone Dragon's Mouth HTTP/2 Protobuf gRPC</b>
+      <div class="endpoint-row">
+        <code class="addr-code">https://grpc.holosol.xyz</code>
+        <button class="copy-btn" type="button" data-copy="https://grpc.holosol.xyz">Copy URL</button>
+      </div>
+      <p style="margin-bottom:6px;">Standard <code>geyser.Geyser</code> service over HTTP/2: <code>Subscribe</code>, <code>SubscribeReplayInfo</code>, <code>Ping</code>, <code>GetSlot</code>, <code>GetLatestBlockhash</code>, <code>GetBlockHeight</code>, <code>IsBlockhashValid</code>, and <code>GetVersion</code>.</p>
+      <p style="margin-bottom:0;">Full binary filter parity (<code>memcmp</code>, <code>datasize</code>, <code>accounts_data_slice</code>, <code>vote:false</code>, <code>failed</code>, <code>account_include</code>/<code>exclude</code>/<code>required</code>, <code>from_slot</code>) with native <code>x-token</code> x402 auth (<code>10 cr</code> open + <code>1 cr / 64 KiB</code> + <code>1 cr / 100</code> updates; unary RPCs <code>1 cr</code>).</p>
+    </div>
+
+    <div class="card">
+      <span class="plane-tag">Plane B · Agave v5 WebSockets</span>
+      <b>x402 v2 Solana WebSockets (Zero-Drop Top-Up)</b>
+      <div class="endpoint-row">
+        <code class="addr-code">${wsOrigin}/ws</code>
+        <button class="copy-btn" type="button" data-copy="${wsOrigin}/ws">Copy URL</button>
+      </div>
+      <p style="margin-bottom:6px;">Full Agave v5 PubSub (<code>accountSubscribe</code>, <code>programSubscribe</code>, <code>logsSubscribe</code>, <code>slotSubscribe</code>, <code>slotsUpdatesSubscribe</code>, <code>signatureSubscribe</code>, <code>blockSubscribe</code>).</p>
+      <p style="margin-bottom:0;">Metered at <span class="hi">5 cr open + 1 cr / 64 KiB + 1 cr / 100 frames</span>. Reply in-band with <code>x402PaymentSubmit</code> during the 30s grace window after <code>x402PaymentRequired</code> to replenish credits with zero dropped messages or disconnects.</p>
+    </div>
+
+    <div class="card">
+      <span class="plane-tag">Plane C · HTTP NDJSON / SSE</span>
+      <b>Filtered Continuous HTTP Stream with <code>fromSlot</code> Replay</b>
+      <div class="endpoint-row">
+        <code class="addr-code">POST ${rpcOrigin}/x402/stream</code>
+        <button class="copy-btn" type="button" data-copy="${rpcOrigin}/x402/stream">Copy URL</button>
+      </div>
+      <p style="margin-bottom:6px;">Built for browsers, Cloudflare Workers, edge runtimes, and AI agents where HTTP/2 gRPC libraries are unavailable. Returns <code>application/x-ndjson</code> or <code>text/event-stream</code> SSE.</p>
+      <p style="margin-bottom:0;">Replays <code>fromSlot..=head</code> atomically and continues streaming live filtered <code>slots</code>, <code>accounts</code>, <code>transactions</code>, and <code>entries</code> on the exact same HTTP connection.</p>
+    </div>
+
+    <div class="card">
+      <span class="plane-tag">Plane D · Webhooks + SWQoS</span>
+      <b>HMAC Push Webhooks + Plane 4 SWQoS / Jito Landing</b>
+      <div class="endpoint-row">
+        <code class="addr-code">POST ${rpcOrigin}/x402/webhooks</code>
+        <button class="copy-btn" type="button" data-copy="${rpcOrigin}/x402/webhooks">Copy URL</button>
+      </div>
+      <p style="margin-bottom:6px;">Helius-compatible HMAC-SHA256 push webhooks for account, transaction, and program events without managing separate subscription plans.</p>
+      <p style="margin-bottom:0;">Pair directly with Plane 4 SWQoS + Jito Block Engine parallel <code>sendTransaction</code> on the exact same x402 session token: read the tip and land trades on one bare-metal stack.</p>
+    </div>
+  </div>
+
+  <h3>Two-Tier <code>from_slot</code> Historical Replay &amp; Active-Active EU Deduplication</h3>
+  <div class="grid">
+    <div class="card">
+      <b>Tier 1: 4,096-Slot Hot RAM Ring (&lt; 1 ms)</b>
+      <p style="margin-bottom:0;">Continuously fed by local Agave leaves (<code>ws://127.0.0.1:8900</code>) and peer relays. Instant sub-millisecond catch-up after brief network blips with atomic deduplicated handoff to the live broadcast stream.</p>
+    </div>
+    <div class="card">
+      <b>Tier 2: E8-LZ4 <code>.holo</code> Archive (41,000+ Slots Live)</b>
+      <p style="margin-bottom:0;">When <code>from_slot</code> predates the RAM ring, Holosol backfills from <code>fjall</code> LSM and live E8-LZ4 <code>.holo</code> slot archives (41,000+ live slots growing continuously for hours/days backfill vs 20-min RAM-only caps).</p>
+    </div>
+    <div class="card">
+      <b>Active-Active <code>fra-1</code> + <code>eu-1</code> Dedupe</b>
+      <p style="margin-bottom:0;">Frankfurt (<code>eu-frankfurt</code>) and Stockholm (<code>eu-stockholm</code>) run first-seen deduplication by <code>(slot, kind, key)</code> with zero-disconnect leaf failover whenever a local leaf lags <code>&gt; 2</code> slots.</p>
+    </div>
+  </div>
+
+  <h3>Holosol Continuous Streaming vs Helius LaserStream</h3>
+  <div style="overflow-x:auto;">
+    <table class="cmp-table">
+      <thead>
+        <tr><th>Capability</th><th class="hi">Holosol Streaming (x402 v2)</th><th>Helius LaserStream</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Monthly Lock-In</td>
+          <td class="hi">$0/mo flat lock-in: pure pay-per-egress (credits never expire)</td>
+          <td>$500..$3,000/mo flat subscription tiers</td>
+        </tr>
+        <tr>
+          <td>Streaming Protocols</td>
+          <td class="hi">Yellowstone gRPC (<code>grpc.holosol.xyz</code>) + Agave v5 WSS + NDJSON/SSE <code>/x402/stream</code> + HMAC Webhooks + SWQoS</td>
+          <td>Yellowstone gRPC + Enhanced WSS (separate add-on / tier limits)</td>
+        </tr>
+        <tr>
+          <td><code>from_slot</code> Replay Depth</td>
+          <td class="hi">Two-tier: 4,096-slot hot RAM ring (&lt; 1 ms) + 41,000+ live slot E8-LZ4 <code>.holo</code> archive (hours/days backfill)</td>
+          <td>RAM-only replay window (up to ~20 min / ~3,000 slots)</td>
+        </tr>
+        <tr>
+          <td>Failover &amp; Deduplication</td>
+          <td class="hi">Active-active Frankfurt (<code>fra-1</code>) + Stockholm (<code>eu-1</code>) first-seen dedupe + zero-disconnect leaf failover</td>
+          <td>Regional gRPC endpoints / enterprise HA tiers</td>
+        </tr>
+        <tr>
+          <td>Auth &amp; Mid-Stream Billing</td>
+          <td class="hi">Zero-signup <code>x-token</code> / x402 v2 + in-band <code>x402PaymentSubmit</code> zero-drop top-up</td>
+          <td>Account signup, dashboard API key, monthly quota / card invoice</td>
+        </tr>
+        <tr>
+          <td>Payment Rails</td>
+          <td class="hi">Solana SOL, Solana USDC (0-SOL agent co-signed), or <code>$NOFLOWERS</code> (Elysium 99901 ERC-20)</td>
+          <td>Fiat / credit card / enterprise invoice</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="ca-bar">
+    <div class="ca-bar-left">
+      <b style="color:var(--acc);">$NOFLOWERS Verified Payment Rail (Elysium Chain ID 99901 / Montra Markets):</b><br />
+      ERC-20 CA <code class="addr-code" id="nf-ca-code">${env.NOFLOWERS_CA}</code> · RPC <code>${env.ELYSIUM_RPC}</code> (EVM ERC-20, not a Solana SPL mint)
+    </div>
+    <div class="ca-bar-actions">
+      <button class="copy-btn" type="button" data-copy="${env.NOFLOWERS_CA}">Copy $NOFLOWERS CA</button>
+      <a class="eco-pill hi-pill" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi &#8599;</a>
+    </div>
+  </div>
+
+  <h3>Copy-Paste Drop-In Migration Snippets</h3>
+  <div class="code-wrap">
+    <div class="code-bar">
+      <span><b>(a) 1-Line Yellowstone / LaserStream Cutover</b> (<code>https://grpc.holosol.xyz</code> + <code>x-token</code>)</span>
+      <button class="copy-btn" type="button" data-copy-target="code-yellowstone">Copy Snippet</button>
+    </div>
+    <pre id="code-yellowstone">${escHtml(snipYellowstone)}</pre>
+  </div>
+
+  <div class="code-wrap">
+    <div class="code-bar">
+      <span><b>(b) <code>@holosol/x402-solana</code> <code>connectHoloStream({ fromSlot })</code></b> (auto-reconnect cursor resume)</span>
+      <button class="copy-btn" type="button" data-copy-target="code-sdk-stream">Copy Snippet</button>
+    </div>
+    <pre id="code-sdk-stream">${escHtml(snipSdkStream)}</pre>
+  </div>
+
+  <div class="code-wrap">
+    <div class="code-bar">
+      <span><b>(c) <code>curl</code> <code>POST /x402/stream</code> NDJSON</b> (browsers, Cloudflare Workers, &amp; agents)</span>
+      <button class="copy-btn" type="button" data-copy-target="code-curl-stream">Copy Snippet</button>
+    </div>
+    <pre id="code-curl-stream">${escHtml(snipCurlStream)}</pre>
+  </div>
+
+  <h3>Streaming &amp; Payment Technical FAQ</h3>
+  <div class="faq-grid">
+    <div class="faq-card">
+      <div class="faq-q">Is Holosol only for sub-ms 1-off lookups?</div>
+      <p class="faq-a">No. Sub-ms point reads (<code>0.46 ms</code> p50 <code>getSlot</code>, <code>4.09 ms</code> <code>getTokenAccountsByOwner</code>) are Plane 1 and Plane 2. Holosol also runs 4 live continuous streaming planes: Yellowstone Dragon's Mouth HTTP/2 gRPC (<code>https://grpc.holosol.xyz</code>), Agave v5 WebSockets (<code>wss://rpc.holosol.xyz/ws</code>), NDJSON/SSE <code>POST /x402/stream</code>, and Helius-compatible HMAC push webhooks, plus Plane 4 SWQoS/Jito landing.</p>
+    </div>
+    <div class="faq-card">
+      <div class="faq-q">How does <code>from_slot</code> replay work?</div>
+      <p class="faq-a">Each gateway keeps a 4,096-slot hot RAM ring (<code>&lt; 1 ms</code>) fed by local Agave leaves and cross-region peer relays (<code>fra-1</code> + <code>eu-1</code>). Requests older than the RAM ring automatically backfill from Tier 2 (<code>fjall</code> LSM + E8-LZ4 <code>.holo</code> archives, 41,000+ live slots deep) and hand off atomically into the live broadcast stream with zero missed slots and zero duplicates.</p>
+    </div>
+    <div class="faq-card">
+      <div class="faq-q">How do I pay with <code>$NOFLOWERS</code> (which chain &amp; CA)?</div>
+      <p class="faq-a"><code>$NOFLOWERS</code> is an immutable ERC-20 on <b>Elysium (Chain ID 99901 / Montra Markets)</b>, RPC <code>${env.ELYSIUM_RPC}</code>, CA <code class="addr-code">${env.NOFLOWERS_CA}</code> (not a Solana SPL token; acquire via <a href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi</a>). Submit a confirmed Elysium transfer tx hash in <code>PAYMENT-SIGNATURE</code> to mint credits usable across Solana gRPC/WSS/RPC, 5 EVM chains, and dedicated metal. Solana SOL and USDC work on the same ledger.</p>
+    </div>
+    <div class="faq-card">
+      <div class="faq-q">How does zero-drop mid-stream billing work?</div>
+      <p class="faq-a">Credits replicate across Frankfurt and Stockholm via Holosol's PN-Counter CRDT ledger. Over WebSockets (<code>5 cr</code> open + <code>1 cr / 64 KiB</code> + <code>1 cr / 100</code> frames), when balance runs low the server sends <code>x402PaymentRequired</code> with a 30s grace window; replying in-band with <code>x402PaymentSubmit</code> tops up with zero dropped events (unpaid expiry closes with code <code>4402</code>). Over gRPC (<code>10 cr</code> open + <code>1 cr / 64 KiB</code> + <code>1 cr / 100</code> updates) and <code>/x402/stream</code>, topping up the same <code>x-token</code> keeps streams alive while <code>connectHoloStream</code> auto-retries HTTP 402 and resumes at <code>lastProcessedSlot + 1</code>.</p>
+    </div>
+  </div>
+
   <script>
     (function(){
       function fmtInt(n){ return Number(n || 0).toLocaleString(); }
+      function fmtOptInt(v){
+        if (v === null || v === undefined || v === "") return "n/a";
+        var n = Number(v);
+        return Number.isFinite(n) ? n.toLocaleString() : "n/a";
+      }
       function fmtCompact(n){
         var v = Number(n || 0);
         var abs = Math.abs(v);
@@ -674,6 +1234,55 @@ function renderHtml(env: Env): string {
         }
       }
       function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+
+      async function copyText(text, btn){
+        var ok = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          }
+        } catch (e) {}
+        if (!ok) {
+          try {
+            var ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+          } catch (e2) {}
+        }
+        if (btn && ok) {
+          var prev = btn.getAttribute("data-prev-label") || btn.textContent;
+          btn.setAttribute("data-prev-label", prev);
+          btn.textContent = "Copied!";
+          btn.classList.add("copied");
+          setTimeout(function(){
+            btn.textContent = prev;
+            btn.classList.remove("copied");
+          }, 1600);
+        }
+      }
+
+      document.addEventListener("click", function(ev){
+        var target = ev.target;
+        if (!target || !target.closest) return;
+        var btn = target.closest(".copy-btn");
+        if (!btn) return;
+        var direct = btn.getAttribute("data-copy");
+        if (direct) {
+          copyText(direct, btn);
+          return;
+        }
+        var refId = btn.getAttribute("data-copy-target");
+        if (refId) {
+          var src = document.getElementById(refId);
+          if (src) copyText(src.textContent || "", btn);
+        }
+      });
 
       async function loadFleetStats(){
         try {
@@ -775,20 +1384,106 @@ function renderHtml(env: Env): string {
         } catch (err) {
           var dot2 = document.getElementById("fl-dot");
           if (dot2) dot2.className = "dot bad";
-          setTxt("fl-meta", "Telemetry fetch failed (" + (err && err.message ? err.message : "network error") + ") — retrying in 10s");
+          setTxt("fl-meta", "Telemetry fetch failed (" + (err && err.message ? err.message : "network error") + "): retrying in 10s");
         }
       }
+
+      async function loadStreamInfo(){
+        try {
+          var res = await fetch("/api/stream-info", { cache: "no-store" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          var d = await res.json();
+          var dot = document.getElementById("st-dot");
+          var ts = d.updatedAt ? new Date(d.updatedAt).toISOString().slice(11, 19) + " UTC" : "";
+          var peers = Array.isArray(d.peerRegions) ? d.peerRegions : [];
+
+          if (!d.available) {
+            if (dot) dot.className = "dot warn";
+            setTxt("st-meta", "Stream telemetry unavailable (" + (d.error || "offline") + "): retrying in 10s");
+            setTxt("st-head", "n/a");
+            setTxt("st-head-sub", "Replay floor: n/a");
+            setTxt("st-ring", "n/a");
+            setTxt("st-ring-sub", "Hot RAM ring unavailable");
+            setTxt("st-e8", "n/a");
+            setTxt("st-e8-sub", "E8-LZ4 .holo archive unavailable");
+            setTxt("st-active", "n/a");
+            setTxt("st-active-sub", "gRPC n/a · SSE n/a · WS n/a");
+            setTxt("st-grpc", "n/a");
+            setTxt("st-sse", "n/a");
+            setTxt("st-ws", "n/a");
+            setTxt("st-dedupe", "n/a");
+            setTxt("st-replayed", "n/a");
+            setTxt("st-regions", "n/a");
+            setTxt("st-failover", "n/a");
+            return;
+          }
+
+          if (dot) dot.className = Number(d.headSlot || 0) > 0 ? "dot" : "dot warn";
+          var regionLabel = peers.length > 0 ? peers.join(", ") : (d.nodeRegion || "n/a");
+          var metaParts = [];
+          if (d.nodesOnline != null && d.nodesTotal != null) {
+            metaParts.push(d.nodesOnline + "/" + d.nodesTotal + " stream edges live");
+          }
+          if (peers.length > 0) metaParts.push("Regions: " + peers.join(", "));
+          if (d.rttMs != null) metaParts.push(fmtInt(d.rttMs) + "ms");
+          if (ts) metaParts.push("updated " + ts);
+          metaParts.push("10s poll");
+          setTxt("st-meta", metaParts.join(" · "));
+
+          setTxt("st-head", d.headSlot != null ? "#" + fmtInt(d.headSlot) : "n/a");
+          setTxt(
+            "st-head-sub",
+            "Replay floor: " + (d.firstAvailableReplaySlot != null ? "#" + fmtInt(d.firstAvailableReplaySlot) : "n/a"),
+            "First available from_slot replay cursor: " + (d.firstAvailableReplaySlot != null ? "#" + fmtInt(d.firstAvailableReplaySlot) : "n/a")
+          );
+
+          var ringBuf = fmtOptInt(d.ramRingBufferedSlots);
+          var ringCap = d.ramRingCapacitySlots != null ? " / " + fmtInt(d.ramRingCapacitySlots) : "";
+          setTxt("st-ring", ringBuf + ringCap);
+          setTxt("st-ring-sub", "slots buffered (<1 ms hot replay)");
+
+          setTxt("st-e8", d.e8ArchiveSlots != null ? fmtInt(d.e8ArchiveSlots) + " slots" : "n/a");
+          var e8Range = (d.e8ArchiveFirstSlot != null && d.e8ArchiveLastSlot != null)
+            ? "#" + fmtInt(d.e8ArchiveFirstSlot) + ".." + fmtInt(d.e8ArchiveLastSlot)
+            : "E8-LZ4 .holo Tier-2 backfill";
+          setTxt("st-e8-sub", e8Range, "E8-LZ4 .holo archive slot span: " + e8Range);
+
+          var hasAnyActive = d.activeGrpcStreams != null || d.activeSseStreams != null || d.activeWsConnections != null;
+          var activeTotal = Number(d.activeGrpcStreams || 0) + Number(d.activeSseStreams || 0) + Number(d.activeWsConnections || 0);
+          setTxt("st-active", hasAnyActive ? fmtInt(activeTotal) + " live" : "n/a");
+          setTxt(
+            "st-active-sub",
+            "gRPC " + fmtOptInt(d.activeGrpcStreams) + " · SSE " + fmtOptInt(d.activeSseStreams) + " · WS " + fmtOptInt(d.activeWsConnections),
+            "Active Yellowstone gRPC: " + fmtOptInt(d.activeGrpcStreams) + " · HTTP/SSE: " + fmtOptInt(d.activeSseStreams) + " · WebSockets: " + fmtOptInt(d.activeWsConnections)
+          );
+
+          setTxt("st-grpc", fmtOptInt(d.activeGrpcStreams));
+          setTxt("st-sse", fmtOptInt(d.activeSseStreams));
+          setTxt("st-ws", fmtOptInt(d.activeWsConnections));
+          setTxt("st-dedupe", fmtOptInt(d.firstSeenDedupedCount));
+          setTxt("st-replayed", fmtOptInt(d.replayedEventsTotal));
+          setTxt("st-regions", regionLabel);
+          setTxt("st-failover", d.peerFailoverActive ? "ACTIVE" : "standby");
+        } catch (err) {
+          var dot3 = document.getElementById("st-dot");
+          if (dot3) dot3.className = "dot bad";
+          setTxt("st-meta", "Stream telemetry fetch failed (" + (err && err.message ? err.message : "network error") + "): retrying in 10s");
+        }
+      }
+
       loadFleetStats();
+      loadStreamInfo();
       setInterval(loadFleetStats, 10000);
+      setInterval(loadStreamInfo, 10000);
     })();
   </script>
 
-  <h2>2. Drop-in dApp Delegation (Zero Helius Bill)</h2>
-  <pre>&lt;!-- 1. Point any Solana SDK at https://rpc.holosol.xyz/?app=yourapp.xyz --&gt;
-&lt;script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"&gt;&lt;/script&gt;</pre>
+  <h2>3. Drop-in dApp Delegation (Zero Helius Bill)</h2>
+  <pre>// 1. Point any Solana SDK at ${rpcOrigin}/?app=yourapp.xyz
+&lt;script src="${rpcOrigin}/x402.js" data-app="yourapp.xyz"&gt;&lt;/script&gt;</pre>
   <p>Or append a <b>50,000-lamport (~$0.007) piggyback tip</b> on user swaps to <code class="addr-code">${env.TREASURY_SOL}</code>: <b>80%</b> auto-credits the signer's portable wallet session (0 extra popups) and <b>20%</b> funds your <code>?app=</code> anonymous visitor pool.</p>
 
-  <h2>3. Three Native x402 v2 Rails (Zero New Solana Coin)</h2>
+  <h2>4. Three Native x402 v2 Rails (Zero New Solana Coin)</h2>
   <div class="grid">
     <div class="card">
       <b>Solana USDC (0-SOL agents OK)</b>
@@ -800,11 +1495,12 @@ function renderHtml(env: Env): string {
     </div>
     <div class="card">
       <b>NOFLOWERS (Elysium 99901)</b>
-      <p>Plain immutable ERC-20 <code class="addr-code">${env.NOFLOWERS_CA}</code> on Montra Markets (<code class="addr-code">${env.ELYSIUM_RPC}</code>). Direct transfer receipt &rarr; Solana &amp; EVM RPC credits or dedicated metal.</p>
+      <p style="margin-bottom:8px;">Plain immutable ERC-20 <code class="addr-code">${env.NOFLOWERS_CA}</code> on Montra Markets (<code class="addr-code">${env.ELYSIUM_RPC}</code>). Direct transfer receipt &rarr; Solana streaming, RPC, EVM &amp; dedicated metal.</p>
+      <button class="copy-btn" type="button" data-copy="${env.NOFLOWERS_CA}">Copy CA</button>
     </div>
   </div>
 
-  <h2>4. Real Receipt: 1 Month on $49 Helius Dev vs Holosol x402</h2>
+  <h2>5. Real Receipt: 1 Month on $49 Helius Dev vs Holosol x402</h2>
   <div class="viz">
     <div class="viz-top">
       <div><b style="color:var(--fg);font-size:16px;">Actual Mainnet Dashboard · Past 30 Days</b></div>
@@ -855,29 +1551,31 @@ function renderHtml(env: Env): string {
     })();
   </script>
 
-  <h2>5. Multi-Chain EVM + Reth E8 Holographic Archive</h2>
-  <p>The exact same x402 v2 rails (Solana USDC, SOL, or Elysium <code>NOFLOWERS</code>) now meter multi-chain EVM JSON-RPC by real execution cost (<code>exec_us + resp_bytes</code>) instead of Alchemy/QuickNode flat Compute Unit (CU) markups and monthly seat tiers.</p>
+  <h2>6. Multi-Chain EVM + Reth E8 Holographic Archive</h2>
+  <p>The exact same x402 v2 rails (Solana USDC, SOL, or Elysium <code>NOFLOWERS</code>) meter multi-chain EVM JSON-RPC by real execution cost (<code>exec_us + resp_bytes</code>) instead of Alchemy/QuickNode flat Compute Unit (CU) markups and monthly seat tiers.</p>
 
   <div class="viz">
     <div class="viz-top">
       <div><b style="color:var(--fg);font-size:16px;">Multi-Chain EVM x402 Endpoints</b></div>
       <div style="font-size:12px;color:var(--acc);">1 cr ($0.000005) on hot/finalized cache hits · zero flat CU multipliers</div>
     </div>
+    <div style="overflow-x:auto;">
     <table>
       <thead><tr><th>Chain</th><th>CAIP-2</th><th>x402 JSON-RPC Endpoint</th><th>Health</th></tr></thead>
       <tbody>
-        <tr><td class="hi">Base</td><td><code>eip155:8453</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/base</code></td><td><code>/evm/base/health</code></td></tr>
-        <tr><td class="hi">Ethereum</td><td><code>eip155:1</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/ethereum</code></td><td><code>/evm/ethereum/health</code></td></tr>
-        <tr><td class="hi">Arbitrum</td><td><code>eip155:42161</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/arbitrum</code></td><td><code>/evm/arbitrum/health</code></td></tr>
-        <tr><td class="hi">HyperEVM</td><td><code>eip155:999</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/hyperevm</code></td><td><code>/evm/hyperevm/health</code></td></tr>
-        <tr><td class="hi">Elysium</td><td><code>eip155:99901</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/elysium</code></td><td><code>/evm/elysium/health</code></td></tr>
+        <tr><td class="hi">Base</td><td><code>eip155:8453</code></td><td><code>POST ${rpcOrigin}/evm/base</code></td><td><code>/evm/base/health</code></td></tr>
+        <tr><td class="hi">Ethereum</td><td><code>eip155:1</code></td><td><code>POST ${rpcOrigin}/evm/ethereum</code></td><td><code>/evm/ethereum/health</code></td></tr>
+        <tr><td class="hi">Arbitrum</td><td><code>eip155:42161</code></td><td><code>POST ${rpcOrigin}/evm/arbitrum</code></td><td><code>/evm/arbitrum/health</code></td></tr>
+        <tr><td class="hi">HyperEVM</td><td><code>eip155:999</code></td><td><code>POST ${rpcOrigin}/evm/hyperevm</code></td><td><code>/evm/hyperevm/health</code></td></tr>
+        <tr><td class="hi">Elysium</td><td><code>eip155:99901</code></td><td><code>POST ${rpcOrigin}/evm/elysium</code></td><td><code>/evm/elysium/health</code></td></tr>
       </tbody>
     </table>
+    </div>
 
     <div class="grid" style="margin-bottom:0;">
       <div class="card" style="background:#0b0d13;">
         <b>Kill Flat CU Pricing (<code>exec_us + resp_bytes</code>)</b>
-        <p style="margin-bottom:6px;">Alchemy &amp; QuickNode charge rigid CU multipliers (<code>eth_getLogs</code> 75+ CU, <code>debug_trace*</code> 300–1,000+ CU) plus $49–$499/mo unused quotas.</p>
+        <p style="margin-bottom:6px;">Alchemy &amp; QuickNode charge rigid CU multipliers (<code>eth_getLogs</code> 75+ CU, <code>debug_trace*</code> 300 to 1,000+ CU) plus $49..$499/mo unused quotas.</p>
         <p style="margin-bottom:0;">Holosol meters actual work: <code>cache_hit ? 1 : floor + resp_bytes/131072 + exec_us/25000</code>. Hot reads (<code>eth_blockNumber</code>, <code>eth_gasPrice</code>, <code>eth_chainId</code>) &amp; finalized receipts/blocks hit in-memory <code>moka</code> cache at <span class="hi">1 credit flat</span>.</p>
       </div>
       <div class="card" style="background:#0b0d13;">
@@ -890,34 +1588,40 @@ function renderHtml(env: Env): string {
 
   <pre>import { createEvmX402Fetch, buildElysiumNoFlowersPayload } from "@holosol/x402-solana";
 
-// Drop-in fetchFn for viem / ethers targeting https://rpc.holosol.xyz/evm/base
+// Drop-in fetchFn for viem / ethers targeting ${rpcOrigin}/evm/base
 const baseFetch = createEvmX402Fetch("base", {
   payHandler: async (req) =&gt; buildElysiumNoFlowersPayload(req, confirmedElysiumTxHash),
 });
 // Or deploy a dedicated Reth/EVM Cherry leaf via POST /x402/nodes { chain: "base", ... }</pre>
 
-  <h2>6. Side-by-Side Plans (Honest Numbers)</h2>
+  <h2>7. Side-by-Side Plans (Honest Numbers)</h2>
+  <div style="overflow-x:auto;">
   <table>
-    <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput / Quota</th><th>Agave v5 Scans + EVM + Archive</th></tr></thead>
+    <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput / Quota</th><th>Streaming + Agave v5 Scans + EVM + Archive</th></tr></thead>
     <tbody>
       <tr><td>Helius Developer</td><td>$49/mo flat (breaks if unpaid)</td><td>50 RPS / 10M cr (5.74k real reqs/mo still costs $49)</td><td>No mainnet gRPC; 10x flat GPA/DAS credits; 67ms avg WS connect</td></tr>
       <tr><td>Helius Business / Pro</td><td>$499 / $999 mo</td><td>200 / 500 RPS (100M / 200M cr)</td><td>Shared multi-tenant, 10x flat GPA/DAS credits</td></tr>
-      <tr><td>Alchemy / QuickNode EVM</td><td>$49–$499+/mo flat CU tiers</td><td>Static CU multipliers (75–1,000+ CU on logs/traces)</td><td>Monthly quota burn even when idle; extra archive add-ons</td></tr>
+      <tr><td>Helius LaserStream</td><td>$500..$3,000/mo flat tiers</td><td>Yellowstone gRPC streaming seats</td><td>RAM-only replay window (~20 min); separate from flat RPC/WSS billing</td></tr>
+      <tr><td>Alchemy / QuickNode EVM</td><td>$49..$499+/mo flat CU tiers</td><td>Static CU multipliers (75 to 1,000+ CU on logs/traces)</td><td>Monthly quota burn even when idle; extra archive add-ons</td></tr>
       <tr><td>Helius Dedicated</td><td>~$2,900+ mo</td><td>Single-tenant node</td><td>Custom enterprise contract</td></tr>
       <tr><td>Triton One PAYG / Ded</td><td>$0.08/GB + $10/M / $3k+</td><td>Flexible burst / Dedicated</td><td>Yellowstone gRPC, high-4-fig dedicated</td></tr>
-      <tr><td class="hi">Holosol Shared x402</td><td class="hi">Dynamic exec_us + bytes (~$0.03–$0.15 for 5.74k reqs, or $0 w/ 80/20 swap tips)</td><td class="hi">Cherry bare-metal 10G fleet (zero monthly subscription)</td><td class="hi">Solana Fjall LSM + 5 EVM chains + Reth E8-LZ4 Archive + SWQoS</td></tr>
-      <tr><td class="hi">Holosol 1-Click Dedicated</td><td class="hi">~$299/mo via POST /x402/nodes</td><td class="hi">Isolated 64GB Cherry leaf (<code>chain</code>: solana / base / ethereum / hyperevm / elysium)</td><td class="hi">Public domain or private WireGuard + shared Planes 2–4</td></tr>
+      <tr><td class="hi">Holosol Shared x402</td><td class="hi">Dynamic exec_us + bytes (~$0.03..$0.15 for 5.74k reqs, or $0 w/ 80/20 swap tips)</td><td class="hi">Cherry bare-metal 10G fleet (zero monthly subscription)</td><td class="hi">Yellowstone gRPC + WSS + /x402/stream + Two-Tier E8 Replay + Fjall LSM + 5 EVM + SWQoS</td></tr>
+      <tr><td class="hi">Holosol 1-Click Dedicated</td><td class="hi">~$299/mo via POST /x402/nodes</td><td class="hi">Isolated 64GB Cherry leaf (<code>chain</code>: solana / base / ethereum / hyperevm / elysium)</td><td class="hi">Public domain or private WireGuard + shared Planes 2 to 4</td></tr>
     </tbody>
   </table>
+  </div>
 
-  <h2>7. AI Agent Cold-Start (Self-Describing 402)</h2>
-  <pre># Solana Mainnet
-curl -i https://rpc.holosol.xyz/ \\
+  <h2>8. AI Agent Cold-Start (Self-Describing 402)</h2>
+  <pre># Solana Mainnet JSON-RPC
+curl -i ${rpcOrigin}/ \\
   -H "Content-Type: application/json" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}'
 
+# Live Streaming Telemetry (public JSON)
+curl -sS ${rpcOrigin}/stream/info
+
 # Multi-Chain EVM (base | ethereum | arbitrum | hyperevm | elysium)
-curl -i https://rpc.holosol.xyz/evm/base \\
+curl -i ${rpcOrigin}/evm/base \\
   -H "Content-Type: application/json" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
 # -&gt; HTTP 402 + PAYMENT-REQUIRED (base64) + extensions.agentGuide (full E2E instructions)</pre>
@@ -927,11 +1631,11 @@ curl -i https://rpc.holosol.xyz/evm/base \\
     <div class="eco-footer-grid">
       <a class="eco-foot-card" href="https://holosol.xyz">
         <span class="t">holosol.xyz</span>
-        <span class="d">Zero-signup bare-metal Solana + 5-chain EVM x402 RPC, E8 archive &amp; 1-click Cherry servers.</span>
+        <span class="d">Zero-signup bare-metal Solana streaming (gRPC/WSS/SSE), 5-chain EVM x402 RPC, E8 archive &amp; 1-click Cherry servers.</span>
       </a>
       <a class="eco-foot-card" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">
         <span class="t">noflowers.fyi &#8599;</span>
-        <span class="d">Get NOFLOWERS on Elysium 99901 / Montra Markets — Day-1 x402 payment rail for Holosol RPC &amp; metal.</span>
+        <span class="d">Get NOFLOWERS on Elysium 99901 / Montra Markets: Day-1 x402 payment rail for Holosol streaming, RPC &amp; metal.</span>
       </a>
       <a class="eco-foot-card" href="https://torosol.fun" target="_blank" rel="noopener noreferrer">
         <span class="t">torosol.fun &#8599;</span>
@@ -939,15 +1643,15 @@ curl -i https://rpc.holosol.xyz/evm/base \\
       </a>
       <a class="eco-foot-card" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">
         <span class="t">staccDOTsol/holosol-iaas &#8599;</span>
-        <span class="d">Open-source x402 gateway, Fjall scan indexer, Reth ExEx E8 archive &amp; TypeScript SDK.</span>
+        <span class="d">Open-source x402 gateway, Yellowstone gRPC hub, Fjall scan indexer, Reth ExEx E8 archive &amp; TypeScript SDK.</span>
       </a>
       <a class="eco-foot-card" href="${env.REPO_AGAVE}" target="_blank" rel="noopener noreferrer">
         <span class="t">staccDOTsol/agave &#8599;</span>
-        <span class="d">Holosol Agave validator fork (32–64 GiB RAM, -81.4% gossip TX, E8-LZ4 archive).</span>
+        <span class="d">Holosol Agave validator fork (32..64 GiB RAM, -81.4% gossip TX, E8-LZ4 archive).</span>
       </a>
     </div>
     <div>
-      Holosol IaaS · <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> · <a href="${env.REPO_IAAS}">staccDOTsol/holosol-iaas</a> · <a href="https://noflowers.fyi">noflowers.fyi</a> · <a href="https://torosol.fun">torosol.fun</a> · NOFLOWERS CA: <code>${env.NOFLOWERS_CA}</code> (Elysium 99901 — experimental ERC-20, no financial or yield guarantees).
+      Holosol IaaS · <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> · <a href="${env.REPO_IAAS}">staccDOTsol/holosol-iaas</a> · <a href="https://noflowers.fyi">noflowers.fyi</a> · <a href="https://torosol.fun">torosol.fun</a> · NOFLOWERS CA: <code>${env.NOFLOWERS_CA}</code> (Elysium 99901: experimental ERC-20, no financial or yield guarantees).
     </div>
   </footer>
 </div>
@@ -970,6 +1674,16 @@ export default {
     if (url.pathname === "/api/fleet-stats") {
       const stats = await computeFleetStats(env);
       return new Response(JSON.stringify(stats, null, 2), {
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-store, max-age=0",
+        },
+      });
+    }
+    if (url.pathname === "/api/stream-info") {
+      const info = await fetchStreamInfo(env);
+      return new Response(JSON.stringify(info, null, 2), {
         headers: {
           "content-type": "application/json; charset=utf-8",
           "access-control-allow-origin": "*",

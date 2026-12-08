@@ -374,6 +374,14 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
         "feePayer": state.fee_payer_pubkey,
         "escrowProgram": state.cfg.escrow_program,
         "acceptedRails": sample_pr.accepts,
+        "streaming": {
+            "grpcEndpoint": state.cfg.grpc_public_url.trim_end_matches('/'),
+            "wsEndpoint": format!("{}/ws", base.replace("https://", "wss://").replace("http://", "ws://")),
+            "httpStreamEndpoint": format!("{base}/x402/stream"),
+            "streamInfoEndpoint": format!("{base}/stream/info"),
+            "webhooks": "Helius-compatible HMAC-SHA256 webhooks",
+            "sendTransaction": "Plane 4 SWQoS + Jito Block Engine parallel fanout"
+        },
         "agentGuide": crate::facilitator::build_agent_guide(&state),
     }))
 }

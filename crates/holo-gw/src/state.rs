@@ -1,4 +1,4 @@
-use crate::config::GwConfig;
+use crate::{config::GwConfig, stream_hub::{RAM_RING_CAPACITY_SLOTS, StreamHub}};
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures_util::future::join_all;
@@ -206,6 +206,7 @@ pub struct AppState {
     /// Short-TTL & finalized-TTL cache for multi-chain EVM JSON-RPC responses
     pub evm_response_cache: Cache<String, CachedRpcBody>,
     pub metrics: GwMetrics,
+    pub stream_hub: Arc<StreamHub>,
 }
 
 fn default_zero_str() -> String {
@@ -302,6 +303,7 @@ impl AppState {
         let now_unix = chrono::Utc::now().timestamp();
         let metrics = GwMetrics::default();
         metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
+        let stream_hub = StreamHub::new(cfg.node_id.clone(), cfg.node_region_label(), RAM_RING_CAPACITY_SLOTS);
 
         let state = Arc::new(Self {
             cfg: cfg.clone(),
@@ -322,6 +324,7 @@ impl AppState {
             evm_upstreams,
             evm_response_cache,
             metrics,
+            stream_hub,
         });
 
         // Initialize leaf health slots

@@ -294,7 +294,11 @@ pub fn pricing_menu_json(micro_usdc_per_credit: u64, lamports_per_credit: u64) -
             "searchAssets": 10,
             "wsSubscribeOpen": 5,
             "wsNotificationPer100": 1,
-            "wsEgressPerMb": 16
+            "wsEgressPerMb": 16,
+            "grpcSubscribeOpen": 10,
+            "grpcEgressPer64KiB": 1,
+            "grpcUpdatePer100": 1,
+            "httpStreamOpen": 10
         }
     })
 }

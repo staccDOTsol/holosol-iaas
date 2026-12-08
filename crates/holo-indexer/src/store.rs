@@ -67,6 +67,7 @@ pub struct IndexStore {
     pub tx_by_sig: PartitionHandle,
     pub sigs_by_addr: PartitionHandle,
     pub blocks_by_slot: PartitionHandle,
+    pub accounts_by_slot: PartitionHandle,
     pub highest_slot: AtomicU64,
     pub total_lamports: AtomicU64,
     pub total_accounts: AtomicU64,
@@ -84,6 +85,7 @@ impl IndexStore {
         let tx_by_sig = keyspace.open_partition("tx_by_sig", opts())?;
         let sigs_by_addr = keyspace.open_partition("sigs_by_addr", opts())?;
         let blocks_by_slot = keyspace.open_partition("blocks_by_slot", opts())?;
+        let accounts_by_slot = keyspace.open_partition("accounts_by_slot", opts())?;
 
         Ok(Self {
             _keyspace: keyspace,
@@ -95,6 +97,7 @@ impl IndexStore {
             tx_by_sig,
             sigs_by_addr,
             blocks_by_slot,
+            accounts_by_slot,
             highest_slot: AtomicU64::new(0),
             total_lamports: AtomicU64::new(0),
             total_accounts: AtomicU64::new(0),
@@ -151,6 +154,7 @@ impl IndexStore {
         let serialized = serde_json::to_vec(acct)?;
         self.accounts.insert(pk, serialized)?;
         self.by_program.insert(concat2(&owner_bytes, &pk), [])?;
+        self.accounts_by_slot.insert(concat_slot_pk(acct.slot, &pk), [])?;
         self.total_lamports
             .fetch_add(acct.lamports, Ordering::Relaxed);
         self.total_accounts.fetch_add(1, Ordering::Relaxed);
@@ -397,6 +401,39 @@ impl IndexStore {
         };
         Ok(Some(serde_json::from_slice(&raw)?))
     }
+
+    pub fn accounts_for_slot(&self, slot: u64) -> Result<Vec<StoredAccount>> {
+        let mut out = Vec::new();
+        for item in self.accounts_by_slot.prefix(slot.to_be_bytes()) {
+            let (k, _) = item?;
+            if k.len() != 40 {
+                continue;
+            }
+            let pk: [u8; 32] = k[8..40].try_into().unwrap();
+            if let Some(raw) = self.accounts.get(pk)?
+                && let Ok(acct) = serde_json::from_slice::<StoredAccount>(&raw)
+            {
+                out.push(acct);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn lowest_block_slot(&self) -> Result<Option<u64>> {
+        if let Some((k, _)) = self.blocks_by_slot.first_key_value()?
+            && k.len() == 8
+        {
+            return Ok(Some(u64::from_be_bytes(k[0..8].try_into().unwrap())));
+        }
+        Ok(None)
+    }
+}
+
+fn concat_slot_pk(slot: u64, pk: &[u8; 32]) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&slot.to_be_bytes());
+    out[8..40].copy_from_slice(pk);
+    out
 }
 
 fn decode32(b58: &str) -> Result<[u8; 32]> {

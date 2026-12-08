@@ -11,6 +11,7 @@ use thiserror::Error;
 pub const SYSTEM_PROGRAM_ID: &str = "11111111111111111111111111111111";
 pub const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const SPL_TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+pub const V1_TX_PREFIX: u8 = 0x81;
 
 #[derive(Debug, Error)]
 pub enum TxParseError {
@@ -41,7 +42,10 @@ pub struct CompiledIx {
 pub struct DecodedSolanaTx {
     pub raw: Vec<u8>,
     pub message_offset: usize,
+    pub message_end: usize,
+    pub signatures_offset: usize,
     pub is_v0: bool,
+    pub is_v1: bool,
     pub signatures: Vec<[u8; 64]>,
     pub num_required_signatures: u8,
     pub account_keys: Vec<[u8; 32]>,
@@ -85,8 +89,18 @@ fn read_bytes<'a>(data: &'a [u8], cursor: &mut usize, n: usize) -> Result<&'a [u
 
 impl DecodedSolanaTx {
     pub fn decode(raw: &[u8]) -> Result<Self, TxParseError> {
+        let first_byte = *raw.first().ok_or(TxParseError::Truncated)?;
+        // SIMD-0385 Transaction V1 starts directly with 0x81 (MSB set); legacy/v0 start with compact-u16 sig count (MSB clear).
+        if first_byte == V1_TX_PREFIX {
+            return Self::decode_v1(raw);
+        }
+        if (first_byte & 0x80) != 0 {
+            return Err(TxParseError::UnsupportedVersion(first_byte & 0x7f));
+        }
+
         let mut cur = 0usize;
         let sig_count = read_compact_u16(raw, &mut cur)?;
+        let signatures_offset = cur;
         let mut signatures = Vec::with_capacity(sig_count);
         for _ in 0..sig_count {
             let s: [u8; 64] = read_bytes(raw, &mut cur, 64)?
@@ -148,7 +162,96 @@ impl DecodedSolanaTx {
         Ok(Self {
             raw: raw.to_vec(),
             message_offset,
+            message_end: raw.len(),
+            signatures_offset,
             is_v0,
+            is_v1: false,
+            signatures,
+            num_required_signatures,
+            account_keys,
+            recent_blockhash,
+            instructions,
+        })
+    }
+
+    /// Decodes a SIMD-0385 Transaction V1 (`0x81`) wire packet:
+    /// `[0x81][header:3B][config_mask:u32le][blockhash:32B][num_ix:u8][num_addrs:u8]`
+    /// `[addrs:32B*N][config_vals:4B*popcnt(mask)][ix_headers:4B*M][ix_payloads][sigs:64B*S]`
+    fn decode_v1(raw: &[u8]) -> Result<Self, TxParseError> {
+        let mut cur = 0usize;
+        let prefix = *read_bytes(raw, &mut cur, 1)?.first().ok_or(TxParseError::Truncated)?;
+        if prefix != V1_TX_PREFIX {
+            return Err(TxParseError::UnsupportedVersion(prefix & 0x7f));
+        }
+
+        let header = read_bytes(raw, &mut cur, 3)?;
+        let num_required_signatures = header[0];
+
+        let mask_bytes: [u8; 4] = read_bytes(raw, &mut cur, 4)?
+            .try_into()
+            .map_err(|_| TxParseError::Truncated)?;
+        let config_mask = u32::from_le_bytes(mask_bytes);
+        let config_words = config_mask.count_ones() as usize;
+
+        let recent_blockhash: [u8; 32] = read_bytes(raw, &mut cur, 32)?
+            .try_into()
+            .map_err(|_| TxParseError::Truncated)?;
+
+        let counts = read_bytes(raw, &mut cur, 2)?;
+        let num_instructions = counts[0] as usize;
+        let num_addresses = counts[1] as usize;
+
+        let mut account_keys = Vec::with_capacity(num_addresses);
+        for _ in 0..num_addresses {
+            let k: [u8; 32] = read_bytes(raw, &mut cur, 32)?
+                .try_into()
+                .map_err(|_| TxParseError::Truncated)?;
+            account_keys.push(k);
+        }
+
+        // Skip packed 4-byte config values (1 word per set bit in config_mask)
+        let _config_vals = read_bytes(raw, &mut cur, config_words.saturating_mul(4))?;
+
+        // Read fixed 4-byte V1 instruction headers: (program_id_index: u8, num_accounts: u8, data_len: u16le)
+        let mut ix_headers: Vec<(u8, usize, usize)> = Vec::with_capacity(num_instructions);
+        for _ in 0..num_instructions {
+            let h = read_bytes(raw, &mut cur, 4)?;
+            let prog_idx = h[0];
+            let num_accts = h[1] as usize;
+            let data_len = u16::from_le_bytes([h[2], h[3]]) as usize;
+            ix_headers.push((prog_idx, num_accts, data_len));
+        }
+
+        // Read contiguous instruction payloads: for each ix, account_indices then data
+        let mut instructions = Vec::with_capacity(num_instructions);
+        for (program_id_index, num_accts, data_len) in ix_headers {
+            let account_indices = read_bytes(raw, &mut cur, num_accts)?.to_vec();
+            let data = read_bytes(raw, &mut cur, data_len)?.to_vec();
+            instructions.push(CompiledIx {
+                program_id_index,
+                account_indices,
+                data,
+            });
+        }
+
+        let message_end = cur;
+        let signatures_offset = cur;
+        let sig_count = num_required_signatures as usize;
+        let mut signatures = Vec::with_capacity(sig_count);
+        for _ in 0..sig_count {
+            let s: [u8; 64] = read_bytes(raw, &mut cur, 64)?
+                .try_into()
+                .map_err(|_| TxParseError::Truncated)?;
+            signatures.push(s);
+        }
+
+        Ok(Self {
+            raw: raw.to_vec(),
+            message_offset: 0,
+            message_end,
+            signatures_offset,
+            is_v0: false,
+            is_v1: true,
             signatures,
             num_required_signatures,
             account_keys,
@@ -158,7 +261,7 @@ impl DecodedSolanaTx {
     }
 
     pub fn message_bytes(&self) -> &[u8] {
-        &self.raw[self.message_offset..]
+        &self.raw[self.message_offset..self.message_end]
     }
 
     /// Co-signs signature slot 0 if `account_keys[0]` equals `fee_payer_key.verifying_key()`.
@@ -174,10 +277,12 @@ impl DecodedSolanaTx {
         let sig = fee_payer_key.sign(self.message_bytes()).to_bytes();
         self.signatures[0] = sig;
 
-        // Patch signature 0 directly in `self.raw` right after the compact-u16 sig count.
-        let mut cur = 0usize;
-        let _ = read_compact_u16(&self.raw, &mut cur)?;
-        self.raw[cur..cur + 64].copy_from_slice(&sig);
+        // Patch signature 0 directly in `self.raw` at `signatures_offset` (works for legacy, v0, and v1!).
+        let start = self.signatures_offset;
+        if start + 64 > self.raw.len() {
+            return Err(TxParseError::Truncated);
+        }
+        self.raw[start..start + 64].copy_from_slice(&sig);
         Ok(&self.raw)
     }
 
@@ -381,5 +486,70 @@ mod tests {
             .unwrap();
         assert_eq!(verified.amount, 1_000_000);
         assert_eq!(verified.payer, bs58::encode(user.verifying_key().as_bytes()).into_string());
+    }
+
+    #[test]
+    fn decode_verify_and_cosign_simd_0385_v1_transaction() {
+        let payer_key = SigningKey::from_bytes(&[7u8; 32]);
+        let payer_pk = payer_key.verifying_key().to_bytes();
+        let dest_pk = [9u8; 32];
+        let dest_str = bs58::encode(dest_pk).into_string();
+        let sys_pk: [u8; 32] = bs58::decode(SYSTEM_PROGRAM_ID)
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let blockhash = [0x42u8; 32];
+
+        // Build canonical SIMD-0385 V1 (0x81) wire message with config_mask = 0x0f (4 u32 words)
+        let mut msg = Vec::new();
+        msg.push(V1_TX_PREFIX); // 0x81
+        msg.push(1); // num_required_signatures
+        msg.push(0); // num_readonly_signed
+        msg.push(1); // num_readonly_unsigned (System Program)
+        msg.extend_from_slice(&0x0fu32.to_le_bytes()); // transaction_config_mask (4 words)
+        msg.extend_from_slice(&blockhash); // lifetime specifier
+        msg.push(1); // num_instructions
+        msg.push(3); // num_addresses
+        msg.extend_from_slice(&payer_pk);
+        msg.extend_from_slice(&dest_pk);
+        msg.extend_from_slice(&sys_pk);
+        // 4 config u32 words (priority fee lo/hi, cu limit, loaded accounts data size)
+        msg.extend_from_slice(&1_000u32.to_le_bytes());
+        msg.extend_from_slice(&0u32.to_le_bytes());
+        msg.extend_from_slice(&200_000u32.to_le_bytes());
+        msg.extend_from_slice(&65_536u32.to_le_bytes());
+        // V1InstructionHeader: program_id_index=2, num_accounts=2, data_len=12
+        let mut ix_data = Vec::with_capacity(12);
+        ix_data.extend_from_slice(&2u32.to_le_bytes()); // System Transfer
+        ix_data.extend_from_slice(&750_000u64.to_le_bytes());
+        msg.push(2);
+        msg.push(2);
+        msg.extend_from_slice(&(ix_data.len() as u16).to_le_bytes());
+        // Contiguous payload: accounts [0, 1] + ix_data
+        msg.extend_from_slice(&[0u8, 1u8]);
+        msg.extend_from_slice(&ix_data);
+
+        // Trailing signature (after V1 message!)
+        let sig = payer_key.sign(&msg).to_bytes();
+        let mut raw_v1 = msg.clone();
+        raw_v1.extend_from_slice(&sig);
+
+        let decoded = DecodedSolanaTx::decode(&raw_v1).unwrap();
+        assert!(decoded.is_v1);
+        assert!(!decoded.is_v0);
+        assert_eq!(decoded.num_required_signatures, 1);
+        assert_eq!(decoded.account_keys.len(), 3);
+        assert_eq!(decoded.recent_blockhash, blockhash);
+        assert_eq!(decoded.instructions.len(), 1);
+        assert_eq!(decoded.instructions[0].program_id_index, 2);
+        assert_eq!(decoded.instructions[0].account_indices, vec![0, 1]);
+        assert_eq!(decoded.signatures[0], sig);
+        decoded.verify_signatures(None).unwrap();
+        let verified = decoded
+            .verify_payment_instruction(&dest_str, 500_000, false)
+            .unwrap();
+        assert_eq!(verified.amount, 750_000);
+        assert_eq!(verified.payer, bs58::encode(payer_pk).into_string());
     }
 }

@@ -1,5 +1,6 @@
 mod ingest;
 mod live_feeder;
+mod replay;
 mod rpc_handlers;
 mod spl_parse;
 mod store;
@@ -8,7 +9,7 @@ mod webhooks;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -16,11 +17,15 @@ use axum::{
 use clap::Parser;
 use holo_common::rpc::{JsonRpcPayload, jsonrpc_error};
 use ingest::{IngestBlockPayload, ingest_block_payload, ingest_holosol_ndjson, spawn_archive_watcher};
+use replay::{
+    ArchiveStats, ReplayQuery, build_replay_response, scan_e8_archive_dir,
+    spawn_archive_stats_refresher,
+};
 use rpc_handlers::handle_indexer_rpc;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, RwLock, atomic::Ordering},
 };
 use store::{IndexStore, StoredAccount};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -56,6 +61,9 @@ struct IndexerCli {
 struct IndexerState {
     store: Arc<IndexStore>,
     webhooks: Arc<WebhookHub>,
+    archive_dir: Option<PathBuf>,
+    reader_bin: PathBuf,
+    archive_stats: Arc<RwLock<ArchiveStats>>,
 }
 
 #[tokio::main]
@@ -71,8 +79,25 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(IndexStore::open(&cli.data_dir)?);
     let webhooks = WebhookHub::new();
 
-    if let Some(dir) = cli.archive_dir {
-        spawn_archive_watcher(store.clone(), webhooks.clone(), dir, cli.reader_bin);
+    // Seed initial archive stats synchronously so /health & /internal/archive-stats are populated immediately
+    let (e8_slots, first_slot, last_slot) = scan_e8_archive_dir(cli.archive_dir.as_deref());
+    let archive_stats = Arc::new(RwLock::new(ArchiveStats {
+        archive_dir: cli.archive_dir.as_ref().map(|p| p.display().to_string()),
+        e8_archive_slots: e8_slots,
+        e8_archive_first_slot: first_slot,
+        e8_archive_last_slot: last_slot,
+        fjall_highest_slot: store.highest_slot.load(Ordering::Relaxed),
+        fjall_lowest_block_slot: store.lowest_block_slot().ok().flatten(),
+    }));
+
+    spawn_archive_stats_refresher(
+        store.clone(),
+        cli.archive_dir.clone(),
+        archive_stats.clone(),
+    );
+
+    if let Some(dir) = cli.archive_dir.clone() {
+        spawn_archive_watcher(store.clone(), webhooks.clone(), dir, cli.reader_bin.clone());
     }
     if let Some(ws_url) = cli.live_feeder_ws {
         live_feeder::spawn_confirmed_ws_feeder(
@@ -83,11 +108,19 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let state = Arc::new(IndexerState { store, webhooks });
+    let state = Arc::new(IndexerState {
+        store,
+        webhooks,
+        archive_dir: cli.archive_dir,
+        reader_bin: cli.reader_bin,
+        archive_stats,
+    });
 
     let app = Router::new()
         .route("/", post(handle_rpc))
         .route("/health", get(handle_health))
+        .route("/internal/archive-stats", get(handle_archive_stats))
+        .route("/internal/replay", get(handle_internal_replay))
         .route("/ingest/accounts", post(handle_ingest_accounts))
         .route("/ingest/block", post(handle_ingest_block))
         .route("/ingest/ndjson", post(handle_ingest_ndjson))
@@ -96,7 +129,12 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&cli.bind).await?;
-    info!(bind = %cli.bind, data_dir = %cli.data_dir.display(), "holo-indexer listening");
+    info!(
+        bind = %cli.bind,
+        data_dir = %cli.data_dir.display(),
+        e8_archive_slots = e8_slots,
+        "holo-indexer listening"
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -129,13 +167,45 @@ async fn handle_rpc(State(state): State<Arc<IndexerState>>, body: Bytes) -> Resp
 }
 
 async fn handle_health(State(state): State<Arc<IndexerState>>) -> Json<Value> {
+    let st = state
+        .archive_stats
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     Json(json!({
         "status": "ok",
         "highestSlot": state.store.highest_slot.load(Ordering::Relaxed),
         "indexedAccounts": state.store.total_accounts.load(Ordering::Relaxed),
         "totalLamports": state.store.total_lamports.load(Ordering::Relaxed),
         "webhooks": state.webhooks.hooks.len(),
+        "e8ArchiveSlots": st.e8_archive_slots,
+        "e8ArchiveFirstSlot": st.e8_archive_first_slot,
+        "e8ArchiveLastSlot": st.e8_archive_last_slot,
     }))
+}
+
+async fn handle_archive_stats(State(state): State<Arc<IndexerState>>) -> Json<ArchiveStats> {
+    let st = state
+        .archive_stats
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Json(st)
+}
+
+async fn handle_internal_replay(
+    State(state): State<Arc<IndexerState>>,
+    Query(query): Query<ReplayQuery>,
+) -> Json<replay::ReplayResponse> {
+    let resp = build_replay_response(
+        state.store.clone(),
+        state.archive_dir.clone(),
+        state.reader_bin.clone(),
+        state.archive_stats.clone(),
+        query,
+    )
+    .await;
+    Json(resp)
 }
 
 async fn handle_ingest_accounts(

@@ -12,6 +12,18 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_GW_BIND", default_value = "0.0.0.0:8080")]
     pub bind: String,
 
+    /// Yellowstone Dragon's Mouth HTTP/2 gRPC bind address (set empty or "disabled" to skip)
+    #[arg(long, env = "HOLO_GRPC_BIND", default_value = "127.0.0.1:10000")]
+    pub grpc_bind: String,
+
+    /// Public Yellowstone gRPC endpoint advertised in /stream/info & /.well-known/x402.json
+    #[arg(long, env = "HOLO_GRPC_PUBLIC_URL", default_value = "https://grpc.holosol.xyz")]
+    pub grpc_public_url: String,
+
+    /// Optional explicit region label (e.g. "eu-frankfurt", "eu-stockholm"); inferred from node_id if unset
+    #[arg(long, env = "HOLO_NODE_REGION")]
+    pub node_region: Option<String>,
+
     /// Public base URL advertised in x402 PaymentRequired resource.url
     #[arg(long, env = "HOLO_PUBLIC_URL", default_value = "https://rpc.holosol.xyz")]
     pub public_url: String,
@@ -155,6 +167,22 @@ pub struct GwConfig {
 }
 
 impl GwConfig {
+    pub fn node_region_label(&self) -> String {
+        if let Some(ref r) = self.node_region
+            && !r.trim().is_empty()
+        {
+            return r.trim().to_string();
+        }
+        let lower = self.node_id.to_lowercase();
+        if lower.contains("fra") {
+            "eu-frankfurt".into()
+        } else if lower.contains("eu-1") || lower.contains("sto") || lower.contains("se") {
+            "eu-stockholm".into()
+        } else {
+            self.node_id.clone()
+        }
+    }
+
     pub fn archive_endpoint(&self) -> &str {
         self.archive_url.as_deref().unwrap_or(&self.indexer_url)
     }

@@ -7,17 +7,36 @@ import { join } from "node:path";
 import {
   buildElysiumNoFlowersPayload,
   buildSignedSolTransferTxBase64,
+  buildYellowstoneSubscribeRequest,
+  connectHoloStream,
   connectX402WebSocket,
   createX402Fetch,
   decodeBase64Json,
   deployDedicatedCherryNode,
   ELYSIUM_CAIP2,
+  encodeBase64Json,
+  fetchStreamInfo,
+  getYellowstoneGrpcConfig,
   HEADER_PAYMENT_REQUIRED,
+  HEADER_PAYMENT_RESPONSE,
+  HEADER_PAYMENT_SIGNATURE,
+  HOLOSOL_DEFAULT_GRPC_ENDPOINT,
   HOLOSOL_DEFAULT_TREASURY,
+  type HoloStreamAccountEvent,
+  type HoloStreamEntryEvent,
+  type HoloStreamInfo,
+  type HoloStreamReconnectEvent,
+  type HoloStreamReplayCompleteEvent,
+  type HoloStreamSlotEvent,
+  type HoloStreamTransactionEvent,
   NOFLOWERS_TOKEN_ADDRESS,
+  type PaymentPayload,
   type PaymentRequired,
+  type PaymentResponse,
+  serializeHoloStreamRequest,
   SOLANA_MAINNET_CAIP2,
   VoucherSigner,
+  YELLOWSTONE_COMMITMENT_LEVEL,
 } from "./index";
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
@@ -69,7 +88,7 @@ beforeAll(async () => {
     port: LEAF_PORT,
     fetch(req, server) {
       if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
-        if (server.upgrade(req)) return undefined;
+        if (server.upgrade(req, { data: undefined })) return undefined;
       }
       return req.json().then((body: any) => {
         if (body.method === "getSlot") {
@@ -437,5 +456,760 @@ describe("Holosol Day-1 E2E x402 v2 IaaS", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "getSlot", params: [] }),
     });
     expect(anonVisitor.status).toBe(200);
+  });
+});
+
+describe("Holosol LaserStream-Parity Streaming SDK", () => {
+  test("9. serializeHoloStreamRequest normalizes single and named filters cleanly", () => {
+    const rawBytes = new Uint8Array([1, 2, 3, 4]);
+    const serialized = serializeHoloStreamRequest({
+      fromSlot: 477131900,
+      commitment: "confirmed",
+      accounts: {
+        pubkey: "So11111111111111111111111111111111111111112",
+        owner: [SPL_TOKEN_PROGRAM, SPL_TOKEN_PROGRAM],
+        memcmp: [
+          { offset: 32, base58: "11111111111111111111111111111111" },
+          { offset: 64, base64: "AQIDBA==" },
+          { offset: 96, bytes: rawBytes },
+        ],
+        datasize: 165,
+        dataSlice: { offset: 0, length: 72 },
+        nonemptyTxnSignature: true,
+      },
+      transactions: {
+        vote: false,
+        failed: false,
+        accountInclude: ["whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"],
+        accountExclude: ["Vote111111111111111111111111111111111111111"],
+        accountRequired: [SPL_TOKEN_PROGRAM],
+      },
+      slots: { filterByCommitment: true },
+      entries: true,
+    });
+
+    expect(serialized).toEqual({
+      fromSlot: 477131900,
+      commitment: "confirmed",
+      accounts: {
+        pubkey: ["So11111111111111111111111111111111111111112"],
+        owner: [SPL_TOKEN_PROGRAM],
+        memcmp: [
+          { offset: 32, base58: "11111111111111111111111111111111" },
+          { offset: 64, base64: "AQIDBA==" },
+          { offset: 96, base58: bs58.encode(rawBytes) },
+        ],
+        datasize: 165,
+        dataSlice: { offset: 0, length: 72 },
+        nonemptyTxnSignature: true,
+      },
+      transactions: {
+        vote: false,
+        failed: false,
+        accountInclude: ["whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"],
+        accountExclude: ["Vote111111111111111111111111111111111111111"],
+        accountRequired: [SPL_TOKEN_PROGRAM],
+      },
+      slots: { filterByCommitment: true },
+      entries: true,
+    });
+
+    // Cursor override replaces fromSlot on reconnect
+    const resumed = serializeHoloStreamRequest({ fromSlot: 477131900, slots: true }, 477131942);
+    expect(resumed.fromSlot).toBe(477131942);
+
+    // Named filter maps preserve map keys
+    const named = serializeHoloStreamRequest({
+      accounts: {
+        vaults: { owner: SPL_TOKEN_PROGRAM, datasize: 165 },
+        mints: { pubkey: ["MintA", "MintB"] },
+      },
+      transactions: {
+        swaps: { vote: false, accountInclude: ["OrcaWhirlpool"] },
+      },
+    });
+    expect(named.accounts).toEqual({
+      vaults: { owner: [SPL_TOKEN_PROGRAM], datasize: 165 },
+      mints: { pubkey: ["MintA", "MintB"] },
+    });
+    expect(named.transactions).toEqual({
+      swaps: { vote: false, accountInclude: ["OrcaWhirlpool"] },
+    });
+
+    expect(() => serializeHoloStreamRequest({ fromSlot: -1 })).toThrow("Invalid fromSlot");
+  });
+
+  test("10. getYellowstoneGrpcConfig and buildYellowstoneSubscribeRequest match Dragon's Mouth", () => {
+    const rawFilterBytes = new Uint8Array([9, 8, 7]);
+    const cfg = getYellowstoneGrpcConfig({
+      sessionToken: "hk_x402_grpc_token",
+      grpcOptions: { "grpc.keepalive_time_ms": 15_000 },
+      filter: {
+        fromSlot: 477132000n,
+        commitment: "finalized",
+        accounts: {
+          vaults: {
+            pubkey: ["Vault1", "Vault2"],
+            owner: SPL_TOKEN_PROGRAM,
+            memcmp: [
+              { offset: 0, base58: "MintPubkey58" },
+              { offset: 32, bytes: rawFilterBytes },
+            ],
+            datasize: 165,
+            dataSlice: [
+              { offset: 0, length: 72 },
+              { offset: 0, length: 72 },
+            ],
+          },
+        },
+        transactions: {
+          vote: false,
+          failed: false,
+          accountInclude: ["ProgramA"],
+          accountExclude: ["ProgramB"],
+          accountRequired: ["ProgramC"],
+        },
+        slots: true,
+        entries: true,
+      },
+    });
+
+    expect(cfg.endpoint).toBe(HOLOSOL_DEFAULT_GRPC_ENDPOINT);
+    expect(cfg.endpoint).toBe("https://grpc.holosol.xyz");
+    expect(cfg.xToken).toBe("hk_x402_grpc_token");
+    expect(cfg.grpcOptions["grpc.max_receive_message_length"]).toBe(64 * 1024 * 1024);
+    expect(cfg.grpcOptions["grpc.keepalive_time_ms"]).toBe(15_000);
+    expect(cfg.grpcOptions["grpc.keepalive_permit_without_calls"]).toBe(1);
+
+    const sub = cfg.subscribeRequest!;
+    expect(sub.fromSlot).toBe("477132000");
+    expect(sub.commitment).toBe(YELLOWSTONE_COMMITMENT_LEVEL.finalized);
+    expect(sub.commitment).toBe(2);
+    expect(sub.accounts.vaults).toEqual({
+      account: ["Vault1", "Vault2"],
+      owner: [SPL_TOKEN_PROGRAM],
+      filters: [
+        { memcmp: { offset: "0", base58: "MintPubkey58" } },
+        { memcmp: { offset: "32", bytes: rawFilterBytes } },
+        { datasize: "165" },
+      ],
+    });
+    // Duplicate dataSlice entries are deduplicated into accountsDataSlice
+    expect(sub.accountsDataSlice).toEqual([{ offset: "0", length: "72" }]);
+    expect(sub.transactions.transactions).toEqual({
+      vote: false,
+      failed: false,
+      accountInclude: ["ProgramA"],
+      accountExclude: ["ProgramB"],
+      accountRequired: ["ProgramC"],
+    });
+    expect(sub.slots).toEqual({ slots: {} });
+    expect(sub.entry).toEqual({ entry: {} });
+    expect(sub.blocks).toEqual({});
+    expect(sub.blocksMeta).toEqual({});
+
+    // Direct helper matches cfg.buildSubscribeRequest
+    const direct = buildYellowstoneSubscribeRequest({
+      commitment: "processed",
+      slots: { filterByCommitment: true },
+    });
+    expect(direct.commitment).toBe(0);
+    expect(direct.slots).toEqual({ slots: { filterByCommitment: true } });
+    expect(cfg.buildSubscribeRequest({ commitment: "confirmed" }).commitment).toBe(1);
+  });
+
+  test("11. fetchStreamInfo fetches GET /stream/info telemetry cleanly", async () => {
+    const sampleInfo: HoloStreamInfo = {
+      grpcEndpoint: "https://grpc.holosol.xyz",
+      wsEndpoint: "wss://rpc.holosol.xyz/ws",
+      streamEndpoint: "https://rpc.holosol.xyz/x402/stream",
+      ramRingCapacitySlots: 4096,
+      ramRingBufferedSlots: 4096,
+      firstAvailableReplaySlot: 477100000,
+      headSlot: 477132100,
+      e8ArchiveSlots: 24750,
+      peerRegions: ["fra-1", "eu-1"],
+      activeGrpcStreams: 7,
+      activeSseStreams: 3,
+      activeWsConnections: 19,
+      firstSeenDedupedCount: 12840,
+      replayedEventsTotal: 95120,
+      nodeRegion: "fra-1",
+    };
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/stream/info") {
+          return Response.json(sampleInfo);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const info = await fetchStreamInfo(base);
+      expect(info.grpcEndpoint).toBe("https://grpc.holosol.xyz");
+      expect(info.ramRingCapacitySlots).toBe(4096);
+      expect(info.e8ArchiveSlots).toBe(24750);
+      expect(info.peerRegions).toEqual(["fra-1", "eu-1"]);
+
+      // Also works when full /stream/info path is passed directly
+      const infoDirect = await fetchStreamInfo(`${base}/stream/info`);
+      expect(infoDirect.headSlot).toBe(477132100);
+
+      await expect(fetchStreamInfo(`${base}/missing`)).rejects.toThrow("HTTP 404");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("12. connectHoloStream replays fromSlot NDJSON + emits typed slot/account/tx/entry/replayComplete events", async () => {
+    const seenAuths: Array<{
+      xToken: string | null;
+      bearer: string | null;
+      accept: string | null;
+    }> = [];
+    let seenBody: any = null;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname !== "/x402/stream") {
+          return new Response("not found", { status: 404 });
+        }
+        seenAuths.push({
+          xToken: req.headers.get("x-token"),
+          bearer: req.headers.get("authorization"),
+          accept: req.headers.get("accept"),
+        });
+        seenBody = await req.json();
+
+        const lines = [
+          JSON.stringify({
+            type: "slot",
+            slot: 477131900,
+            parent: 477131899,
+            status: "confirmed",
+            isReplay: true,
+            region: "fra-1",
+          }),
+          JSON.stringify({
+            type: "account",
+            slot: 477131900,
+            pubkey: "VaultPubkey11111111111111111111111111111111",
+            owner: SPL_TOKEN_PROGRAM,
+            lamports: 2039280,
+            executable: false,
+            rentEpoch: 0,
+            dataBase64: "AQIDBA==",
+            isReplay: true,
+          }),
+          JSON.stringify({
+            type: "transaction",
+            slot: 477131901,
+            signature: "5ReplayTxSig1111111111111111111111111111111",
+            isVote: false,
+            err: null,
+            fee: 5000,
+            accountKeys: ["Payer111", "VaultPubkey11111111111111111111111111111111"],
+            isReplay: true,
+          }),
+          JSON.stringify({
+            type: "replayComplete",
+            fromSlot: 477131900,
+            toSlot: 477131901,
+            headSlot: 477131901,
+            replayedCount: 3,
+            tier: "ram",
+          }),
+          JSON.stringify({ type: "ping", id: 1, slot: 477131901 }),
+          JSON.stringify({
+            type: "entry",
+            slot: 477131902,
+            index: 0,
+            numHashes: 16,
+            hash: "EntryHash1111111111111111111111111111111111",
+            executedTransactionCount: 4,
+            isReplay: false,
+          }),
+          JSON.stringify({
+            type: "slot",
+            slot: 477131902,
+            parent: 477131901,
+            status: "processed",
+            isReplay: false,
+            region: "eu-1",
+          }),
+        ];
+
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const line of lines) {
+              controller.enqueue(encoder.encode(`${line}\n`));
+            }
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/x-ndjson" },
+        });
+      },
+    });
+
+    const slots: HoloStreamSlotEvent[] = [];
+    const accounts: HoloStreamAccountEvent[] = [];
+    const txs: HoloStreamTransactionEvent[] = [];
+    const entries: HoloStreamEntryEvent[] = [];
+    const replays: HoloStreamReplayCompleteEvent[] = [];
+    const errors: Error[] = [];
+
+    let resolveDone!: () => void;
+    const allReceived = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    const handle = connectHoloStream({
+      rpcUrl: `http://127.0.0.1:${server.port}`,
+      sessionToken: "hk_stream_live_token",
+      fromSlot: 477131900,
+      commitment: "confirmed",
+      accounts: { owner: SPL_TOKEN_PROGRAM, datasize: 165, dataSlice: { offset: 0, length: 72 } },
+      transactions: { vote: false, failed: false },
+      slots: true,
+      entries: true,
+      reconnect: false,
+      onSlot: (e) => {
+        slots.push(e);
+        if (e.slot === 477131902) resolveDone();
+      },
+      onAccount: (e) => {
+        accounts.push(e);
+      },
+      onTransaction: (e) => {
+        txs.push(e);
+      },
+      onEntry: (e) => {
+        entries.push(e);
+      },
+      onReplayComplete: (e) => {
+        replays.push(e);
+      },
+      onError: (err) => {
+        errors.push(err);
+      },
+    });
+
+    try {
+      await allReceived;
+      // Let advanceCursor run right after onSlot resolves
+      await Bun.sleep(10);
+
+      expect(errors).toEqual([]);
+      expect(seenAuths).toEqual([
+        {
+          xToken: "hk_stream_live_token",
+          bearer: "Bearer hk_stream_live_token",
+          accept: "application/x-ndjson",
+        },
+      ]);
+      expect(seenBody.fromSlot).toBe(477131900);
+      expect(seenBody.commitment).toBe("confirmed");
+      expect(seenBody.accounts.owner).toEqual([SPL_TOKEN_PROGRAM]);
+      expect(seenBody.transactions).toEqual({ vote: false, failed: false });
+
+      expect(slots.map((s) => s.slot)).toEqual([477131900, 477131902]);
+      expect(accounts.length).toBe(1);
+      expect(accounts[0].dataBase64).toBe("AQIDBA==");
+      expect(txs.length).toBe(1);
+      expect(txs[0].signature).toBe("5ReplayTxSig1111111111111111111111111111111");
+      expect(entries.length).toBe(1);
+      expect(entries[0].executedTransactionCount).toBe(4);
+      expect(replays).toEqual([
+        {
+          type: "replayComplete",
+          fromSlot: 477131900,
+          toSlot: 477131901,
+          headSlot: 477131901,
+          replayedCount: 3,
+          tier: "ram",
+        },
+      ]);
+
+      expect(handle.getLastSlot()).toBe(477131902);
+      const st = handle.getStats();
+      expect(st.eventsReceived).toBe(5);
+      expect(st.replayedEventsReceived).toBe(3);
+      expect(st.pingsReceived).toBe(1);
+      expect(st.errorsCount).toBe(0);
+      expect(st.bytesReceived).toBeGreaterThan(0);
+
+      handle.close();
+      await handle.closed;
+      expect(handle.getStats().closed).toBe(true);
+      expect(handle.getStats().connected).toBe(false);
+    } finally {
+      handle.close();
+      await handle.closed;
+      server.stop(true);
+    }
+  });
+
+  test("13. connectHoloStream auto-reconnects on drop with fromSlot = lastProcessedSlot + 1 (zero missed slots)", async () => {
+    const requestedFromSlots: Array<number | undefined> = [];
+    let callCount = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        callCount += 1;
+        const body = (await req.json()) as { fromSlot?: number };
+        requestedFromSlots.push(body.fromSlot);
+
+        // Attempt 2 simulates a transient 503 outage to prove backoff retry preserves exact cursor!
+        if (callCount === 2) {
+          return new Response("upstream leaf failover", { status: 503 });
+        }
+
+        const start = body.fromSlot ?? 477131900;
+        const encoder = new TextEncoder();
+
+        // Attempt 1 delivers slots 477131900..477131902 then abruptly closes EOF
+        if (callCount === 1) {
+          const chunk = [start, start + 1, start + 2]
+            .map((slot) => JSON.stringify({ type: "slot", slot, parent: slot - 1 }))
+            .join("\n");
+          return new Response(`${chunk}\n`, {
+            status: 200,
+            headers: { "content-type": "application/x-ndjson" },
+          });
+        }
+
+        // Attempt 3 resumes cleanly at 477131903..477131905 and stays open until client closes
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const slot of [start, start + 1, start + 2]) {
+              controller.enqueue(
+                encoder.encode(`${JSON.stringify({ type: "slot", slot, parent: slot - 1 })}\n`)
+              );
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/x-ndjson" },
+        });
+      },
+    });
+
+    const receivedSlots: number[] = [];
+    const reconnects: HoloStreamReconnectEvent[] = [];
+    const errors: Error[] = [];
+    let resolveDone!: () => void;
+    const reachedTarget = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    const handle = connectHoloStream({
+      rpcUrl: `http://127.0.0.1:${server.port}`,
+      sessionToken: "hk_reconnect_test",
+      fromSlot: 477131900,
+      slots: true,
+      reconnect: {
+        enabled: true,
+        initialDelayMs: 15,
+        maxDelayMs: 100,
+        multiplier: 2,
+        jitter: 0,
+      },
+      onSlot: (evt) => {
+        receivedSlots.push(evt.slot);
+        if (evt.slot === 477131905) resolveDone();
+      },
+      onReconnect: (evt) => {
+        reconnects.push(evt);
+      },
+      onError: (err) => {
+        errors.push(err);
+      },
+    });
+
+    try {
+      await reachedTarget;
+      await Bun.sleep(10);
+      handle.close();
+      await handle.closed;
+
+      // Continuous contiguous sequence 477131900..477131905 with ZERO missed slots and ZERO dupes!
+      expect(receivedSlots).toEqual([
+        477131900, 477131901, 477131902, 477131903, 477131904, 477131905,
+      ]);
+      // Request 1: initial 477131900; Request 2 (503): 477131903; Request 3: 477131903
+      expect(requestedFromSlots).toEqual([477131900, 477131903, 477131903]);
+      expect(reconnects.length).toBe(2);
+      expect(reconnects[0].attempt).toBe(1);
+      expect(reconnects[0].fromSlot).toBe(477131903);
+      expect(reconnects[0].delayMs).toBe(15);
+      // After 503 failure with 0 frames, consecutive backoff doubled to 30ms
+      expect(reconnects[1].attempt).toBe(2);
+      expect(reconnects[1].fromSlot).toBe(477131903);
+      expect(reconnects[1].delayMs).toBe(30);
+      expect(errors.length).toBe(1);
+      expect(errors[0].message).toContain("HTTP 503");
+      expect(handle.getLastSlot()).toBe(477131905);
+      expect(handle.getStats().reconnects).toBe(2);
+    } finally {
+      handle.close();
+      await handle.closed;
+      server.stop(true);
+    }
+  });
+
+  test("14. connectHoloStream handles HTTP 402 auto-retry and caches minted sessionToken across reconnects", async () => {
+    const mintedToken = "hk_x402_stream_minted_999";
+    let http402Count = 0;
+    let paidAttempts = 0;
+    const reconnectAuthSeen: Array<{ xToken: string | null; bearer: string | null }> = [];
+    let openCount = 0;
+
+    const paymentRequired: PaymentRequired = {
+      x402Version: 2,
+      error: "Stream requires 10 credits to open",
+      resource: {
+        url: "https://rpc.holosol.xyz/x402/stream",
+        description: "Holosol continuous stream",
+        mimeType: "application/x-ndjson",
+      },
+      accepts: [
+        {
+          scheme: "exact",
+          network: ELYSIUM_CAIP2,
+          amount: "1000000000000000000",
+          asset: NOFLOWERS_TOKEN_ADDRESS,
+          payTo: "0x1111111111111111111111111111111111111111",
+          maxTimeoutSeconds: 300,
+        },
+      ],
+    };
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const xToken = req.headers.get("x-token");
+        const bearer = req.headers.get("authorization");
+        const paySig = req.headers.get(HEADER_PAYMENT_SIGNATURE);
+
+        const body = (await req.json()) as { fromSlot?: number };
+
+        if (xToken === mintedToken && bearer === `Bearer ${mintedToken}`) {
+          openCount += 1;
+          reconnectAuthSeen.push({ xToken, bearer });
+          const slot = body.fromSlot ?? 500001;
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(`${JSON.stringify({ type: "slot", slot, parent: slot - 1 })}\n`)
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "application/x-ndjson" },
+          });
+        }
+
+        if (!paySig) {
+          http402Count += 1;
+          return new Response(JSON.stringify({ error: "payment required" }), {
+            status: 402,
+            headers: {
+              "content-type": "application/json",
+              [HEADER_PAYMENT_REQUIRED]: encodeBase64Json(paymentRequired),
+            },
+          });
+        }
+
+        const decodedPayload = decodeBase64Json<PaymentPayload>(paySig);
+        expect(decodedPayload.accepted.network).toBe(ELYSIUM_CAIP2);
+        expect(decodedPayload.payload.txHash).toBe("0x" + "ef".repeat(32));
+        paidAttempts += 1;
+        openCount += 1;
+
+        const payResp: PaymentResponse = {
+          success: true,
+          transaction: "0x" + "ef".repeat(32),
+          network: ELYSIUM_CAIP2,
+          creditsCharged: 10,
+          creditsRemaining: 9990,
+          sessionToken: mintedToken,
+        };
+
+        // First paid stream emits slot 500000 then closes EOF to verify reconnect reuses mintedToken without 402!
+        return new Response(`${JSON.stringify({ type: "slot", slot: 500000, parent: 499999 })}\n`, {
+          status: 200,
+          headers: {
+            "content-type": "application/x-ndjson",
+            [HEADER_PAYMENT_RESPONSE]: encodeBase64Json(payResp),
+            "x-holosol-exec-us": "320",
+            "x-holosol-actual-credits": "10",
+          },
+        });
+      },
+    });
+
+    const slots: number[] = [];
+    const paymentResps: PaymentResponse[] = [];
+    let resolveDone!: () => void;
+    const gotBoth = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    const handle = connectHoloStream({
+      rpcUrl: `http://127.0.0.1:${server.port}`,
+      fromSlot: 500000,
+      slots: true,
+      reconnect: { enabled: true, initialDelayMs: 10, maxDelayMs: 50, jitter: 0 },
+      payHandler: async (required) =>
+        buildElysiumNoFlowersPayload(required, "0x" + "ef".repeat(32)),
+      onPaymentResponse: (resp) => {
+        paymentResps.push(resp);
+      },
+      onSlot: (evt) => {
+        slots.push(evt.slot);
+        if (evt.slot === 500001) resolveDone();
+      },
+    });
+
+    try {
+      await gotBoth;
+      await Bun.sleep(10);
+      handle.close();
+      await handle.closed;
+
+      expect(http402Count).toBe(1);
+      expect(paidAttempts).toBe(1);
+      expect(openCount).toBe(2);
+      expect(slots).toEqual([500000, 500001]);
+      expect(paymentResps.length).toBe(1);
+      expect(paymentResps[0].sessionToken).toBe(mintedToken);
+      expect(reconnectAuthSeen).toEqual([
+        {
+          xToken: mintedToken,
+          bearer: `Bearer ${mintedToken}`,
+        },
+      ]);
+      expect(handle.getStats().payments402).toBe(1);
+      expect(handle.getLastSlot()).toBe(500001);
+    } finally {
+      handle.close();
+      await handle.closed;
+      server.stop(true);
+    }
+  });
+
+  test("15. connectHoloStream parses chunked SSE streams, snake_case aliases, and error frames cleanly", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        expect(req.headers.get("accept")).toBe("text/event-stream");
+        const encoder = new TextEncoder();
+        const rawSse = [
+          ": keepalive comment",
+          "",
+          "event: slot",
+          'data: {"slot":600001,"parent_slot":600000,"is_replay":true}',
+          "",
+          "event: replay_complete",
+          'data: {"from_slot":600001,"to_slot":600001,"replayed_count":1,"tier":"archive"}',
+          "",
+          "event: error",
+          'data: {"code":429,"message":"slow consumer warning"}',
+          "",
+          "event: account",
+          'data: {"slot":600002,"pubkey":"AcctSse111","owner":"11111111111111111111111111111111","lamports":999,"executable":false,"rent_epoch":0,"data_base64":"AAAA"}',
+          "",
+          'data: {"type":"account","slot":600003,"account":{"pubkey":"AcctNested222","owner":"11111111111111111111111111111111","lamports":7,"executable":false,"rent_epoch":0,"data":["BBBB","base64"]}}',
+          "",
+          "",
+        ].join("\n");
+
+        // Slice SSE payload into tiny 17-byte chunks to verify arbitrary chunk boundary reassembly
+        const bytes = encoder.encode(rawSse);
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (let i = 0; i < bytes.length; i += 17) {
+              controller.enqueue(bytes.slice(i, i + 17));
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    const slots: HoloStreamSlotEvent[] = [];
+    const accounts: HoloStreamAccountEvent[] = [];
+    const replays: HoloStreamReplayCompleteEvent[] = [];
+    const errors: Error[] = [];
+
+    let resolveDone!: () => void;
+    const gotAccount = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    const handle = connectHoloStream({
+      rpcUrl: `http://127.0.0.1:${server.port}`,
+      format: "sse",
+      sessionToken: "hk_sse_token",
+      fromSlot: 600001,
+      slots: true,
+      accounts: { pubkey: "AcctSse111" },
+      reconnect: false,
+      onSlot: (e) => {
+        slots.push(e);
+      },
+      onReplayComplete: (e) => {
+        replays.push(e);
+      },
+      onError: (e) => {
+        errors.push(e);
+      },
+      onAccount: (e) => {
+        accounts.push(e);
+        if (accounts.length === 2) resolveDone();
+      },
+    });
+
+    try {
+      await gotAccount;
+      await Bun.sleep(10);
+      handle.close();
+      await handle.closed;
+
+      expect(slots).toEqual([{ type: "slot", slot: 600001, parent: 600000, isReplay: true }]);
+      expect(replays).toEqual([
+        { type: "replayComplete", fromSlot: 600001, toSlot: 600001, replayedCount: 1, tier: "archive" },
+      ]);
+      expect(errors.length).toBe(1);
+      expect(errors[0].message).toContain("slow consumer warning");
+      expect(accounts.length).toBe(2);
+      expect(accounts[0].pubkey).toBe("AcctSse111");
+      expect(accounts[0].dataBase64).toBe("AAAA");
+      expect(accounts[1].pubkey).toBe("AcctNested222");
+      expect(accounts[1].dataBase64).toBe("BBBB");
+      expect(accounts[1].slot).toBe(600003);
+      expect(handle.getLastSlot()).toBe(600003);
+    } finally {
+      handle.close();
+      await handle.closed;
+      server.stop(true);
+    }
   });
 });
