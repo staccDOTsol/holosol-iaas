@@ -51,8 +51,10 @@ def main():
     p.add_argument("--project-id", default=os.environ.get("CHERRY_PROJECT_ID", ""))
     p.add_argument("--token", default=os.environ.get("CHERRY_AUTH_TOKEN", ""))
     p.add_argument("--public-url", default=os.environ.get("HOLO_PUBLIC_URL", "https://rpc.holosol.xyz"))
-    p.add_argument("--leaf-plan", default="epyc_7313p_64g_nvme")
-    p.add_argument("--indexer-plan", default="epyc_9354p_256g_nvme")
+    p.add_argument("--leaf-plan", default="amd-ryzen-9950x")
+    p.add_argument("--indexer-plan", default="amd-threadripper-pro-7965wx")
+    p.add_argument("--leaf-region", default="JP-Tokyo")
+    p.add_argument("--indexer-region", default="SE-Stockholm")
     p.add_argument("--admin-secret", default=os.environ.get("HOLO_ADMIN_SECRET", "CHANGE_ME_ADMIN_SECRET"))
     p.add_argument("--pay-to-usdc", default=os.environ.get("HOLO_PAY_TO_USDC", "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"))
     p.add_argument("--pay-to-sol", default=os.environ.get("HOLO_PAY_TO_SOL", "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"))
@@ -70,25 +72,18 @@ def main():
 
     nodes = [
         {
-            "hostname": "holo-index-1-fra",
-            "region": "eu_fra_1",
+            "hostname": "holo-index-1",
+            "region": args.indexer_region,
             "plan": args.indexer_plan,
             "role": "plane2-indexer-plane3-archive",
             "user_data": load_script("cloud-init-indexer.sh", common),
         },
         {
-            "hostname": "holo-leaf-1-fra",
-            "region": "eu_fra_1",
+            "hostname": "holo-leaf-1",
+            "region": args.leaf_region,
             "plan": args.leaf_plan,
             "role": "plane0-gw-plane1-leaf",
-            "user_data": load_script("cloud-init-leaf.sh", {**common, "REGION": "eu_fra_1"}),
-        },
-        {
-            "hostname": "holo-leaf-2-chi",
-            "region": "us_chi_1",
-            "plan": args.leaf_plan,
-            "role": "plane0-gw-plane1-leaf",
-            "user_data": load_script("cloud-init-leaf.sh", {**common, "REGION": "us_chi_1"}),
+            "user_data": load_script("cloud-init-leaf.sh", {**common, "REGION": args.leaf_region}),
         },
     ]
 

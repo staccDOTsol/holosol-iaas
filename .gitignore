@@ -6,4 +6,6 @@
 holo-gw-state.json
 holo-indexer-db/
 deploy/cherry/fleet-receipts.json
+deploy/cherry/live-order.json
+deploy/cherry/live-fleet.json
 .DS_Store

@@ -45,10 +45,10 @@ pub struct DeployNodeRequest {
 }
 
 fn default_region() -> String {
-    "eu_fra_1".into()
+    "SE-Stockholm".into()
 }
 fn default_plan() -> String {
-    "epyc_7313p_64g_nvme".into()
+    "amd-ryzen-9950x".into()
 }
 fn default_networking() -> String {
     "hybrid".into()
