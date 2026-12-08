@@ -541,8 +541,6 @@ function renderHtml(env: Env): string {
   <div>
     <a class="btn" href="/.well-known/x402.json">/.well-known/x402.json</a>
     <a class="btn sec" href="/api/fleet-stats">/api/fleet-stats</a>
-    <a class="btn sec" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">NOFLOWERS (noflowers.fyi) &#8599;</a>
-    <a class="btn sec" href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun &#8599;</a>
     <a class="btn sec" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">GitHub: holosol-iaas &#8599;</a>
   </div>
 
@@ -553,7 +551,6 @@ function renderHtml(env: Env): string {
     <div class="eco-links">
       <a class="eco-pill hi-pill" href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi &#8599;</a>
       <a class="eco-pill" href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun &#8599;</a>
-      <a class="eco-pill" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">holosol-iaas &#8599;</a>
       <a class="eco-pill" href="${env.REPO_AGAVE}" target="_blank" rel="noopener noreferrer">agave &#8599;</a>
     </div>
   </div>
@@ -688,17 +685,27 @@ function renderHtml(env: Env): string {
           var ts = d.updatedAt ? new Date(d.updatedAt).toISOString().slice(11, 19) + " UTC" : "";
           setTxt("fl-meta", d.nodesHealthy + "/" + d.nodesTotal + " gateways online · " + d.leavesHealthy + "/" + d.nodesTotal + " leaves at tip · updated " + ts + " · 10s poll");
 
+          var bootstrapOnly = Number(f.settledRevenueUsd || 0) === 0 && Number(u.totalX402Settlements || 0) === 0 && Number(u.openVoucherChannels || 0) === 0;
+
           setTxt("fl-reqs", fmtInt(u.totalHttpRequests));
           setTxt("fl-reqs-sub", "WS: " + fmtInt(u.totalWsConnections) + " · EVM: " + fmtInt(u.evmRequests));
           setTxt("fl-x402", fmtInt(u.totalX402Challenges) + " / " + fmtInt(u.totalX402Settlements));
-          setTxt("fl-x402-sub", "Tenants: " + fmtInt(u.activeTenants) + " · Vouchers: " + fmtInt(u.openVoucherChannels));
+          setTxt(
+            "fl-x402-sub",
+            bootstrapOnly
+              ? "Keys: " + fmtInt(u.activeTenants) + " (bootstrap)"
+              : "Tenants: " + fmtInt(u.activeTenants) + " · Vouchers: " + fmtInt(u.openVoucherChannels),
+            bootstrapOnly
+              ? "Internal/bootstrap API keys only (" + fmtInt(u.activeTenants) + ") · Vouchers: 0"
+              : "Active tenants: " + fmtInt(u.activeTenants) + " · Open voucher channels: " + fmtInt(u.openVoucherChannels)
+          );
           setTxt("fl-cache", Number(u.cacheHitRatePct || 0).toFixed(2) + "%");
           setTxt("fl-cache-sub", fmtInt(u.totalCacheHits) + " cache hits");
           setTxt("fl-credits", fmtInt(u.totalCreditsSpent));
           setTxt(
             "fl-credits-sub",
-            fmtCompact(u.totalCreditsRemaining) + " rem · " + fmtUsd(f.meteredCreditValueUsd) + " metered",
-            fmtInt(u.totalCreditsRemaining) + " credits remaining · " + fmtUsd(f.meteredCreditValueUsd, 4) + " metered credit value (incl. internal/bootstrap keys) · " + fmtInt(f.tipCreditsMinted) + " tip credits"
+            fmtCompact(u.totalCreditsRemaining) + (bootstrapOnly ? " seeded" : " rem") + " · " + fmtUsd(f.meteredCreditValueUsd) + " metered",
+            fmtInt(u.totalCreditsRemaining) + (bootstrapOnly ? " bootstrap-seeded credits" : " credits remaining") + " · " + fmtUsd(f.meteredCreditValueUsd, 4) + " metered credit value · " + fmtInt(f.tipCreditsMinted) + " tip credits"
           );
 
           setTxt("fl-rev", fmtUsd(f.settledRevenueUsd));
@@ -740,7 +747,10 @@ function renderHtml(env: Env): string {
               var leafPill = n.leafHealthy
                 ? '<span class="pill">TIP #' + fmtInt(n.slot) + '</span>'
                 : (n.healthy ? '<span class="pill warn">SYNCING' + (n.slot > 0 ? ' #' + fmtInt(n.slot) : '') + '</span>' : '<span class="pill bad">OFFLINE</span>');
-              var lat = n.leafHealthy ? (fmtInt(n.rttMs) + 'ms leaf') : (fmtInt(n.gatewayRttMs) + 'ms gw');
+              var leafLat = Number(n.rttMs || 0) > 0 ? (fmtInt(n.rttMs) + 'ms leaf') : '&lt;1ms leaf';
+              var lat = n.healthy
+                ? (fmtInt(n.gatewayRttMs) + 'ms edge · ' + (n.leafHealthy ? leafLat : '<span style="color:var(--mut);">syncing</span>'))
+                : '<span style="color:#ff6b6b;">offline</span>';
               var paidCount = Number(n.x402Settlements || 0);
               var paidUsd = Number(n.settledUsd || 0);
               var paidHtml = (paidCount > 0 || paidUsd > 0)
@@ -752,9 +762,9 @@ function renderHtml(env: Env): string {
                 '<td>' + gwPill + '</td>' +
                 '<td>' + leafPill + '</td>' +
                 '<td>' + fmtInt(n.httpRequests) + ' / ' + fmtInt(n.x402Challenges) + '</td>' +
-                '<td>' + paidHtml + '</td>' +
-                '<td>' + lat + '</td>' +
-                '<td>€' + Number(n.hourlyBurnEur || 0).toFixed(3) + '/hr</td>' +
+                '<td style="white-space:nowrap;">' + paidHtml + '</td>' +
+                '<td style="white-space:nowrap;">' + lat + '</td>' +
+                '<td style="white-space:nowrap;">€' + Number(n.hourlyBurnEur || 0).toFixed(3) + '/hr</td>' +
               '</tr>';
             }).join("");
           }
