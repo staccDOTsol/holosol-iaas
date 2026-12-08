@@ -19,6 +19,7 @@
     "ELYSIUM_RPC": "https://rpc.montramarkets.xyz",
     "TREASURY_SOL": "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
     "REPO_AGAVE": "https://github.com/staccDOTsol/agave",
-    "REPO_IAAS": "https://github.com/staccDOTsol/holosol-iaas"
+    "REPO_IAAS": "https://github.com/staccDOTsol/holosol-iaas",
+    "FLEET_NODES": "[{\"name\":\"holosol-eu-1\",\"region\":\"SE-Stockholm\",\"url\":\"https://eu1.holosol.xyz\",\"hourlyBurnEur\":2.011},{\"name\":\"holosol-fra-1\",\"region\":\"DE-Frankfurt\",\"url\":\"https://fra1.holosol.xyz\",\"hourlyBurnEur\":2.567}]"
   }
 }

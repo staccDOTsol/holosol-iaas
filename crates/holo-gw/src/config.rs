@@ -73,6 +73,18 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_ELYSIUM_RPC", default_value = ELYSIUM_RPC_DEFAULT)]
     pub elysium_rpc: String,
 
+    /// Comma-separated EVM `chain=rpc_url` upstreams served via `POST /evm/{chain}`
+    #[arg(
+        long,
+        env = "HOLO_EVM_UPSTREAMS",
+        default_value = holo_common::evm::DEFAULT_EVM_UPSTREAMS
+    )]
+    pub evm_upstreams: String,
+
+    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for historical fallback
+    #[arg(long, env = "HOLO_EVM_ARCHIVE_URL")]
+    pub evm_archive_url: Option<String>,
+
     /// NOFLOWERS ERC-20 contract address on Elysium (99901)
     #[arg(long, env = "HOLO_NOFLOWERS_TOKEN", default_value = NOFLOWERS_TOKEN_ADDRESS)]
     pub noflowers_token: String,
@@ -128,10 +140,18 @@ pub struct GwConfig {
     /// Path to persist API keys, balances, vouchers, and dedicated nodes (JSON snapshot)
     #[arg(long, env = "HOLO_STATE_PATH", default_value = "./holo-gw-state.json")]
     pub state_path: String,
+
+    /// Hourly hardware burn rate for this node in EUR (exposed via `GET /metrics` for fleet P&L)
+    #[arg(long, env = "HOLO_NODE_HOURLY_BURN_EUR", default_value_t = 0.0)]
+    pub node_hourly_burn_eur: f64,
 }
 
 impl GwConfig {
     pub fn archive_endpoint(&self) -> &str {
         self.archive_url.as_deref().unwrap_or(&self.indexer_url)
+    }
+
+    pub fn parsed_evm_upstreams(&self) -> std::collections::BTreeMap<String, String> {
+        holo_common::evm::parse_evm_upstreams(&self.evm_upstreams)
     }
 }

@@ -169,14 +169,43 @@ pub fn build_agent_guide(state: &AppState) -> Value {
     let ws_base = base
         .replace("https://", "wss://")
         .replace("http://", "ws://");
+    let evm_endpoints: serde_json::Map<String, Value> = state
+        .evm_upstreams
+        .keys()
+        .map(|chain| (chain.clone(), json!(format!("{base}/evm/{chain}"))))
+        .collect();
+    let evm_chains: Vec<&String> = state.evm_upstreams.keys().collect();
     json!({
-        "summary": "Holosol Solana Mainnet RPC + Indexer + E8 Archive + 1-Click Dedicated Bare Metal over x402 v2. Zero signup required.",
+        "summary": "Holosol Multi-Chain Solana + EVM JSON-RPC + Indexer + E8 Archive + 1-Click Dedicated Bare Metal over x402 v2. Zero signup required.",
         "discoveryUrls": {
             "manifest": format!("{base}/.well-known/x402.json"),
             "pricing": format!("{base}/x402/pricing"),
             "sessionTopup": format!("{base}/x402/session"),
             "wsTicket": format!("{base}/x402/ws-ticket"),
-            "deployDedicatedNode": format!("{base}/x402/nodes")
+            "deployDedicatedNode": format!("{base}/x402/nodes"),
+            "evmEndpoints": evm_endpoints
+        },
+        "evmRpc": {
+            "endpointTemplate": format!("{base}/evm/{{chain}}"),
+            "healthTemplate": format!("{base}/evm/{{chain}}/health"),
+            "supportedChains": evm_chains,
+            "endpoints": evm_endpoints,
+            "auth": "Uses the exact same x402 v2 auth headers (PAYMENT-REQUIRED / PAYMENT-SIGNATURE / PAYMENT-RESPONSE, SIGN-IN-WITH-X, or Bearer/api-key session token) and shared credit balance across Solana and all EVM chains.",
+            "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+            "admissionFloors": {
+                "readAndArchive": 1,
+                "eth_getLogs": 3,
+                "eth_sendRawTransaction": 5,
+                "debug_trace": 10
+            },
+            "cachePolicy": {
+                "eth_blockNumber": "500ms",
+                "eth_gasPrice": "2000ms",
+                "eth_chainId": "60000ms",
+                "eth_getBlockByNumber_finalized": "60000ms",
+                "eth_getTransactionReceipt_confirmed": "60000ms",
+                "eth_sendRawTransaction": "never (direct forward)"
+            }
         },
         "quickstartHttp": [
             "1. Pick any rail in `accepts[]` (fastest for bots: Solana USDC/SOL `exact` session top-up -> 1 tx mints 200,000 credits, then 0.3ms calls; or `batch-settlement` Ed25519 voucher for zero-gas per-call; or Elysium 99901 NOFLOWERS ERC-20 transfer).",
@@ -239,8 +268,9 @@ pub fn build_agent_guide(state: &AppState) -> Value {
         },
         "oneClickDedicatedCherryNode": {
             "endpoint": format!("POST {base}/x402/nodes"),
-            "bodyExample": { "region": "eu_fra_1", "plan": "epyc_7313p_64g_nvme", "networkingMode": "hybrid", "wireguardClientPubkey": "<optional>" },
-            "notes": "Returns HTTP 402 with exact USDC/SOL/NOFLOWERS quote; on retry with PAYMENT-SIGNATURE, provisions an isolated 64GB Cherry bare-metal Holosol leaf bound exclusively to your API key while sharing Planes 2-4."
+            "supportedChains": ["solana", "base", "ethereum", "hyperevm", "elysium"],
+            "bodyExample": { "chain": "solana", "region": "eu_fra_1", "plan": "epyc_7313p_64g_nvme", "networkingMode": "hybrid", "wireguardClientPubkey": "<optional>" },
+            "notes": "Returns HTTP 402 with exact USDC/SOL/NOFLOWERS quote; on retry with PAYMENT-SIGNATURE, provisions an isolated 64GB Cherry bare-metal Holosol leaf (Solana Agave or EVM Reth + E8 ExEx) bound exclusively to your API key."
         }
     })
 }
@@ -248,6 +278,7 @@ pub fn build_agent_guide(state: &AppState) -> Value {
 /// Builds a `PaymentRequired` challenge specifically for 1-click Cherry dedicated node deployment.
 pub fn build_node_deploy_payment_required(
     state: &AppState,
+    chain: &str,
     region: &str,
     plan: &str,
 ) -> PaymentRequired {
@@ -265,7 +296,7 @@ pub fn build_node_deploy_payment_required(
         error: Some("PAYMENT-SIGNATURE header is required to provision dedicated Cherry node".into()),
         resource: ResourceInfo {
             url,
-            description: format!("30-day dedicated Holosol Cherry leaf ({plan} in {region})"),
+            description: format!("30-day dedicated Holosol {chain} Cherry node ({plan} in {region})"),
             mime_type: "application/json".into(),
         },
         accepts: vec![
@@ -278,6 +309,7 @@ pub fn build_node_deploy_payment_required(
                 max_timeout_seconds: 90,
                 extra: Some(json!({
                     "feePayer": state.fee_payer_pubkey,
+                    "chain": chain,
                     "region": region,
                     "plan": plan,
                     "durationDays": 30,
@@ -293,6 +325,7 @@ pub fn build_node_deploy_payment_required(
                 max_timeout_seconds: 90,
                 extra: Some(json!({
                     "feePayer": state.fee_payer_pubkey,
+                    "chain": chain,
                     "region": region,
                     "plan": plan,
                     "durationDays": 30,
@@ -308,6 +341,7 @@ pub fn build_node_deploy_payment_required(
                 max_timeout_seconds: 120,
                 extra: Some(json!({
                     "rpcUrl": cfg.elysium_rpc,
+                    "chain": chain,
                     "region": region,
                     "plan": plan,
                     "durationDays": 30,
@@ -442,10 +476,27 @@ fn settle_solana_voucher(
         (delta, format!("voucher:{}:{}", voucher.channel_pda, voucher.seq))
     };
 
+    // Record settled voucher revenue before credit_wallet persists snapshot
+    if voucher.asset == state.cfg.usdc_mint {
+        state
+            .metrics
+            .x402_usdc_micro_settled
+            .fetch_add(delta_paid, Ordering::Relaxed);
+    } else if voucher.asset == NATIVE_SOL_ASSET {
+        state
+            .metrics
+            .x402_sol_lamports_settled
+            .fetch_add(delta_paid, Ordering::Relaxed);
+    }
+
     // Convert any excess voucher delta into prepaid credits on the wallet's session
     let credits_minted = delta_paid / unit_price.max(1);
     let net_mint = credits_minted.saturating_sub(credits_to_charge);
     let (api_key, remaining) = state.credit_wallet(&voucher.payer, net_mint);
+    if credits_to_charge > 0 {
+        state.record_inline_spend(&api_key, credits_to_charge);
+        state.save_snapshot();
+    }
 
     Ok(SettlementOutcome {
         api_key,
@@ -555,12 +606,28 @@ async fn settle_solana_exact(
         .settled_txs
         .insert(tx_sig.clone(), chrono::Utc::now().timestamp());
 
+    if is_spl {
+        state
+            .metrics
+            .x402_usdc_micro_settled
+            .fetch_add(transfer.amount, Ordering::Relaxed);
+    } else {
+        state
+            .metrics
+            .x402_sol_lamports_settled
+            .fetch_add(transfer.amount, Ordering::Relaxed);
+    }
+
     let minted = if override_min_usdc.is_some() {
         0 // Fixed-SKU purchase (e.g. dedicated node)
     } else {
         (transfer.amount / unit_price.max(1)).saturating_sub(credits_to_charge)
     };
     let (api_key, remaining) = state.credit_wallet(&transfer.payer, minted);
+    if credits_to_charge > 0 {
+        state.record_inline_spend(&api_key, credits_to_charge);
+        state.save_snapshot();
+    }
 
     Ok(SettlementOutcome {
         api_key,
@@ -600,13 +667,20 @@ async fn settle_elysium_noflowers(
         .parse()
         .unwrap_or(100_000_000_000_000_000_000u128);
 
-    let payer_evm = if state.cfg.dev_offline_settle {
-        payload
+    let (payer_evm, settled_wei) = if state.cfg.dev_offline_settle {
+        let payer = payload
             .payload
             .get("payer")
             .and_then(|v| v.as_str())
             .unwrap_or("0x0000000000000000000000000000000000000001")
-            .to_lowercase()
+            .to_lowercase();
+        let wei = payload
+            .payload
+            .get("amountWei")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(min_wei);
+        (payer, wei)
     } else {
         let rpc_body = json!({
             "jsonrpc": "2.0",
@@ -640,7 +714,7 @@ async fn settle_elysium_noflowers(
             .pay_to_evm
             .trim_start_matches("0x")
             .to_lowercase();
-        let mut matched_from: Option<String> = None;
+        let mut matched: Option<(String, u128)> = None;
 
         if let Some(logs) = receipt.get("logs").and_then(|l| l.as_array()) {
             for log in logs {
@@ -672,12 +746,12 @@ async fn settle_elysium_noflowers(
                 let amount_wei = u128::from_str_radix(data_hex, 16).unwrap_or(0);
                 if amount_wei >= min_wei {
                     let from_addr = format!("0x{}", &t1[t1.len().saturating_sub(40)..]);
-                    matched_from = Some(from_addr);
+                    matched = Some((from_addr, amount_wei));
                     break;
                 }
             }
         }
-        matched_from.ok_or_else(|| {
+        matched.ok_or_else(|| {
             warn!(tx = %tx_hash, "no qualifying NOFLOWERS Transfer log found on Elysium");
             format!(
                 "tx {tx_hash} has no NOFLOWERS Transfer >= {min_wei} wei to {}",
@@ -689,12 +763,17 @@ async fn settle_elysium_noflowers(
     state
         .settled_txs
         .insert(tx_hash.clone(), chrono::Utc::now().timestamp());
+    state.metrics.add_noflowers_wei(settled_wei);
 
     let net_mint = state
         .cfg
         .session_topup_credits
         .saturating_sub(credits_to_charge);
     let (api_key, remaining) = state.credit_wallet(&payer_evm, net_mint);
+    if credits_to_charge > 0 {
+        state.record_inline_spend(&api_key, credits_to_charge);
+        state.save_snapshot();
+    }
 
     Ok(SettlementOutcome {
         api_key,

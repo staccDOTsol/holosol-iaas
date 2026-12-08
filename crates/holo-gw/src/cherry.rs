@@ -17,18 +17,24 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use holo_common::x402::{
-    HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE, PaymentPayload,
-    decode_header_json, encode_header_json,
+use holo_common::{
+    evm::SUPPORTED_DEDICATED_CHAINS,
+    x402::{
+        HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE, PaymentPayload,
+        decode_header_json, encode_header_json,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeployNodeRequest {
+    /// Target chain stack: `"solana"` (default) | `"base"` | `"ethereum"` | `"hyperevm"` | `"elysium"`
+    #[serde(default = "default_chain")]
+    pub chain: String,
     /// Cherry region slug: e.g. `eu_fra_1` (Frankfurt) or `us_chi_1` (Chicago)
     #[serde(default = "default_region")]
     pub region: String,
@@ -44,6 +50,9 @@ pub struct DeployNodeRequest {
     pub hostname_prefix: Option<String>,
 }
 
+fn default_chain() -> String {
+    "solana".into()
+}
 fn default_region() -> String {
     "SE-Stockholm".into()
 }
@@ -77,6 +86,18 @@ pub async fn deploy_node(
     headers: HeaderMap,
     Json(req): Json<DeployNodeRequest>,
 ) -> Response {
+    let chain = req.chain.trim().to_ascii_lowercase();
+    if !SUPPORTED_DEDICATED_CHAINS.contains(&chain.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("unsupported chain '{chain}'"),
+                "supportedChains": SUPPORTED_DEDICATED_CHAINS,
+            })),
+        )
+            .into_response();
+    }
+
     let is_admin = headers
         .get("x-admin-secret")
         .and_then(|v| v.to_str().ok())
@@ -110,12 +131,16 @@ pub async fn deploy_node(
         .await
         {
             Ok(outcome) => {
+                state
+                    .metrics
+                    .dedicated_nodes_revenue_micro_usdc
+                    .fetch_add(state.cfg.dedicated_node_micro_usdc, Ordering::Relaxed);
                 let pr = outcome_to_payment_response(&outcome);
                 payment_resp_header = encode_header_json(&pr).ok();
                 (outcome.payer, outcome.api_key)
             }
             Err(e) => {
-                let pr = build_node_deploy_payment_required(&state, &req.region, &req.plan);
+                let pr = build_node_deploy_payment_required(&state, &chain, &req.region, &req.plan);
                 let mut resp = (
                     StatusCode::PAYMENT_REQUIRED,
                     Json(json!({ "error": e, "paymentRequired": pr })),
@@ -130,7 +155,7 @@ pub async fn deploy_node(
             }
         }
     } else {
-        let pr = build_node_deploy_payment_required(&state, &req.region, &req.plan);
+        let pr = build_node_deploy_payment_required(&state, &chain, &req.region, &req.plan);
         let mut resp = (
             StatusCode::PAYMENT_REQUIRED,
             Json(json!({ "error": "PAYMENT-SIGNATURE header required", "paymentRequired": pr })),
@@ -154,6 +179,7 @@ pub async fn deploy_node(
     let expires = now + 30 * 86_400;
 
     let cloud_init = render_dedicated_cloud_init(
+        &chain,
         &hostname,
         &state.cfg.vlan_snapshot_url,
         &state.cfg.public_url,
@@ -167,11 +193,19 @@ pub async fn deploy_node(
         state.cfg.cherry_project_id.as_deref(),
     ) {
         (Some(token), Some(project_id)) if !token.trim().is_empty() => {
-            match order_cherry_bare_metal(&state, token, project_id, &hostname, &req, &cloud_init)
-                .await
+            match order_cherry_bare_metal(
+                &state,
+                token,
+                project_id,
+                &chain,
+                &hostname,
+                &req,
+                &cloud_init,
+            )
+            .await
             {
                 Ok(server_id) => {
-                    info!(node_id = %node_id, cherry_id = server_id, region = %req.region, "ordered dedicated Cherry bare-metal leaf");
+                    info!(node_id = %node_id, cherry_id = server_id, chain = %chain, region = %req.region, "ordered dedicated Cherry bare-metal node");
                     (Some(server_id), "provisioning".to_string(), "cherry_live".to_string())
                 }
                 Err(e) => {
@@ -191,7 +225,12 @@ pub async fn deploy_node(
         ),
     };
 
-    let public_rpc_url = format!("{}/?api-key={}", state.cfg.public_url.trim_end_matches('/'), api_key);
+    let base = state.cfg.public_url.trim_end_matches('/');
+    let public_rpc_url = if chain == "solana" {
+        format!("{base}/?api-key={api_key}")
+    } else {
+        format!("{base}/evm/{chain}?api-key={api_key}")
+    };
     let public_ws_url = public_rpc_url
         .replace("https://", "wss://")
         .replace("http://", "ws://");
@@ -201,6 +240,7 @@ pub async fn deploy_node(
         cherry_server_id,
         owner_api_key: api_key.clone(),
         owner_wallet,
+        chain,
         region: req.region,
         plan: req.plan,
         networking_mode: req.networking_mode,
@@ -275,15 +315,22 @@ pub async fn bind_node_ready(
     node.private_vlan_ip = req.private_vlan_ip.clone();
     node.wireguard_pubkey = req.wireguard_pubkey.clone();
     let owner_key = node.owner_api_key.clone();
+    let node_chain = node.chain.clone();
     let cloned = node.clone();
     drop(node);
 
     if let Some(mut tenant) = state.tenants.get_mut(&owner_key) {
-        tenant.dedicated_leaf_http = Some(req.leaf_http_url);
-        tenant.dedicated_leaf_ws = Some(req.leaf_ws_url);
+        if node_chain == "solana" {
+            tenant.dedicated_leaf_http = Some(req.leaf_http_url);
+            tenant.dedicated_leaf_ws = Some(req.leaf_ws_url);
+        } else {
+            tenant
+                .dedicated_evm_http
+                .insert(node_chain.clone(), req.leaf_http_url);
+        }
     }
     state.save_snapshot();
-    info!(node_id = %node_id, api_key = %owner_key, "dedicated Cherry leaf bound to tenant API key");
+    info!(node_id = %node_id, chain = %node_chain, api_key = %owner_key, "dedicated Cherry node bound to tenant API key");
     (StatusCode::OK, Json(cloned)).into_response()
 }
 
@@ -291,6 +338,7 @@ async fn order_cherry_bare_metal(
     state: &AppState,
     token: &str,
     project_id: &str,
+    chain: &str,
     hostname: &str,
     req: &DeployNodeRequest,
     cloud_init: &str,
@@ -305,6 +353,7 @@ async fn order_cherry_bare_metal(
         "tags": {
             "stack": "holosol-iaas",
             "role": "dedicated-leaf",
+            "chain": chain,
             "networking": req.networking_mode,
         }
     });
@@ -328,6 +377,7 @@ async fn order_cherry_bare_metal(
 }
 
 fn render_dedicated_cloud_init(
+    chain: &str,
     hostname: &str,
     vlan_snapshot_url: &str,
     gateway_url: &str,
@@ -358,6 +408,25 @@ systemctl enable --now wg-quick@wg0
         "WG_PUB=\"\"\n".to_string()
     };
 
+    if chain != "solana" {
+        return format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+hostnamectl set-hostname {hostname}
+# 1. Prepare NVMe volumes for dedicated EVM Reth + Holosol E8 ExEx archive ({chain})
+mkdir -p /mnt/holosol/evm/{chain}/{{reth,e8-archive}}
+{wg_block}
+# 2. Launch Reth execution client + Holosol E8 ExEx archive sink on :8545 (HTTP) / :8546 (WS)
+#    Once synced, register private VLAN endpoint back with holo-gw:
+VLAN_IP=$(hostname -I | awk '{{print $1}}')
+curl -fsS -X POST "{gateway_url}/x402/nodes/{node_id}/bind" \
+  -H "Content-Type: application/json" \
+  -H "x-admin-secret: {admin_secret}" \
+  -d "{{\"leafHttpUrl\":\"http://$VLAN_IP:8545\",\"leafWsUrl\":\"ws://$VLAN_IP:8546\",\"privateVlanIp\":\"$VLAN_IP\",\"wireguardPubkey\":\"$WG_PUB\"}}"
+"#
+        );
+    }
+
     format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -375,4 +444,137 @@ curl -fsS -X POST "{gateway_url}/x402/nodes/{node_id}/bind" \
   -d "{{\"leafHttpUrl\":\"http://$VLAN_IP:8899\",\"leafWsUrl\":\"ws://$VLAN_IP:8900\",\"privateVlanIp\":\"$VLAN_IP\",\"wireguardPubkey\":\"$WG_PUB\"}}"
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GwConfig;
+    use axum::{Router, routing::post};
+    use clap::Parser;
+    use http::Request;
+    use tower::ServiceExt;
+
+    fn test_state() -> Arc<AppState> {
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = format!(
+            "/tmp/holo-gw-cherry-test-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        cfg.admin_secret = "test-admin".into();
+        AppState::new(cfg)
+    }
+
+    #[tokio::test]
+    async fn deploy_node_supports_optional_evm_chains_and_defaults_to_solana() {
+        let state = test_state();
+        let app = Router::new()
+            .route("/x402/nodes", post(deploy_node))
+            .with_state(state.clone());
+
+        // 1. Unpaid request for chain="base" returns 402 with chain metadata
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/x402/nodes")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"chain":"base"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(resp.headers().contains_key(HEADER_PAYMENT_REQUIRED));
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            val["paymentRequired"]["resource"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("base")
+        );
+
+        // 2. Admin request omitting chain defaults to solana
+        let resp_sol = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/x402/nodes")
+                    .header("content-type", "application/json")
+                    .header("x-admin-secret", "test-admin")
+                    .body(axum::body::Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sol.status(), StatusCode::CREATED);
+        let sol_bytes = axum::body::to_bytes(resp_sol.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sol_val: Value = serde_json::from_slice(&sol_bytes).unwrap();
+        assert_eq!(sol_val["node"]["chain"], "solana");
+        assert!(
+            sol_val["cloudInitPreview"]
+                .as_str()
+                .unwrap()
+                .contains("Holosol Agave")
+        );
+
+        // 3. Admin request for EVM chains (ethereum, hyperevm, elysium) provisions Reth + E8 ExEx
+        for chain in ["ethereum", "hyperevm", "elysium"] {
+            let body = format!(r#"{{"chain":"{chain}"}}"#);
+            let resp_evm = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/x402/nodes")
+                        .header("content-type", "application/json")
+                        .header("x-admin-secret", "test-admin")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_evm.status(), StatusCode::CREATED);
+            let evm_bytes = axum::body::to_bytes(resp_evm.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let evm_val: Value = serde_json::from_slice(&evm_bytes).unwrap();
+            assert_eq!(evm_val["node"]["chain"], chain);
+            assert!(
+                evm_val["node"]["publicRpcUrl"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("/evm/{chain}?api-key="))
+            );
+            assert!(
+                evm_val["cloudInitPreview"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Reth")
+            );
+        }
+
+        // 4. Unsupported chain rejected with 400
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/x402/nodes")
+                    .header("content-type", "application/json")
+                    .header("x-admin-secret", "test-admin")
+                    .body(axum::body::Body::from(r#"{"chain":"dogecoin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
 }

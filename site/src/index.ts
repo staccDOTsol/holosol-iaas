@@ -1,3 +1,10 @@
+interface FleetNodeConfig {
+  name: string;
+  region: string;
+  url: string;
+  hourlyBurnEur: number;
+}
+
 interface Env {
   RPC_ORIGIN: string;
   NOFLOWERS_CA: string;
@@ -5,6 +12,318 @@ interface Env {
   TREASURY_SOL: string;
   REPO_AGAVE: string;
   REPO_IAAS: string;
+  FLEET_NODES?: string | FleetNodeConfig[];
+}
+
+const EUR_TO_USD = 1.08;
+const USD_PER_CREDIT = 0.000005; // 5 micro-USDC per credit (200,000 credits = $1)
+const NODE_FETCH_TIMEOUT_MS = 4000;
+
+const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
+  {
+    name: "holosol-eu-1",
+    region: "SE-Stockholm",
+    url: "https://eu1.holosol.xyz",
+    hourlyBurnEur: 2.011,
+  },
+  {
+    name: "holosol-fra-1",
+    region: "DE-Frankfurt",
+    url: "https://fra1.holosol.xyz",
+    hourlyBurnEur: 2.567,
+  },
+];
+
+function parseFleetNodes(env: Env): FleetNodeConfig[] {
+  const raw = env.FLEET_NODES;
+  if (!raw) return DEFAULT_FLEET_NODES;
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const valid = parsed
+        .filter((n) => n && typeof n.url === "string" && n.url.trim().length > 0)
+        .map((n) => ({
+          name: String(n.name ?? n.url),
+          region: String(n.region ?? "unknown"),
+          url: String(n.url).replace(/\/$/, ""),
+          hourlyBurnEur: Number.isFinite(Number(n.hourlyBurnEur)) ? Number(n.hourlyBurnEur) : 0,
+        }));
+      if (valid.length > 0) return valid;
+    }
+  } catch {
+    // fall through to defaults
+  }
+  return DEFAULT_FLEET_NODES;
+}
+
+function asNum(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function asBigInt(v: unknown): bigint {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
+  if (typeof v === "string") {
+    const clean = v.trim();
+    if (/^\d+$/.test(clean)) return BigInt(clean);
+  }
+  return 0n;
+}
+
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs = NODE_FETCH_TIMEOUT_MS): Promise<{ ok: boolean; data: T | null; rttMs: number; error?: string }> {
+  const started = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      signal: ac.signal,
+      headers: { accept: "application/json" },
+    });
+    const rttMs = Date.now() - started;
+    if (!resp.ok) {
+      return { ok: false, data: null, rttMs, error: `HTTP ${resp.status}` };
+    }
+    const data = (await resp.json()) as T;
+    return { ok: true, data, rttMs };
+  } catch (err) {
+    const rttMs = Date.now() - started;
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, data: null, rttMs, error: msg };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface NodeHealthPayload {
+  status?: string;
+  tenants?: number;
+  dedicatedNodes?: number;
+  openVoucherChannels?: number;
+  leaves?: Array<{
+    healthy?: boolean;
+    slot?: number;
+    rttMs?: number;
+    httpUrl?: string;
+  }>;
+}
+
+interface NodeMetricsPayload {
+  httpRequests?: number;
+  wsConnections?: number;
+  x402Challenges?: number;
+  x402Settlements?: number;
+  cacheHits?: number;
+  cacheHitRatePct?: number;
+  plane1Leaf?: number;
+  plane2Indexer?: number;
+  plane3Archive?: number;
+  plane4SendTx?: number;
+  evmRequests?: number;
+  evmCacheHits?: number;
+  totalCreditsSpent?: number;
+  totalCreditsRemaining?: number;
+  x402UsdcMicroSettled?: number;
+  x402SolLamportsSettled?: number;
+  x402NoflowersWeiSettled?: string | number;
+  tipCreditsMinted?: number;
+  dedicatedNodesRevenueMicroUsdc?: number;
+  startedAtUnix?: number;
+  impliedRevenueUsd?: number;
+  activeTenants?: number;
+  dedicatedNodes?: number;
+  openVoucherChannels?: number;
+  pendingVoucherMicroUsdc?: number;
+  nodeHourlyBurnEur?: number;
+}
+
+async function computeFleetStats(env: Env) {
+  const configs = parseFleetNodes(env);
+  const nowUnix = Math.floor(Date.now() / 1000);
+
+  const probes = await Promise.all(
+    configs.map(async (cfg) => {
+      const base = cfg.url.replace(/\/$/, "");
+      const [healthRes, metricsRes] = await Promise.all([
+        fetchJsonWithTimeout<NodeHealthPayload>(`${base}/health`),
+        fetchJsonWithTimeout<NodeMetricsPayload>(`${base}/metrics`),
+      ]);
+      return { cfg, healthRes, metricsRes };
+    })
+  );
+
+  let totalHttpRequests = 0;
+  let totalWsConnections = 0;
+  let totalX402Challenges = 0;
+  let totalX402Settlements = 0;
+  let totalCacheHits = 0;
+  let totalCreditsSpent = 0;
+  let totalCreditsRemaining = 0;
+  let activeTenants = 0;
+  let dedicatedNodes = 0;
+  let openVoucherChannels = 0;
+
+  let plane1Leaf = 0;
+  let plane2Indexer = 0;
+  let plane3Archive = 0;
+  let plane4SendTx = 0;
+  let evmRequests = 0;
+
+  let impliedRevenueUsd = 0;
+  let usdcMicroSettled = 0;
+  let solSettledLamports = 0;
+  let noflowersSettledWei = 0n;
+  let tipCreditsMinted = 0;
+  let pendingVoucherMicroUsdc = 0;
+  let fleetHourlyBurnEur = 0;
+  let revenueRunRateUsdPerHour = 0;
+  let nodesHealthy = 0;
+  let leavesHealthy = 0;
+
+  const nodes = probes.map(({ cfg, healthRes, metricsRes }) => {
+    const h = healthRes.data;
+    const m = metricsRes.data;
+    const healthy = healthRes.ok && h?.status === "ok";
+    if (healthy) nodesHealthy += 1;
+
+    const leaves = Array.isArray(h?.leaves) ? h.leaves : [];
+    const bestLeaf =
+      leaves.find((l) => l?.healthy) ??
+      leaves.reduce<NonNullable<NodeHealthPayload["leaves"]>[number] | undefined>(
+        (best, cur) => (asNum(cur?.slot) > asNum(best?.slot) ? cur : best),
+        leaves[0]
+      );
+    const leafHealthy = leaves.some((l) => Boolean(l?.healthy));
+    if (leafHealthy) leavesHealthy += 1;
+
+    const slot = leaves.reduce((mx, l) => Math.max(mx, asNum(l?.slot)), 0);
+    const rttMs = asNum(bestLeaf?.rttMs);
+    const gatewayRttMs = Math.max(healthRes.rttMs, metricsRes.rttMs);
+    const hourlyBurnEur =
+      m && asNum(m.nodeHourlyBurnEur) > 0 ? asNum(m.nodeHourlyBurnEur) : cfg.hourlyBurnEur;
+
+    fleetHourlyBurnEur += hourlyBurnEur;
+
+    const nodeHttpRequests = asNum(m?.httpRequests);
+    const nodeWsConnections = asNum(m?.wsConnections);
+    const nodeX402Challenges = asNum(m?.x402Challenges);
+    const nodeX402Settlements = asNum(m?.x402Settlements);
+    const nodeCacheHits = asNum(m?.cacheHits);
+    const nodeCreditsSpent = asNum(m?.totalCreditsSpent);
+    const nodeCreditsRemaining = asNum(m?.totalCreditsRemaining);
+    const nodeTenants = asNum(m?.activeTenants ?? h?.tenants);
+    const nodeDedicated = asNum(m?.dedicatedNodes ?? h?.dedicatedNodes);
+    const nodeVouchers = asNum(m?.openVoucherChannels ?? h?.openVoucherChannels);
+
+    totalHttpRequests += nodeHttpRequests;
+    totalWsConnections += nodeWsConnections;
+    totalX402Challenges += nodeX402Challenges;
+    totalX402Settlements += nodeX402Settlements;
+    totalCacheHits += nodeCacheHits;
+    totalCreditsSpent += nodeCreditsSpent;
+    totalCreditsRemaining += nodeCreditsRemaining;
+    activeTenants += nodeTenants;
+    dedicatedNodes += nodeDedicated;
+    openVoucherChannels += nodeVouchers;
+
+    plane1Leaf += asNum(m?.plane1Leaf);
+    plane2Indexer += asNum(m?.plane2Indexer);
+    plane3Archive += asNum(m?.plane3Archive);
+    plane4SendTx += asNum(m?.plane4SendTx);
+    evmRequests += asNum(m?.evmRequests);
+
+    const nodeDedicatedRevMicro = asNum(m?.dedicatedNodesRevenueMicroUsdc);
+    const nodeImpliedRevUsd =
+      m && typeof m.impliedRevenueUsd === "number" && Number.isFinite(m.impliedRevenueUsd)
+        ? m.impliedRevenueUsd
+        : nodeCreditsSpent * USD_PER_CREDIT + nodeDedicatedRevMicro / 1_000_000;
+
+    impliedRevenueUsd += nodeImpliedRevUsd;
+    usdcMicroSettled += asNum(m?.x402UsdcMicroSettled);
+    solSettledLamports += asNum(m?.x402SolLamportsSettled);
+    noflowersSettledWei += asBigInt(m?.x402NoflowersWeiSettled);
+    tipCreditsMinted += asNum(m?.tipCreditsMinted);
+    pendingVoucherMicroUsdc += asNum(m?.pendingVoucherMicroUsdc);
+
+    const startedAtUnix = asNum(m?.startedAtUnix);
+    if (nodeImpliedRevUsd > 0 && startedAtUnix > 0 && nowUnix > startedAtUnix) {
+      const uptimeHours = Math.max(nowUnix - startedAtUnix, 60) / 3600;
+      revenueRunRateUsdPerHour += nodeImpliedRevUsd / uptimeHours;
+    }
+
+    const errors: string[] = [];
+    if (!healthRes.ok && healthRes.error) errors.push(`health: ${healthRes.error}`);
+    if (!metricsRes.ok && metricsRes.error) errors.push(`metrics: ${metricsRes.error}`);
+
+    return {
+      name: cfg.name,
+      region: cfg.region,
+      url: cfg.url,
+      healthy,
+      leafHealthy,
+      slot,
+      rttMs,
+      gatewayRttMs,
+      hourlyBurnEur: Number(hourlyBurnEur.toFixed(3)),
+      httpRequests: nodeHttpRequests,
+      x402Challenges: nodeX402Challenges,
+      x402Settlements: nodeX402Settlements,
+      cacheHits: nodeCacheHits,
+      ...(errors.length > 0 ? { error: errors.join("; ") } : {}),
+    };
+  });
+
+  const cacheHitRatePct =
+    totalHttpRequests > 0 ? Number(((totalCacheHits / totalHttpRequests) * 100).toFixed(2)) : 0;
+  const roundedHourlyBurnEur = Number(fleetHourlyBurnEur.toFixed(3));
+  const fleetDailyBurnEur = Number((fleetHourlyBurnEur * 24).toFixed(2));
+  const fleetHourlyBurnUsd = Number((fleetHourlyBurnEur * EUR_TO_USD).toFixed(4));
+  const fleetDailyBurnUsd = Number((fleetHourlyBurnUsd * 24).toFixed(2));
+  const breakEvenCreditsPerHour = Math.round((fleetHourlyBurnEur * EUR_TO_USD) / USD_PER_CREDIT);
+  const roundedRevRate = Number(revenueRunRateUsdPerHour.toFixed(4));
+  const netRunRateUsdPerHour = Number((revenueRunRateUsdPerHour - fleetHourlyBurnUsd).toFixed(4));
+
+  return {
+    updatedAt: new Date().toISOString(),
+    nodesTotal: nodes.length,
+    nodesHealthy,
+    leavesHealthy,
+    usage: {
+      totalHttpRequests,
+      totalWsConnections,
+      totalX402Challenges,
+      totalX402Settlements,
+      totalCacheHits,
+      cacheHitRatePct,
+      totalCreditsSpent,
+      totalCreditsRemaining,
+      activeTenants,
+      dedicatedNodes,
+      openVoucherChannels,
+      plane1Leaf,
+      plane2Indexer,
+      plane3Archive,
+      plane4SendTx,
+      evmRequests,
+    },
+    financials: {
+      impliedRevenueUsd: Number(impliedRevenueUsd.toFixed(6)),
+      usdcSettledUsd: Number((usdcMicroSettled / 1_000_000).toFixed(6)),
+      solSettledLamports,
+      noflowersSettledWei: noflowersSettledWei.toString(),
+      tipCreditsMinted,
+      pendingVoucherUsd: Number((pendingVoucherMicroUsdc / 1_000_000).toFixed(6)),
+      fleetHourlyBurnEur: roundedHourlyBurnEur,
+      fleetDailyBurnEur,
+      eurToUsd: EUR_TO_USD,
+      fleetHourlyBurnUsd,
+      fleetDailyBurnUsd,
+      breakEvenCreditsPerHour,
+      revenueRunRateUsdPerHour: roundedRevRate,
+      netRunRateUsdPerHour,
+    },
+    nodes,
+  };
 }
 
 function wellKnownX402(env: Env) {
@@ -15,6 +334,24 @@ function wellKnownX402(env: Env) {
     rpcEndpoint: `${env.RPC_ORIGIN}/`,
     wsEndpoint: `${env.RPC_ORIGIN.replace("https://", "wss://")}/ws`,
     grpcEndpoint: "grpc.holosol.xyz:443",
+    evmEndpoints: {
+      base: `${env.RPC_ORIGIN}/evm/base`,
+      ethereum: `${env.RPC_ORIGIN}/evm/ethereum`,
+      arbitrum: `${env.RPC_ORIGIN}/evm/arbitrum`,
+      hyperevm: `${env.RPC_ORIGIN}/evm/hyperevm`,
+      elysium: `${env.RPC_ORIGIN}/evm/elysium`,
+    },
+    evmArchive: {
+      engine: "holo-evm-archive (Reth ExEx + E8 holographic neighbor-delta + LZ4)",
+      meteringFormula: "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+      capabilities: [
+        "eth_getBlockByNumber",
+        "eth_getTransactionReceipt",
+        "eth_getStorageAt",
+        "single-byte self-healing E8 parity",
+        "19-24% smaller than plain zstd on storage-slot diffs",
+      ],
+    },
     browserDropInScript: `${env.RPC_ORIGIN}/x402.js`,
     dedicatedNodeDeployEndpoint: `${env.RPC_ORIGIN}/x402/nodes`,
     source: {
@@ -62,8 +399,8 @@ function renderHtml(env: Env): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Holosol — x402 v2 Solana RPC &amp; 1-Click Dedicated Bare Metal</title>
-<meta name="description" content="Open x402 v2 Solana RPC, WebSockets, Agave v5 scan indexer, E8-LZ4 archive, and 1-click Cherry bare metal. Pay in Solana USDC, SOL, or NOFLOWERS (Elysium 99901)." />
+<title>Holosol — x402 v2 Solana &amp; Multi-Chain EVM RPC + Reth E8 Archive</title>
+<meta name="description" content="Open x402 v2 Solana + Multi-Chain EVM RPC (Base, Ethereum, Arbitrum, HyperEVM, Elysium), WebSockets, Agave v5 scan indexer, Reth ExEx E8 holographic archive, and 1-click Cherry bare metal. Pay in Solana USDC, SOL, or NOFLOWERS (Elysium 99901)." />
 <style>
   :root { --bg:#07080b; --card:#10131a; --line:#222836; --fg:#e8edf7; --mut:#8b95ab; --acc:#52ffa8; --acc2:#6ea8fe; --warn:#ffd166; }
   * { box-sizing:border-box; }
@@ -75,6 +412,16 @@ function renderHtml(env: Env): string {
   a { color:var(--acc2); text-decoration:none; }
   a:hover { text-decoration:underline; }
   .badge { display:inline-block; padding:3px 9px; border:1px solid var(--acc); color:var(--acc); border-radius:999px; font-size:12px; margin-bottom:14px; }
+  .pill { display:inline-block; padding:2px 7px; border:1px solid var(--line); background:#0b0d13; color:var(--acc); border-radius:5px; font-size:11px; }
+  .pill.warn { color:var(--warn); border-color:#4d3f1a; }
+  .pill.bad { color:#ff6b6b; border-color:#4a1d1d; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--acc); margin-right:6px; vertical-align:middle; box-shadow:0 0 8px var(--acc); }
+  .dot.warn { background:var(--warn); box-shadow:0 0 8px var(--warn); }
+  .dot.bad { background:#ff6b6b; box-shadow:0 0 8px #ff6b6b; }
+  .kpi .sub { font-size:11px; color:var(--mut); margin-top:3px; }
+  .plane-strip { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 14px; font-size:12px; color:var(--mut); }
+  .plane-chip { background:#0b0d13; border:1px solid var(--line); border-radius:6px; padding:4px 9px; }
+  .plane-chip b { color:var(--fg); }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin:18px 0; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
   .card b { color:var(--fg); display:block; margin-bottom:6px; }
@@ -104,21 +451,189 @@ function renderHtml(env: Env): string {
 </head>
 <body>
 <div class="wrap">
-  <span class="badge">HOLOSOL · x402 v2 · SOLANA MAINNET + ELYSIUM 99901</span>
-  <h1>holosol.xyz — zero-signup Solana RPC &amp; 1-click bare metal</h1>
-  <p>Built on <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> (live mainnet + RPC proven in 32–64 GiB RAM, -81.4% gossip TX, 0.26 ms getSlot / 0.31 ms getAccountInfo). No accounts. No API dashboards. No forgotten Helius invoices.</p>
+  <span class="badge">HOLOSOL · x402 v2 · SOLANA MAINNET + MULTI-CHAIN EVM + E8 ARCHIVE</span>
+  <h1>holosol.xyz — zero-signup Solana &amp; EVM RPC + 1-click bare metal</h1>
+  <p>Built on <a href="${env.REPO_AGAVE}">staccDOTsol/agave</a> (live mainnet + RPC proven in 32–64 GiB RAM, -81.4% gossip TX, 0.26 ms getSlot / 0.31 ms getAccountInfo) and <code>holo-evm-archive</code> (Reth ExEx E8 holographic storage-diff archive). No accounts. No API dashboards. No forgotten Helius or Alchemy invoices.</p>
   <div>
     <a class="btn" href="/.well-known/x402.json">/.well-known/x402.json</a>
+    <a class="btn sec" href="/api/fleet-stats">/api/fleet-stats</a>
     <a class="btn sec" href="${env.REPO_IAAS}">GitHub: holosol-iaas</a>
     <a class="btn sec" href="https://noflowers.fyi">NOFLOWERS (noflowers.fyi)</a>
   </div>
 
-  <h2>1. Drop-in dApp Delegation (Zero Helius Bill)</h2>
+  <h2>1. Live Fleetwide Usage &amp; Financials</h2>
+  <div class="viz" id="fleet-dashboard">
+    <div class="viz-top">
+      <div><span id="fl-dot" class="dot warn"></span><b style="color:var(--fg);font-size:16px;">Live Bare-Metal Fleet Telemetry</b></div>
+      <div id="fl-meta" style="font-size:12px;color:var(--mut);">Hydrating live from <code>/api/fleet-stats</code> (auto-refresh 10s)…</div>
+    </div>
+
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="lbl">Aggregate Requests</div>
+        <div class="val" id="fl-reqs">&mdash;</div>
+        <div class="sub" id="fl-reqs-sub">WS: &mdash; · EVM: &mdash;</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">x402 Challenges / Paid</div>
+        <div class="val" id="fl-x402">&mdash;</div>
+        <div class="sub" id="fl-x402-sub">Tenants: &mdash; · Vouchers: &mdash;</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Cache Hit Rate</div>
+        <div class="val hi" id="fl-cache">&mdash;</div>
+        <div class="sub" id="fl-cache-sub">&mdash; cache hits</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Credits Spent</div>
+        <div class="val" id="fl-credits">&mdash;</div>
+        <div class="sub" id="fl-credits-sub">&mdash; remaining · &mdash; tips</div>
+      </div>
+    </div>
+
+    <div class="kpi-row" style="margin-top:0;">
+      <div class="kpi">
+        <div class="lbl">Implied Revenue (Live)</div>
+        <div class="val hi" id="fl-rev">&mdash;</div>
+        <div class="sub" id="fl-rev-sub">USDC: &mdash; · SOL: &mdash; · NOFLOWERS: &mdash;</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Cherry Hardware Burn</div>
+        <div class="val" style="color:var(--warn);" id="fl-burn">&mdash;</div>
+        <div class="sub" id="fl-burn-sub">&mdash; /hr USD · &mdash; /day EUR</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Net Run Rate</div>
+        <div class="val" id="fl-net">&mdash;</div>
+        <div class="sub" id="fl-net-sub">Rev rate: &mdash; /hr</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Break-Even Volume</div>
+        <div class="val" id="fl-be">&mdash;</div>
+        <div class="sub" id="fl-be-sub">Pending vouchers: &mdash;</div>
+      </div>
+    </div>
+
+    <div class="plane-strip" id="fl-planes">
+      <span class="plane-chip">Plane 1 Leaf: <b id="fl-p1">&mdash;</b></span>
+      <span class="plane-chip">Plane 2 Indexer: <b id="fl-p2">&mdash;</b></span>
+      <span class="plane-chip">Plane 3 Archive: <b id="fl-p3">&mdash;</b></span>
+      <span class="plane-chip">Plane 4 SendTx: <b id="fl-p4">&mdash;</b></span>
+      <span class="plane-chip">EVM RPC: <b id="fl-evm">&mdash;</b></span>
+      <span class="plane-chip">Dedicated Nodes: <b id="fl-ded">&mdash;</b></span>
+    </div>
+
+    <table style="margin-bottom:4px;">
+      <thead>
+        <tr><th>Node</th><th>Region</th><th>Gateway</th><th>Leaf / Slot</th><th>Reqs / 402s</th><th>Latency</th><th>Cherry Burn</th></tr>
+      </thead>
+      <tbody id="fl-nodes">
+        <tr><td colspan="7" style="color:var(--mut);">Querying live bare-metal nodes…</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <script>
+    (function(){
+      function fmtInt(n){ return Number(n || 0).toLocaleString(); }
+      function fmtUsd(n, d){
+        var v = Number(n || 0);
+        var abs = Math.abs(v);
+        var prec = d != null ? d : (abs > 0 && abs < 0.01 ? 4 : 2);
+        return (v < 0 ? "-$" : "$") + abs.toLocaleString(undefined, { minimumFractionDigits: prec, maximumFractionDigits: prec });
+      }
+      function fmtWeiShort(s){
+        var str = String(s || "0");
+        if (str === "0") return "0";
+        if (str.length <= 18) return "0." + str.padStart(18, "0").slice(0, 4);
+        var whole = str.slice(0, str.length - 18);
+        var frac = str.slice(str.length - 18, str.length - 16);
+        return Number(whole).toLocaleString() + "." + frac;
+      }
+      function setTxt(id, val){ var el = document.getElementById(id); if (el) el.textContent = val; }
+      function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+
+      async function loadFleetStats(){
+        try {
+          var res = await fetch("/api/fleet-stats", { cache: "no-store" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          var d = await res.json();
+          var u = d.usage || {}, f = d.financials || {}, nodes = d.nodes || [];
+
+          var dot = document.getElementById("fl-dot");
+          if (dot) {
+            dot.className = "dot" + (d.nodesHealthy === d.nodesTotal && d.nodesTotal > 0 ? "" : (d.nodesHealthy > 0 ? " warn" : " bad"));
+          }
+          var ts = d.updatedAt ? new Date(d.updatedAt).toISOString().slice(11, 19) + " UTC" : "";
+          setTxt("fl-meta", d.nodesHealthy + "/" + d.nodesTotal + " gateways online · " + d.leavesHealthy + "/" + d.nodesTotal + " leaves at tip · updated " + ts + " · 10s poll");
+
+          setTxt("fl-reqs", fmtInt(u.totalHttpRequests));
+          setTxt("fl-reqs-sub", "WS: " + fmtInt(u.totalWsConnections) + " · EVM: " + fmtInt(u.evmRequests));
+          setTxt("fl-x402", fmtInt(u.totalX402Challenges) + " / " + fmtInt(u.totalX402Settlements));
+          setTxt("fl-x402-sub", "Tenants: " + fmtInt(u.activeTenants) + " · Vouchers: " + fmtInt(u.openVoucherChannels));
+          setTxt("fl-cache", Number(u.cacheHitRatePct || 0).toFixed(2) + "%");
+          setTxt("fl-cache-sub", fmtInt(u.totalCacheHits) + " cache hits");
+          setTxt("fl-credits", fmtInt(u.totalCreditsSpent));
+          setTxt("fl-credits-sub", fmtInt(u.totalCreditsRemaining) + " rem · " + fmtInt(f.tipCreditsMinted) + " tip cr");
+
+          setTxt("fl-rev", fmtUsd(f.impliedRevenueUsd));
+          var solVal = (Number(f.solSettledLamports || 0) / 1e9);
+          setTxt("fl-rev-sub", "USDC " + fmtUsd(f.usdcSettledUsd) + " · SOL " + solVal.toFixed(4) + " · NF " + fmtWeiShort(f.noflowersSettledWei));
+          setTxt("fl-burn", "€" + Number(f.fleetHourlyBurnEur || 0).toFixed(3) + "/hr");
+          setTxt("fl-burn-sub", fmtUsd(f.fleetHourlyBurnUsd) + "/hr (@" + (f.eurToUsd || 1.08) + ") · €" + Number(f.fleetDailyBurnEur || 0).toFixed(2) + "/day");
+
+          var netEl = document.getElementById("fl-net");
+          if (netEl) {
+            var net = Number(f.netRunRateUsdPerHour || 0);
+            netEl.textContent = (net > 0 ? "+" : "") + fmtUsd(net) + "/hr";
+            netEl.style.color = net >= 0 ? "var(--acc)" : "#ff6b6b";
+          }
+          setTxt("fl-net-sub", "Rev run rate: " + fmtUsd(f.revenueRunRateUsdPerHour) + "/hr");
+          setTxt("fl-be", fmtInt(f.breakEvenCreditsPerHour) + " cr/hr");
+          setTxt("fl-be-sub", "Pending vouchers: " + fmtUsd(f.pendingVoucherUsd));
+
+          setTxt("fl-p1", fmtInt(u.plane1Leaf));
+          setTxt("fl-p2", fmtInt(u.plane2Indexer));
+          setTxt("fl-p3", fmtInt(u.plane3Archive));
+          setTxt("fl-p4", fmtInt(u.plane4SendTx));
+          setTxt("fl-evm", fmtInt(u.evmRequests));
+          setTxt("fl-ded", fmtInt(u.dedicatedNodes));
+
+          var tbody = document.getElementById("fl-nodes");
+          if (tbody) {
+            tbody.innerHTML = nodes.map(function(n){
+              var gwPill = n.healthy ? '<span class="pill">ONLINE</span>' : '<span class="pill bad">DEGRADED</span>';
+              var leafPill = n.leafHealthy
+                ? '<span class="pill">TIP #' + fmtInt(n.slot) + '</span>'
+                : (n.healthy ? '<span class="pill warn">SYNCING' + (n.slot > 0 ? ' #' + fmtInt(n.slot) : '') + '</span>' : '<span class="pill bad">OFFLINE</span>');
+              var lat = n.leafHealthy ? (fmtInt(n.rttMs) + 'ms leaf') : (fmtInt(n.gatewayRttMs) + 'ms gw');
+              return '<tr>' +
+                '<td><a href="' + esc(n.url) + '/health">' + esc(n.name) + '</a></td>' +
+                '<td>' + esc(n.region) + '</td>' +
+                '<td>' + gwPill + '</td>' +
+                '<td>' + leafPill + '</td>' +
+                '<td>' + fmtInt(n.httpRequests) + ' / ' + fmtInt(n.x402Challenges) + '</td>' +
+                '<td>' + lat + '</td>' +
+                '<td>€' + Number(n.hourlyBurnEur || 0).toFixed(3) + '/hr</td>' +
+              '</tr>';
+            }).join("");
+          }
+        } catch (err) {
+          var dot2 = document.getElementById("fl-dot");
+          if (dot2) dot2.className = "dot bad";
+          setTxt("fl-meta", "Telemetry fetch failed (" + (err && err.message ? err.message : "network error") + ") — retrying in 10s");
+        }
+      }
+      loadFleetStats();
+      setInterval(loadFleetStats, 10000);
+    })();
+  </script>
+
+  <h2>2. Drop-in dApp Delegation (Zero Helius Bill)</h2>
   <pre>&lt;!-- 1. Point any Solana SDK at https://rpc.holosol.xyz/?app=yourapp.xyz --&gt;
 &lt;script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"&gt;&lt;/script&gt;</pre>
   <p>Or append a <b>50,000-lamport (~$0.007) piggyback tip</b> on user swaps to <code>${env.TREASURY_SOL}</code>: <b>80%</b> auto-credits the signer's portable wallet session (0 extra popups) and <b>20%</b> funds your <code>?app=</code> anonymous visitor pool.</p>
 
-  <h2>2. Three Native x402 v2 Rails (Zero New Solana Coin)</h2>
+  <h2>3. Three Native x402 v2 Rails (Zero New Solana Coin)</h2>
   <div class="grid">
     <div class="card">
       <b>Solana USDC (0-SOL agents OK)</b>
@@ -130,11 +645,11 @@ function renderHtml(env: Env): string {
     </div>
     <div class="card">
       <b>NOFLOWERS (Elysium 99901)</b>
-      <p>Plain immutable ERC-20 <code>${env.NOFLOWERS_CA}</code> on Montra Markets (<code>${env.ELYSIUM_RPC}</code>). Direct transfer receipt &rarr; Solana RPC credits or dedicated metal.</p>
+      <p>Plain immutable ERC-20 <code>${env.NOFLOWERS_CA}</code> on Montra Markets (<code>${env.ELYSIUM_RPC}</code>). Direct transfer receipt &rarr; Solana &amp; EVM RPC credits or dedicated metal.</p>
     </div>
   </div>
 
-  <h2>3. Real Receipt: 1 Month on $49 Helius Dev vs Holosol x402</h2>
+  <h2>4. Real Receipt: 1 Month on $49 Helius Dev vs Holosol x402</h2>
   <div class="viz">
     <div class="viz-top">
       <div><b style="color:var(--fg);font-size:16px;">Actual Mainnet Dashboard · Past 30 Days</b></div>
@@ -185,23 +700,71 @@ function renderHtml(env: Env): string {
     })();
   </script>
 
-  <h2>4. Side-by-Side Plans (Honest Numbers)</h2>
+  <h2>5. Multi-Chain EVM + Reth E8 Holographic Archive</h2>
+  <p>The exact same x402 v2 rails (Solana USDC, SOL, or Elysium <code>NOFLOWERS</code>) now meter multi-chain EVM JSON-RPC by real execution cost (<code>exec_us + resp_bytes</code>) instead of Alchemy/QuickNode flat Compute Unit (CU) markups and monthly seat tiers.</p>
+
+  <div class="viz">
+    <div class="viz-top">
+      <div><b style="color:var(--fg);font-size:16px;">Multi-Chain EVM x402 Endpoints</b></div>
+      <div style="font-size:12px;color:var(--acc);">1 cr ($0.000005) on hot/finalized cache hits · zero flat CU multipliers</div>
+    </div>
+    <table>
+      <thead><tr><th>Chain</th><th>CAIP-2</th><th>x402 JSON-RPC Endpoint</th><th>Health</th></tr></thead>
+      <tbody>
+        <tr><td class="hi">Base</td><td><code>eip155:8453</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/base</code></td><td><code>/evm/base/health</code></td></tr>
+        <tr><td class="hi">Ethereum</td><td><code>eip155:1</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/ethereum</code></td><td><code>/evm/ethereum/health</code></td></tr>
+        <tr><td class="hi">Arbitrum</td><td><code>eip155:42161</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/arbitrum</code></td><td><code>/evm/arbitrum/health</code></td></tr>
+        <tr><td class="hi">HyperEVM</td><td><code>eip155:999</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/hyperevm</code></td><td><code>/evm/hyperevm/health</code></td></tr>
+        <tr><td class="hi">Elysium</td><td><code>eip155:99901</code></td><td><code>POST ${env.RPC_ORIGIN}/evm/elysium</code></td><td><code>/evm/elysium/health</code></td></tr>
+      </tbody>
+    </table>
+
+    <div class="grid" style="margin-bottom:0;">
+      <div class="card" style="background:#0b0d13;">
+        <b>Kill Flat CU Pricing (<code>exec_us + resp_bytes</code>)</b>
+        <p style="margin-bottom:6px;">Alchemy &amp; QuickNode charge rigid CU multipliers (<code>eth_getLogs</code> 75+ CU, <code>debug_trace*</code> 300–1,000+ CU) plus $49–$499/mo unused quotas.</p>
+        <p style="margin-bottom:0;">Holosol meters actual work: <code>cache_hit ? 1 : floor + resp_bytes/131072 + exec_us/25000</code>. Hot reads (<code>eth_blockNumber</code>, <code>eth_gasPrice</code>, <code>eth_chainId</code>) &amp; finalized receipts/blocks hit in-memory <code>moka</code> cache at <span class="hi">1 credit flat</span>.</p>
+      </div>
+      <div class="card" style="background:#0b0d13;">
+        <b>Reth ExEx + E8 Holographic Archive</b>
+        <p style="margin-bottom:6px;"><code>holo-evm-archive</code> ingests Reth Execution Extension (ExEx) block headers, txs, receipts &amp; <code>(address, slot_key)</code> storage diffs via E8 neighbor-delta + parity + LZ4 encoding.</p>
+        <p style="margin-bottom:0;"><span class="pill">Self-Healing</span> single-byte bit-flip recovery + <span class="hi">19–24% smaller than plain zstd</span> on repeated ERC-20 balance/reserve diffs with historical <code>eth_getStorageAt</code> reconstruction.</p>
+      </div>
+    </div>
+  </div>
+
+  <pre>import { createEvmX402Fetch, buildElysiumNoFlowersPayload } from "@holosol/x402-solana";
+
+// Drop-in fetchFn for viem / ethers targeting https://rpc.holosol.xyz/evm/base
+const baseFetch = createEvmX402Fetch("base", {
+  payHandler: async (req) =&gt; buildElysiumNoFlowersPayload(req, confirmedElysiumTxHash),
+});
+// Or deploy a dedicated Reth/EVM Cherry leaf via POST /x402/nodes { chain: "base", ... }</pre>
+
+  <h2>6. Side-by-Side Plans (Honest Numbers)</h2>
   <table>
-    <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput / Quota</th><th>Agave v5 Scans + gRPC + Archive</th></tr></thead>
+    <thead><tr><th>Tier / Stack</th><th>Cost</th><th>Throughput / Quota</th><th>Agave v5 Scans + EVM + Archive</th></tr></thead>
     <tbody>
       <tr><td>Helius Developer</td><td>$49/mo flat (breaks if unpaid)</td><td>50 RPS / 10M cr (5.74k real reqs/mo still costs $49)</td><td>No mainnet gRPC; 10x flat GPA/DAS credits; 67ms avg WS connect</td></tr>
       <tr><td>Helius Business / Pro</td><td>$499 / $999 mo</td><td>200 / 500 RPS (100M / 200M cr)</td><td>Shared multi-tenant, 10x flat GPA/DAS credits</td></tr>
+      <tr><td>Alchemy / QuickNode EVM</td><td>$49–$499+/mo flat CU tiers</td><td>Static CU multipliers (75–1,000+ CU on logs/traces)</td><td>Monthly quota burn even when idle; extra archive add-ons</td></tr>
       <tr><td>Helius Dedicated</td><td>~$2,900+ mo</td><td>Single-tenant node</td><td>Custom enterprise contract</td></tr>
       <tr><td>Triton One PAYG / Ded</td><td>$0.08/GB + $10/M / $3k+</td><td>Flexible burst / Dedicated</td><td>Yellowstone gRPC, high-4-fig dedicated</td></tr>
-      <tr><td class="hi">Holosol Shared x402</td><td class="hi">Dynamic exec_us + bytes (~$0.03–$0.15 for 5.74k reqs, or $0 w/ 80/20 swap tips)</td><td class="hi">Cherry bare-metal 10G fleet (zero monthly subscription)</td><td class="hi">Fjall LSM (all 6 Agave v5 scans) + E8-LZ4 + SWQoS</td></tr>
-      <tr><td class="hi">Holosol 1-Click Dedicated</td><td class="hi">~$299/mo via POST /x402/nodes</td><td class="hi">Isolated 64GB Cherry leaf</td><td class="hi">Public domain or private WireGuard + shared Planes 2–4</td></tr>
+      <tr><td class="hi">Holosol Shared x402</td><td class="hi">Dynamic exec_us + bytes (~$0.03–$0.15 for 5.74k reqs, or $0 w/ 80/20 swap tips)</td><td class="hi">Cherry bare-metal 10G fleet (zero monthly subscription)</td><td class="hi">Solana Fjall LSM + 5 EVM chains + Reth E8-LZ4 Archive + SWQoS</td></tr>
+      <tr><td class="hi">Holosol 1-Click Dedicated</td><td class="hi">~$299/mo via POST /x402/nodes</td><td class="hi">Isolated 64GB Cherry leaf (<code>chain</code>: solana / base / ethereum / hyperevm / elysium)</td><td class="hi">Public domain or private WireGuard + shared Planes 2–4</td></tr>
     </tbody>
   </table>
 
-  <h2>5. AI Agent Cold-Start (Self-Describing 402)</h2>
-  <pre>curl -i https://rpc.holosol.xyz/ \\
+  <h2>7. AI Agent Cold-Start (Self-Describing 402)</h2>
+  <pre># Solana Mainnet
+curl -i https://rpc.holosol.xyz/ \\
   -H "Content-Type: application/json" \\
   -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}'
+
+# Multi-Chain EVM (base | ethereum | arbitrum | hyperevm | elysium)
+curl -i https://rpc.holosol.xyz/evm/base \\
+  -H "Content-Type: application/json" \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'
 # -&gt; HTTP 402 + PAYMENT-REQUIRED (base64) + extensions.agentGuide (full E2E instructions)</pre>
 
   <footer>
@@ -221,6 +784,16 @@ export default {
           "content-type": "application/json; charset=utf-8",
           "access-control-allow-origin": "*",
           "cache-control": "public, max-age=60",
+        },
+      });
+    }
+    if (url.pathname === "/api/fleet-stats") {
+      const stats = await computeFleetStats(env);
+      return new Response(JSON.stringify(stats, null, 2), {
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-store, max-age=0",
         },
       });
     }

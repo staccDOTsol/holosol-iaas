@@ -1,0 +1,25 @@
+[package]
+name = "holo-evm-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Holosol E8 holographic self-healing EVM archive and Reth ExEx ingestion sink"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tower.workspace = true

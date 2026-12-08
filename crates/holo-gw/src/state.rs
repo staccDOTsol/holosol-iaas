@@ -7,10 +7,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,8 +28,15 @@ pub struct TenantRecord {
     /// If set, Plane 1 point-read/WS traffic pins exclusively to this customer's dedicated Cherry leaf!
     pub dedicated_leaf_http: Option<String>,
     pub dedicated_leaf_ws: Option<String>,
+    /// Optional per-EVM-chain dedicated Cherry Reth/EVM endpoints (`chain -> http_url`)
+    #[serde(default)]
+    pub dedicated_evm_http: BTreeMap<String, String>,
     pub dedicated_node_id: Option<String>,
     pub created_at_unix: i64,
+}
+
+fn default_node_chain() -> String {
+    "solana".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +46,8 @@ pub struct DedicatedNodeRecord {
     pub cherry_server_id: Option<u64>,
     pub owner_api_key: String,
     pub owner_wallet: String,
+    #[serde(default = "default_node_chain")]
+    pub chain: String,
     pub region: String,
     pub plan: String,
     pub networking_mode: String, // "public_domain" | "private_wireguard" | "hybrid"
@@ -95,6 +105,44 @@ pub struct GwMetrics {
     pub total_plane2_indexer: AtomicU64,
     pub total_plane3_archive: AtomicU64,
     pub total_plane4_sendtx: AtomicU64,
+    pub total_evm_requests: AtomicU64,
+    pub total_evm_cache_hits: AtomicU64,
+    pub total_credits_spent: AtomicU64,
+    pub x402_usdc_micro_settled: AtomicU64,
+    pub x402_sol_lamports_settled: AtomicU64,
+    pub x402_noflowers_wei_settled: Mutex<u128>,
+    pub tip_credits_minted: AtomicU64,
+    pub dedicated_nodes_revenue_micro_usdc: AtomicU64,
+    pub started_at_unix: AtomicI64,
+}
+
+impl GwMetrics {
+    pub fn sub_credits_spent(&self, amount: u64) {
+        let _ = self.total_credits_spent.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cur| Some(cur.saturating_sub(amount)),
+        );
+    }
+
+    pub fn add_noflowers_wei(&self, amount_wei: u128) {
+        if let Ok(mut guard) = self.x402_noflowers_wei_settled.lock() {
+            *guard = guard.saturating_add(amount_wei);
+        }
+    }
+
+    pub fn noflowers_wei_settled(&self) -> u128 {
+        self.x402_noflowers_wei_settled
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(0)
+    }
+
+    pub fn set_noflowers_wei_settled(&self, amount_wei: u128) {
+        if let Ok(mut guard) = self.x402_noflowers_wei_settled.lock() {
+            *guard = amount_wei;
+        }
+    }
 }
 
 pub struct AppState {
@@ -118,7 +166,56 @@ pub struct AppState {
     pub rr_counter: AtomicUsize,
     /// Short-TTL cache for safe read-only JSON-RPC responses
     pub response_cache: Cache<String, CachedRpcBody>,
+    /// Configured multi-chain EVM upstreams (`chain -> rpc_url`)
+    pub evm_upstreams: BTreeMap<String, String>,
+    /// Short-TTL & finalized-TTL cache for multi-chain EVM JSON-RPC responses
+    pub evm_response_cache: Cache<String, CachedRpcBody>,
     pub metrics: GwMetrics,
+}
+
+fn default_zero_str() -> String {
+    "0".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedMetrics {
+    #[serde(default)]
+    total_http_requests: u64,
+    #[serde(default)]
+    total_ws_connections: u64,
+    #[serde(default)]
+    total_402_challenges: u64,
+    #[serde(default)]
+    total_x402_settlements: u64,
+    #[serde(default)]
+    total_cache_hits: u64,
+    #[serde(default)]
+    total_plane1_leaf: u64,
+    #[serde(default)]
+    total_plane2_indexer: u64,
+    #[serde(default)]
+    total_plane3_archive: u64,
+    #[serde(default)]
+    total_plane4_sendtx: u64,
+    #[serde(default)]
+    total_evm_requests: u64,
+    #[serde(default)]
+    total_evm_cache_hits: u64,
+    #[serde(default)]
+    total_credits_spent: u64,
+    #[serde(default)]
+    x402_usdc_micro_settled: u64,
+    #[serde(default)]
+    x402_sol_lamports_settled: u64,
+    #[serde(default = "default_zero_str")]
+    x402_noflowers_wei_settled: String,
+    #[serde(default)]
+    tip_credits_minted: u64,
+    #[serde(default)]
+    dedicated_nodes_revenue_micro_usdc: u64,
+    #[serde(default)]
+    started_at_unix: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -128,6 +225,8 @@ struct PersistedSnapshot {
     voucher_channels: Vec<VoucherChannelState>,
     dedicated_nodes: Vec<DedicatedNodeRecord>,
     settled_txs: Vec<(String, i64)>,
+    #[serde(default)]
+    metrics: Option<PersistedMetrics>,
 }
 
 impl AppState {
@@ -156,6 +255,15 @@ impl AppState {
             .time_to_live(Duration::from_secs(65))
             .build();
 
+        let evm_response_cache = Cache::builder()
+            .max_capacity(50_000)
+            .time_to_live(Duration::from_secs(65))
+            .build();
+        let evm_upstreams = cfg.parsed_evm_upstreams();
+        let now_unix = chrono::Utc::now().timestamp();
+        let metrics = GwMetrics::default();
+        metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
+
         let state = Arc::new(Self {
             cfg: cfg.clone(),
             http,
@@ -170,7 +278,9 @@ impl AppState {
             leaf_health: DashMap::new(),
             rr_counter: AtomicUsize::new(0),
             response_cache,
-            metrics: GwMetrics::default(),
+            evm_upstreams,
+            evm_response_cache,
+            metrics,
         });
 
         // Initialize leaf health slots
@@ -215,6 +325,7 @@ impl AppState {
                 total_credits_spent: 0,
                 dedicated_leaf_http: None,
                 dedicated_leaf_ws: None,
+                dedicated_evm_http: BTreeMap::new(),
                 dedicated_node_id: None,
                 created_at_unix: now,
             });
@@ -233,7 +344,9 @@ impl AppState {
             .and_then(|b| serde_json::from_slice::<PersistedSnapshot>(&b).ok())
         {
             Some(snap) => {
+                let mut tenant_spent_sum: u64 = 0;
                 for t in snap.tenants {
+                    tenant_spent_sum = tenant_spent_sum.saturating_add(t.total_credits_spent);
                     self.tenants.insert(t.api_key.clone(), t);
                 }
                 for (w, k) in snap.wallet_to_key {
@@ -248,6 +361,69 @@ impl AppState {
                 for (tx, ts) in snap.settled_txs {
                     self.settled_txs.insert(tx, ts);
                 }
+                if let Some(m) = snap.metrics {
+                    self.metrics
+                        .total_http_requests
+                        .store(m.total_http_requests, Ordering::Relaxed);
+                    self.metrics
+                        .total_ws_connections
+                        .store(m.total_ws_connections, Ordering::Relaxed);
+                    self.metrics
+                        .total_402_challenges
+                        .store(m.total_402_challenges, Ordering::Relaxed);
+                    self.metrics
+                        .total_x402_settlements
+                        .store(m.total_x402_settlements, Ordering::Relaxed);
+                    self.metrics
+                        .total_cache_hits
+                        .store(m.total_cache_hits, Ordering::Relaxed);
+                    self.metrics
+                        .total_plane1_leaf
+                        .store(m.total_plane1_leaf, Ordering::Relaxed);
+                    self.metrics
+                        .total_plane2_indexer
+                        .store(m.total_plane2_indexer, Ordering::Relaxed);
+                    self.metrics
+                        .total_plane3_archive
+                        .store(m.total_plane3_archive, Ordering::Relaxed);
+                    self.metrics
+                        .total_plane4_sendtx
+                        .store(m.total_plane4_sendtx, Ordering::Relaxed);
+                    self.metrics
+                        .total_evm_requests
+                        .store(m.total_evm_requests, Ordering::Relaxed);
+                    self.metrics
+                        .total_evm_cache_hits
+                        .store(m.total_evm_cache_hits, Ordering::Relaxed);
+                    self.metrics.total_credits_spent.store(
+                        m.total_credits_spent.max(tenant_spent_sum),
+                        Ordering::Relaxed,
+                    );
+                    self.metrics
+                        .x402_usdc_micro_settled
+                        .store(m.x402_usdc_micro_settled, Ordering::Relaxed);
+                    self.metrics
+                        .x402_sol_lamports_settled
+                        .store(m.x402_sol_lamports_settled, Ordering::Relaxed);
+                    self.metrics.set_noflowers_wei_settled(
+                        m.x402_noflowers_wei_settled.parse::<u128>().unwrap_or(0),
+                    );
+                    self.metrics
+                        .tip_credits_minted
+                        .store(m.tip_credits_minted, Ordering::Relaxed);
+                    self.metrics
+                        .dedicated_nodes_revenue_micro_usdc
+                        .store(m.dedicated_nodes_revenue_micro_usdc, Ordering::Relaxed);
+                    if m.started_at_unix > 0 {
+                        self.metrics
+                            .started_at_unix
+                            .store(m.started_at_unix, Ordering::Relaxed);
+                    }
+                } else if tenant_spent_sum > 0 {
+                    self.metrics
+                        .total_credits_spent
+                        .store(tenant_spent_sum, Ordering::Relaxed);
+                }
                 info!(path = %self.cfg.state_path, tenants = self.tenants.len(), "loaded persisted holo-gw state");
             }
             None => warn!(path = %self.cfg.state_path, "failed to parse existing state snapshot"),
@@ -255,6 +431,29 @@ impl AppState {
     }
 
     pub fn save_snapshot(&self) {
+        let m = &self.metrics;
+        let persisted_metrics = PersistedMetrics {
+            total_http_requests: m.total_http_requests.load(Ordering::Relaxed),
+            total_ws_connections: m.total_ws_connections.load(Ordering::Relaxed),
+            total_402_challenges: m.total_402_challenges.load(Ordering::Relaxed),
+            total_x402_settlements: m.total_x402_settlements.load(Ordering::Relaxed),
+            total_cache_hits: m.total_cache_hits.load(Ordering::Relaxed),
+            total_plane1_leaf: m.total_plane1_leaf.load(Ordering::Relaxed),
+            total_plane2_indexer: m.total_plane2_indexer.load(Ordering::Relaxed),
+            total_plane3_archive: m.total_plane3_archive.load(Ordering::Relaxed),
+            total_plane4_sendtx: m.total_plane4_sendtx.load(Ordering::Relaxed),
+            total_evm_requests: m.total_evm_requests.load(Ordering::Relaxed),
+            total_evm_cache_hits: m.total_evm_cache_hits.load(Ordering::Relaxed),
+            total_credits_spent: m.total_credits_spent.load(Ordering::Relaxed),
+            x402_usdc_micro_settled: m.x402_usdc_micro_settled.load(Ordering::Relaxed),
+            x402_sol_lamports_settled: m.x402_sol_lamports_settled.load(Ordering::Relaxed),
+            x402_noflowers_wei_settled: m.noflowers_wei_settled().to_string(),
+            tip_credits_minted: m.tip_credits_minted.load(Ordering::Relaxed),
+            dedicated_nodes_revenue_micro_usdc: m
+                .dedicated_nodes_revenue_micro_usdc
+                .load(Ordering::Relaxed),
+            started_at_unix: m.started_at_unix.load(Ordering::Relaxed),
+        };
         let snap = PersistedSnapshot {
             tenants: self.tenants.iter().map(|e| e.value().clone()).collect(),
             wallet_to_key: self
@@ -277,6 +476,7 @@ impl AppState {
                 .iter()
                 .map(|e| (e.key().clone(), *e.value()))
                 .collect(),
+            metrics: Some(persisted_metrics),
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
             let tmp = format!("{}.tmp", self.cfg.state_path);
@@ -306,6 +506,7 @@ impl AppState {
             total_credits_spent: 0,
             dedicated_leaf_http: None,
             dedicated_leaf_ws: None,
+            dedicated_evm_http: BTreeMap::new(),
             dedicated_node_id: None,
             created_at_unix: now,
         });
@@ -327,7 +528,26 @@ impl AppState {
         rec.credits -= cost;
         rec.total_requests += 1;
         rec.total_credits_spent += cost;
-        Ok(rec.credits)
+        let rem = rec.credits;
+        drop(rec);
+        self.metrics
+            .total_credits_spent
+            .fetch_add(cost, Ordering::Relaxed);
+        Ok(rem)
+    }
+
+    /// Records credits charged inline during an x402 settlement (bypassing `try_debit`).
+    pub fn record_inline_spend(&self, api_key: &str, credits: u64) {
+        if credits == 0 {
+            return;
+        }
+        if let Some(mut rec) = self.tenants.get_mut(api_key) {
+            rec.total_requests = rec.total_requests.saturating_add(1);
+            rec.total_credits_spent = rec.total_credits_spent.saturating_add(credits);
+        }
+        self.metrics
+            .total_credits_spent
+            .fetch_add(credits, Ordering::Relaxed);
     }
 
     /// Selects a healthy Plane 1 leaf node (or tenant's pinned dedicated leaf if provisioned!).
@@ -403,10 +623,24 @@ impl AppState {
         candidates[idx].clone()
     }
 
+    /// Resolves the upstream EVM JSON-RPC URL for `chain`, preferring any dedicated Cherry node
+    /// bound to `api_key` before falling back to the configured shared `HOLO_EVM_UPSTREAMS` pool.
+    pub fn pick_evm_upstream(&self, chain: &str, api_key: Option<&str>) -> Option<String> {
+        if let Some(k) = api_key
+            && let Some(rec) = self.tenants.get(k)
+            && let Some(dedicated) = rec.dedicated_evm_http.get(chain)
+        {
+            return Some(dedicated.clone());
+        }
+        self.evm_upstreams.get(chain).cloned()
+    }
+
     /// Background task: probes every Plane 1 leaf every 2s for `getSlot` & drains lagging nodes (> max_slot_lag).
+    /// Also periodically flushes metrics + tenant snapshot every 30s so counters survive restarts.
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
             let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
+            let mut ticks: u64 = 0;
             loop {
                 let count = self.cfg.leaf_urls.len();
                 for i in 0..count {
@@ -433,6 +667,10 @@ impl AppState {
                             }
                         }
                     }
+                }
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(15) {
+                    self.save_snapshot();
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }

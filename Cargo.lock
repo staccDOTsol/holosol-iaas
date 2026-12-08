@@ -775,6 +775,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo-evm-archive"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "hex",
+ "lz4_flex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "holo-gw"
 version = "0.1.0"
 dependencies = [

@@ -140,6 +140,10 @@ pub async fn handle_rpc_post(
                 0
             };
             let user_share = total_credits.saturating_sub(app_share);
+            state
+                .metrics
+                .tip_credits_minted
+                .fetch_add(total_credits, Ordering::Relaxed);
             let (user_key, _) = state.credit_wallet(&payer, user_share);
             if let Some(ref app_k) = app_bucket
                 && app_share > 0
@@ -257,6 +261,11 @@ pub async fn handle_rpc_post(
                 rec.credits -= take;
                 rec.total_credits_spent += take;
                 credits_remaining = rec.credits;
+                drop(rec);
+                state
+                    .metrics
+                    .total_credits_spent
+                    .fetch_add(take, Ordering::Relaxed);
             }
         } else {
             let refund = pre_reserved - actual_cost;
@@ -264,6 +273,8 @@ pub async fn handle_rpc_post(
                 rec.credits += refund;
                 rec.total_credits_spent = rec.total_credits_spent.saturating_sub(refund);
                 credits_remaining = rec.credits;
+                drop(rec);
+                state.metrics.sub_credits_spent(refund);
             }
         }
     }
@@ -353,16 +364,24 @@ pub fn build_402_response(
 
 /// `GET /x402/pricing` and `GET /.well-known/x402.json` — full self-describing agent discovery manifest.
 pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let base = state.cfg.public_url.trim_end_matches('/');
     let sample_pr = build_rpc_payment_required(
         &state,
         "/",
-        "Holosol Solana RPC dynamic x402 v2 menu".into(),
+        "Holosol Solana + Multi-Chain EVM RPC dynamic x402 v2 menu".into(),
         1,
         None,
     );
+    let evm_endpoints: serde_json::Map<String, Value> = state
+        .evm_upstreams
+        .keys()
+        .map(|chain| (chain.clone(), json!(format!("{base}/evm/{chain}"))))
+        .collect();
     Json(json!({
         "x402Version": 2,
         "menu": pricing_menu_json(state.cfg.micro_usdc_per_credit, state.cfg.lamports_per_credit),
+        "evmEndpoints": evm_endpoints,
+        "evmMenu": holo_common::evm::evm_pricing_menu_json(state.cfg.micro_usdc_per_credit, state.cfg.lamports_per_credit),
         "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
         "dedicatedNodeMicroUsdc": state.cfg.dedicated_node_micro_usdc,
         "feePayer": state.fee_payer_pubkey,
@@ -530,10 +549,12 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
             })
         })
         .collect();
+    let evm_chains: Vec<&String> = state.evm_upstreams.keys().collect();
     Json(json!({
         "status": "ok",
         "feePayer": state.fee_payer_pubkey,
         "leaves": leaves,
+        "evmChains": evm_chains,
         "indexerUrl": state.cfg.indexer_url,
         "archiveUrl": state.cfg.archive_endpoint(),
         "tenants": state.tenants.len(),
@@ -544,16 +565,76 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
     let m = &state.metrics;
+    let http_reqs = m.total_http_requests.load(Ordering::Relaxed);
+    let cache_hits = m.total_cache_hits.load(Ordering::Relaxed);
+    let cache_hit_rate_pct = if http_reqs > 0 {
+        let pct = ((cache_hits as f64 / http_reqs as f64) * 100.0).min(100.0);
+        (pct * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let mut total_credits_remaining: u64 = 0;
+    let mut tenant_credits_spent_sum: u64 = 0;
+    for t in state.tenants.iter() {
+        total_credits_remaining = total_credits_remaining.saturating_add(t.credits);
+        tenant_credits_spent_sum = tenant_credits_spent_sum.saturating_add(t.total_credits_spent);
+    }
+    let total_credits_spent = m
+        .total_credits_spent
+        .load(Ordering::Relaxed)
+        .max(tenant_credits_spent_sum);
+
+    let dedicated_rev_micro = m.dedicated_nodes_revenue_micro_usdc.load(Ordering::Relaxed);
+    let credits_rev_micro = total_credits_spent.saturating_mul(state.cfg.micro_usdc_per_credit);
+    let implied_revenue_usd =
+        (credits_rev_micro.saturating_add(dedicated_rev_micro) as f64) / 1_000_000.0;
+
+    let mut pending_voucher_micro_usdc: u64 = 0;
+    for ch in state.voucher_channels.iter() {
+        let delta = ch.latest_cumulative.saturating_sub(ch.settled_cumulative);
+        if delta == 0 {
+            continue;
+        }
+        let micro_equiv = if ch.asset == state.cfg.usdc_mint {
+            delta
+        } else if ch.asset == holo_common::x402::NATIVE_SOL_ASSET {
+            let num = (delta as u128).saturating_mul(state.cfg.micro_usdc_per_credit as u128);
+            let den = state.cfg.lamports_per_credit.max(1) as u128;
+            (num / den).min(u64::MAX as u128) as u64
+        } else {
+            0
+        };
+        pending_voucher_micro_usdc = pending_voucher_micro_usdc.saturating_add(micro_equiv);
+    }
+
     Json(json!({
-        "httpRequests": m.total_http_requests.load(Ordering::Relaxed),
+        "httpRequests": http_reqs,
         "wsConnections": m.total_ws_connections.load(Ordering::Relaxed),
         "x402Challenges": m.total_402_challenges.load(Ordering::Relaxed),
         "x402Settlements": m.total_x402_settlements.load(Ordering::Relaxed),
-        "cacheHits": m.total_cache_hits.load(Ordering::Relaxed),
+        "cacheHits": cache_hits,
+        "cacheHitRatePct": cache_hit_rate_pct,
         "plane1Leaf": m.total_plane1_leaf.load(Ordering::Relaxed),
         "plane2Indexer": m.total_plane2_indexer.load(Ordering::Relaxed),
         "plane3Archive": m.total_plane3_archive.load(Ordering::Relaxed),
         "plane4SendTx": m.total_plane4_sendtx.load(Ordering::Relaxed),
+        "evmRequests": m.total_evm_requests.load(Ordering::Relaxed),
+        "evmCacheHits": m.total_evm_cache_hits.load(Ordering::Relaxed),
+        "totalCreditsSpent": total_credits_spent,
+        "totalCreditsRemaining": total_credits_remaining,
+        "x402UsdcMicroSettled": m.x402_usdc_micro_settled.load(Ordering::Relaxed),
+        "x402SolLamportsSettled": m.x402_sol_lamports_settled.load(Ordering::Relaxed),
+        "x402NoflowersWeiSettled": m.noflowers_wei_settled().to_string(),
+        "tipCreditsMinted": m.tip_credits_minted.load(Ordering::Relaxed),
+        "dedicatedNodesRevenueMicroUsdc": dedicated_rev_micro,
+        "impliedRevenueUsd": implied_revenue_usd,
+        "activeTenants": state.tenants.len(),
+        "dedicatedNodes": state.dedicated_nodes.len(),
+        "openVoucherChannels": state.voucher_channels.len(),
+        "pendingVoucherMicroUsdc": pending_voucher_micro_usdc,
+        "nodeHourlyBurnEur": state.cfg.node_hourly_burn_eur,
+        "startedAtUnix": m.started_at_unix.load(Ordering::Relaxed),
     }))
 }
 
@@ -593,6 +674,7 @@ pub async fn handle_admin_mint_key(
             total_credits_spent: 0,
             dedicated_leaf_http: None,
             dedicated_leaf_ws: None,
+            dedicated_evm_http: Default::default(),
             dedicated_node_id: None,
             created_at_unix: now,
         });
@@ -653,4 +735,130 @@ fn detect_sendtx_piggyback_tip(
         return Some((tr.payer, credits, tr.first_signature));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GwConfig;
+    use axum::{Router, routing::get};
+    use clap::Parser;
+    use ed25519_dalek::SigningKey;
+    use holo_common::x402::{BatchVoucher, X402_VERSION};
+    use http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn metrics_tracks_financials_and_persists_across_snapshot_reload() {
+        let snap_path = format!(
+            "/tmp/holo-gw-metrics-test-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.dev_offline_settle = true;
+        cfg.node_hourly_burn_eur = 2.567;
+        let state = AppState::new(cfg.clone());
+
+        // Seed prepaid wallet & debit 100 credits
+        let (k1, _) = state.credit_wallet("wallet_m1", 500);
+        assert_eq!(state.try_debit(&k1, 100), Ok(400));
+
+        // Settle a USDC batch-settlement voucher (50 micro-USDC = 10 credits, 2 inline spend)
+        let sk = SigningKey::from_bytes(&[21u8; 32]);
+        let payer = bs58::encode(sk.verifying_key().as_bytes()).into_string();
+        let channel = bs58::encode([9u8; 32]).into_string();
+        let mut voucher = BatchVoucher {
+            channel_pda: channel,
+            payer,
+            payee: state.cfg.pay_to_usdc.clone(),
+            asset: state.cfg.usdc_mint.clone(),
+            seq: 1,
+            cumulative_amount: 50,
+            expiry_unix: chrono::Utc::now().timestamp() + 3600,
+            signature: String::new(),
+        };
+        voucher.sign(&sk).unwrap();
+        let pr = build_rpc_payment_required(&state, "/", "test".into(), 2, None);
+        let voucher_pay = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: pr.accepts[0].clone(),
+            payload: serde_json::to_value(&voucher).unwrap(),
+            extensions: None,
+        };
+        verify_and_settle(&state, &voucher_pay, 2, None)
+            .await
+            .unwrap();
+
+        // Settle a NOFLOWERS ERC-20 payment (100e18 wei > u64::MAX!)
+        let nf_pay = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: pr.accepts[4].clone(),
+            payload: json!({
+                "txHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "payer": "0x000000000000000000000000000000000000cafe"
+            }),
+            extensions: None,
+        };
+        verify_and_settle(&state, &nf_pay, 0, None).await.unwrap();
+
+        // Simulate request/cache/tip/dedicated node revenue counters
+        state.metrics.total_http_requests.fetch_add(10, Ordering::Relaxed);
+        state.metrics.total_cache_hits.fetch_add(4, Ordering::Relaxed);
+        state.metrics.total_evm_requests.fetch_add(3, Ordering::Relaxed);
+        state.metrics.tip_credits_minted.fetch_add(750, Ordering::Relaxed);
+        state
+            .metrics
+            .dedicated_nodes_revenue_micro_usdc
+            .fetch_add(299_000_000, Ordering::Relaxed);
+        let original_started = state.metrics.started_at_unix.load(Ordering::Relaxed);
+        state.save_snapshot();
+
+        // Reload fresh AppState from persisted snapshot and query GET /metrics
+        let reloaded = AppState::new(cfg);
+        let app = Router::new()
+            .route("/metrics", get(handle_metrics))
+            .with_state(reloaded.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/metrics")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let m: Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(m["httpRequests"], 10);
+        assert_eq!(m["cacheHits"], 4);
+        assert_eq!(m["cacheHitRatePct"], 40.0);
+        assert_eq!(m["evmRequests"], 3);
+        assert_eq!(m["totalCreditsSpent"], 102); // 100 debit + 2 inline voucher spend
+        assert_eq!(m["totalCreditsRemaining"], 400 + 8 + 200_000);
+        assert_eq!(m["x402UsdcMicroSettled"], 50);
+        assert_eq!(m["x402SolLamportsSettled"], 0);
+        assert_eq!(m["x402NoflowersWeiSettled"], "100000000000000000000");
+        assert_eq!(m["tipCreditsMinted"], 750);
+        assert_eq!(m["dedicatedNodesRevenueMicroUsdc"], 299_000_000);
+        assert_eq!(m["activeTenants"], 3);
+        assert_eq!(m["dedicatedNodes"], 0);
+        assert_eq!(m["openVoucherChannels"], 1);
+        assert_eq!(m["pendingVoucherMicroUsdc"], 50);
+        assert_eq!(m["nodeHourlyBurnEur"], 2.567);
+        assert_eq!(m["startedAtUnix"], original_started);
+        // impliedRevenueUsd = (102 * 5 + 299_000_000) / 1e6 = 299.00051
+        let rev = m["impliedRevenueUsd"].as_f64().unwrap();
+        assert!((rev - 299.00051).abs() < 1e-9, "got impliedRevenueUsd={rev}");
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
 }

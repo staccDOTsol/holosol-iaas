@@ -2,6 +2,7 @@
  * @holosol/x402-solana
  *
  * Drop-in x402 v2 client for Solana JSON-RPC HTTP (`@solana/web3.js` / `@solana/kit`),
+ * multi-chain EVM JSON-RPC HTTP (`base`, `ethereum`, `arbitrum`, `hyperevm`, `elysium` via `viem` / `ethers` / `fetch`),
  * x402 WebSockets (with seamless mid-stream `x402PaymentSubmit` top-up & close-code 4402 handling),
  * off-chain `batch-settlement` Ed25519 vouchers (175-byte canonical message matching `holo-escrow`),
  * Elysium 99901 `NOFLOWERS` ERC-20 settlement, and 1-click dedicated Cherry bare-metal deployment.
@@ -21,6 +22,18 @@ export const VOUCHER_DOMAIN_PREFIX = new TextEncoder().encode("holosol-x402-vouc
 export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 export const ELYSIUM_CAIP2 = "eip155:99901";
 export const NOFLOWERS_TOKEN_ADDRESS = "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b";
+export const HOLOSOL_DEFAULT_RPC_ORIGIN = "https://rpc.holosol.xyz";
+
+export const HOLOSOL_EVM_CHAINS = [
+  "base",
+  "ethereum",
+  "arbitrum",
+  "hyperevm",
+  "elysium",
+] as const;
+
+export type HolosolEvmChain = (typeof HOLOSOL_EVM_CHAINS)[number] | (string & {});
+export type HolosolNodeChain = "solana" | HolosolEvmChain;
 
 export interface PaymentRequirements {
   scheme: string;
@@ -236,6 +249,85 @@ export function createX402Fetch(opts: X402FetchOptions): typeof fetch {
   };
 }
 
+export interface EvmX402FetchOptions extends X402FetchOptions {
+  /** Override Holosol gateway origin (defaults to `https://rpc.holosol.xyz`) */
+  baseUrl?: string;
+  /** Optional dApp identifier attached as `?app=<appId>` when not already present */
+  appId?: string;
+}
+
+/**
+ * Resolves the Holosol x402 multi-chain EVM JSON-RPC endpoint for `chain`
+ * (e.g. `base`, `ethereum`, `arbitrum`, `hyperevm`, `elysium`).
+ */
+export function getEvmRpcUrl(
+  chain: HolosolEvmChain,
+  baseUrl = HOLOSOL_DEFAULT_RPC_ORIGIN
+): string {
+  const normalized = chain.trim().toLowerCase();
+  if (!normalized) {
+    throw new Error("EVM chain name must not be empty");
+  }
+  return `${baseUrl.replace(/\/$/, "")}/evm/${encodeURIComponent(normalized)}`;
+}
+
+/**
+ * Drop-in x402 v2 `fetch` wrapper for multi-chain EVM JSON-RPC (`viem`, `ethers`, or direct `fetch`).
+ * Targets `https://rpc.holosol.xyz/evm/${chain}` (overridable via `opts.baseUrl`) using the exact
+ * same x402 v2 flow, session token caching, dynamic metering headers, and NOFLOWERS / USDC / SOL rails.
+ */
+export function createEvmX402Fetch(
+  chain: HolosolEvmChain,
+  opts: EvmX402FetchOptions
+): typeof fetch {
+  const inner = createX402Fetch(opts);
+  const targetBase = getEvmRpcUrl(chain, opts.baseUrl);
+
+  return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    let parsedInput: URL | null = null;
+    let mergedInit = init;
+
+    if (input instanceof Request) {
+      try {
+        parsedInput = new URL(input.url);
+      } catch {
+        parsedInput = null;
+      }
+      const headers = new Headers(input.headers);
+      if (init?.headers) {
+        new Headers(init.headers).forEach((v, k) => headers.set(k, v));
+      }
+      mergedInit = {
+        method: init?.method ?? input.method,
+        body: init?.body ?? input.body,
+        signal: init?.signal ?? input.signal,
+        ...init,
+        headers,
+      };
+    } else if (typeof input === "string" || input instanceof URL) {
+      const raw = input instanceof URL ? input.toString() : input.trim();
+      if (raw) {
+        try {
+          parsedInput = new URL(raw, targetBase);
+        } catch {
+          parsedInput = null;
+        }
+      }
+    }
+
+    const suffix = parsedInput?.pathname.endsWith("/health") ? "/health" : "";
+    const targetUrl = new URL(`${targetBase}${suffix}`);
+    if (parsedInput) {
+      parsedInput.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
+    }
+    if (opts.appId && !targetUrl.searchParams.has("app")) {
+      targetUrl.searchParams.set("app", opts.appId);
+    }
+
+    return inner(targetUrl.toString(), mergedInit);
+  };
+}
+
 /**
  * Helper for Elysium 99901 `NOFLOWERS` ERC-20 payment payload construction.
  */
@@ -310,6 +402,7 @@ export async function connectX402WebSocket(
 export async function deployDedicatedCherryNode(
   httpBaseUrl: string,
   req: {
+    chain?: HolosolNodeChain;
     region?: "eu_fra_1" | "us_chi_1" | string;
     plan?: string;
     networkingMode?: "public_domain" | "private_wireguard" | "hybrid";

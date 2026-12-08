@@ -5,6 +5,7 @@ members = [
     "crates/holo-gw",
     "crates/holo-indexer",
     "crates/holo-bench",
+    "crates/holo-evm-archive",
 ]
 exclude = [
     "programs/holo-escrow",

@@ -1,6 +1,7 @@
 mod browser_shim;
 mod cherry;
 mod config;
+mod evm_rpc;
 mod facilitator;
 mod grpc_auth;
 mod http_rpc;
@@ -43,6 +44,9 @@ async fn main() -> anyhow::Result<()> {
         // Unified Solana RPC HTTP (POST /) & WebSocket (GET / + GET /ws) on one single domain!
         .route("/", post(http_rpc::handle_rpc_post).get(ws_rpc::handle_ws_upgrade))
         .route("/ws", get(ws_rpc::handle_ws_upgrade))
+        // Multi-chain EVM JSON-RPC 2.0 over x402 v2 (`elysium`, `base`, `ethereum`, `hyperevm`, `arbitrum`, ...)
+        .route("/evm/{chain}", post(evm_rpc::handle_evm_rpc_post))
+        .route("/evm/{chain}/health", get(evm_rpc::handle_evm_health))
         // x402 v2 discovery, zero-SDK browser shim, session top-up, browser WS ticket, 1-click Cherry dedicated deploy
         .route("/x402.js", get(browser_shim::handle_x402_browser_script))
         .route("/.well-known/x402.json", get(http_rpc::handle_pricing))
@@ -74,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         fee_payer = %state.fee_payer_pubkey,
         public_url = %state.cfg.public_url,
         leaves = ?state.cfg.leaf_urls,
+        evm_chains = ?state.evm_upstreams.keys().collect::<Vec<_>>(),
         indexer = %state.cfg.indexer_url,
         "holo-gw Plane 0 x402 v2 gateway listening"
     );
