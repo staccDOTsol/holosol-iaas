@@ -38,7 +38,7 @@ cp target/release/holo-indexer /mnt/holosol/bin/holo-indexer
 cat > /etc/holosol/geyser.json <<'EOF'
 {
   "libpath": "/mnt/holosol/bin/libholosol_geyser.so",
-  "archive_dir": "/mnt/holosol/archive",
+  "output_dir": "/mnt/holosol/archive",
   "codec": "e8-lz4"
 }
 EOF

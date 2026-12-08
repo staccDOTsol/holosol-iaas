@@ -154,7 +154,7 @@ fi
 cat > /etc/holosol/geyser.json <<'EOF'
 {
   "libpath": "/mnt/holosol/bin/libholosol_geyser.so",
-  "archive_dir": "/mnt/archive/e8",
+  "output_dir": "/mnt/archive/e8",
   "codec": "e8-lz4"
 }
 EOF
