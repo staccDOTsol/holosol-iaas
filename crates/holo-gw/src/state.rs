@@ -1306,18 +1306,18 @@ impl AppState {
         }
     }
 
-    /// Background task: probes every Plane 1 leaf every 2s for `getHealth` + `getSlot` & drains lagging nodes (> max_slot_lag).
-    /// Also periodically flushes metrics + tenant snapshot every 30s so counters survive restarts.
+    /// Background task: probes every Plane 1 leaf every 200ms (~1 fast slot) for `getHealth` + `getSlot`
+    /// & drains lagging nodes (> max_slot_lag). Flushes metrics + tenant snapshot every 30s (150 ticks).
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
             let mut ticks: u64 = 0;
             loop {
                 self.probe_leaves_once().await;
                 ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(15) {
+                if ticks.is_multiple_of(150) {
                     self.save_snapshot();
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         });
     }

@@ -645,6 +645,7 @@ pub struct StreamHub {
     peer_outbox_rx: Mutex<Option<mpsc::Receiver<StreamEvent>>>,
     pub head_slot: AtomicU64,
     pub local_leaf_slot: AtomicU64,
+    pub local_processed_slot: AtomicU64,
     pub peer_head_slot: AtomicU64,
     pub active_grpc_streams: Arc<AtomicU64>,
     pub active_sse_streams: Arc<AtomicU64>,
@@ -667,6 +668,7 @@ impl StreamHub {
             peer_outbox_rx: Mutex::new(Some(peer_outbox_rx)),
             head_slot: AtomicU64::new(0),
             local_leaf_slot: AtomicU64::new(0),
+            local_processed_slot: AtomicU64::new(0),
             peer_head_slot: AtomicU64::new(0),
             active_grpc_streams: Arc::new(AtomicU64::new(0)),
             active_sse_streams: Arc::new(AtomicU64::new(0)),
@@ -712,6 +714,14 @@ impl StreamHub {
         } else {
             self.local_leaf_slot
                 .fetch_max(event.slot, Ordering::Relaxed);
+            if matches!(
+                &event.payload,
+                StreamEventPayload::Slot { status, .. }
+                    if matches!(status.as_str(), "processed" | "confirmed" | "finalized")
+            ) {
+                self.local_processed_slot
+                    .fetch_max(event.slot, Ordering::Relaxed);
+            }
         }
 
         let seq_assigned = {
