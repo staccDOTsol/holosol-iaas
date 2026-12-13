@@ -781,6 +781,10 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain('data-lens="dev"');
     expect(html).toContain('data-lens="agent"');
     expect(html).toContain("xyz.holosol/superrpc");
+    expect(html).toContain('property="og:title" content="Holosol: 14-Chain x402 v2 SuperRPC"');
+    expect(html).toContain('property="og:image" content="https://holosol.xyz/og.png?v=2"');
+    expect(html).toContain('name="twitter:image" content="https://holosol.xyz/og.png?v=2"');
+    expect(html).not.toContain("1,499.6");
     expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
     expect(html).not.toContain("holosol-eu-1");
     } finally {
@@ -1521,6 +1525,14 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(jRoot.discovery?.x402).toBe("https://holosol.xyz/.well-known/x402.json");
       expect(jRoot.discovery?.mcpEndpoint).toBe("https://holosol.xyz/mcp");
       expect(jRoot.pmf).toBeTruthy();
+
+      // #368: GET /og.png serves valid 1200x630 PNG > 5KB
+      const rPng = await worker.fetch(new Request("https://holosol.xyz/og.png?v=2"), TEST_ENV);
+      expect(rPng.status).toBe(200);
+      expect(rPng.headers.get("content-type")).toBe("image/png");
+      const pngBytes = new Uint8Array(await rPng.arrayBuffer());
+      expect(pngBytes.byteLength).toBeGreaterThan(5000);
+      expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
     } finally {
       globalThis.fetch = origFetch;
     }

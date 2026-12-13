@@ -1,3 +1,4 @@
+import { getOgPngBytes } from "./og-image";
 import {
   DEFAULT_PRICING_CONFIG,
   DynamicPricingSnapshot,
@@ -1453,8 +1454,9 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   const u = stats.usage;
   const pmf = stats.pmf;
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
-  const ogTitle = `Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k 100x+ Auto-Chunked x402 RPC`;
-  const ogDesc = `Live Solana+EVM x402 v2 Activity & PMF Dashboard. $${pmf.liveBurnUsdPerHr.toFixed(3)}/hr burn, Yellowstone gRPC + WSS + 100x+ limits (auto-chunked, paid per chunk: 10k gMA vs 100, 500k eth_getLogs vs 10k, 500 batch).`;
+  const ogTitle = "Holosol: 14-Chain x402 v2 SuperRPC";
+  const ogDesc =
+    "No API keys, 100x+ limits (10k gMA, 500k eth_getLogs), pay-per-call USDC/SOL via x402 v2. Live proof: ftl.holosol.xyz (37 Solana DEXs, $0 incremental).";
   const safeChainsJson = JSON.stringify(buildChainSnippets())
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
@@ -1548,14 +1550,24 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k 100x+ Auto-Chunked x402 RPC</title>
+<title>Holosol: 14-Chain x402 v2 SuperRPC</title>
 <meta name="description" content="${ogDesc}" />
 <link rel="canonical" href="https://holosol.xyz/" />
 <link rel="icon" type="image/svg+xml" href="/og.svg" />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://holosol.xyz/" />
+<meta property="og:site_name" content="Holosol" />
 <meta property="og:title" content="${ogTitle}" />
 <meta property="og:description" content="${ogDesc}" />
-<meta property="og:image" content="https://holosol.xyz/og.svg" />
+<meta property="og:image" content="https://holosol.xyz/og.png?v=2" />
+<meta property="og:image:type" content="image/png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="Holosol: 14-Chain x402 v2 SuperRPC" />
 <meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="${ogTitle}" />
+<meta name="twitter:description" content="${ogDesc}" />
+<meta name="twitter:image" content="https://holosol.xyz/og.png?v=2" />
 <style>
   :root { --bg:#05070b; --card:#0d1119; --line:#1d2536; --fg:#edf2fc; --mut:#7f8da6; --acc:#52ffa8; --cyan:#22d3ee; --warn:#ffd166; --bad:#ff6b6b; }
   * { box-sizing:border-box; }
@@ -2442,6 +2454,18 @@ async function routeRequest(
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
         "cache-control": "no-store, max-age=0",
+      },
+    });
+  }
+
+  if (url.pathname === "/og.png") {
+    const bytes = getOgPngBytes();
+    return new Response(bytes, {
+      headers: {
+        "content-type": "image/png",
+        "content-length": String(bytes.byteLength),
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=3600",
       },
     });
   }
