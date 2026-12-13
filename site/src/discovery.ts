@@ -536,7 +536,7 @@ export function buildOpenApiSpec() {
       ...concreteEvmPaths,
       "/evm/{chain}": {
         post: {
-          summary: "13-Chain EVM JSON-RPC 2.0 with 500k auto-split eth_getLogs (x402 v2)",
+          summary: "Query 13-Chain EVM JSON-RPC 2.0 (x402 v2)",
           "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, freeMethods: ["eth_chainId"], chains: evmSlugs },
           parameters: [
@@ -559,7 +559,7 @@ export function buildOpenApiSpec() {
       },
       "/ws": {
         get: {
-          summary: "Solana Mainnet WebSockets (wss://rpc.holosol.xyz/ws)",
+          summary: "Stream Solana Mainnet WebSockets over x402 v2",
           "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
           responses: {
@@ -570,7 +570,7 @@ export function buildOpenApiSpec() {
       },
       "/grpc": {
         post: {
-          summary: "Yellowstone / LaserStream HTTP/2 gRPC (https://grpc.holosol.xyz:443)",
+          summary: "Stream Yellowstone LaserStream gRPC over x402 v2",
           "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
           responses: {
@@ -581,42 +581,42 @@ export function buildOpenApiSpec() {
       },
       "/snapshots/latest.json": {
         get: {
-          summary: "10 Gbps Solana Compact Snapshot Manifest (https://lt1.holosol.xyz/snapshots/latest.json)",
+          summary: "Fetch 10G Solana Compact Snapshot Manifest",
           security: [],
           "x-x402": { paid: false, snapshotDownloadPaid: true },
           responses: { "200": { description: "Snapshot manifest JSON" } },
         },
       },
       "/.well-known/x402.json": {
-        get: { summary: "x402 v2 payment discovery manifest & live pricing (alias: /.well-known/x402)", security: [], responses: { "200": { description: "JSON manifest" } } },
+        get: { summary: "Fetch x402 v2 Payment Discovery Manifest", security: [], responses: { "200": { description: "JSON manifest" } } },
       },
       "/.well-known/agent-card.json": {
-        get: { summary: "A2A Agent Card advertising all 14 chains (alias: /.well-known/agent.json)", security: [], responses: { "200": { description: "Agent Card JSON" } } },
+        get: { summary: "Fetch 14-Chain A2A Agent Card Manifest", security: [], responses: { "200": { description: "Agent Card JSON" } } },
       },
       "/.well-known/mcp.json": {
-        get: { summary: "MCP server manifest", security: [], responses: { "200": { description: "MCP Manifest JSON" } } },
+        get: { summary: "Fetch Holosol Well-Known MCP Manifest", security: [], responses: { "200": { description: "MCP Manifest JSON" } } },
       },
       "/x402/pricing": {
-        get: { summary: "Live dynamic break-even pricing & per-method fee table", security: [], responses: { "200": { description: "Pricing JSON" } } },
+        get: { summary: "Fetch Live Dynamic Break-Even RPC Pricing", security: [], responses: { "200": { description: "Pricing JSON" } } },
       },
       "/api/fleet-stats": {
-        get: { summary: "Live rolling /hr fleet telemetry, PMF split, funnel, and on-chain treasury floor", security: [], responses: { "200": { description: "Fleet stats JSON" } } },
+        get: { summary: "Fetch Live Fleet Telemetry and PMF Metrics", security: [], responses: { "200": { description: "Fleet stats JSON" } } },
       },
       "/api/funnel": {
-        get: { summary: "Real-time x402 conversion funnel & structured drop-off telemetry", security: [], responses: { "200": { description: "Funnel telemetry JSON" } } },
+        get: { summary: "Fetch Live x402 Conversion Funnel Telemetry", security: [], responses: { "200": { description: "Funnel telemetry JSON" } } },
       },
       "/mcp": {
         get: { summary: "Fetch Holosol MCP Server Manifest", security: [], responses: { "200": { description: "MCP Manifest JSON" } } },
         post: { summary: "Execute Holosol MCP JSON-RPC 2.0 Tool", security: [], responses: { "200": { description: "MCP JSON-RPC result" } } },
       },
       "/llms.txt": {
-        get: { summary: "Concise LLM/agent discovery guide", security: [], responses: { "200": { description: "Markdown text" } } },
+        get: { summary: "Fetch Concise LLM and Agent Discovery Guide", security: [], responses: { "200": { description: "Markdown text" } } },
       },
       "/llms-full.txt": {
-        get: { summary: "Full 14-chain LLM/agent integration guide", security: [], responses: { "200": { description: "Markdown text" } } },
+        get: { summary: "Fetch Full 14-Chain Agent Integration Guide", security: [], responses: { "200": { description: "Markdown text" } } },
       },
       "/health": {
-        get: { summary: "Gateway health & live Solana slot probe", security: [], responses: { "200": { description: "Health JSON" } } },
+        get: { summary: "Check Gateway Health and Live Solana Slot", security: [], responses: { "200": { description: "Health JSON" } } },
       },
     },
   };
