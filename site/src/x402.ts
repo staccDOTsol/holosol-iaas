@@ -121,7 +121,7 @@ export const UNCAPPED_METHODS_DISCOVERY = {
 
 export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   ethereum: "https://ethereum-rpc.publicnode.com",
-  base: "https://base-rpc.publicnode.com",
+  base: "https://base.drpc.org",
   arbitrum: "https://arb1.arbitrum.io/rpc",
   optimism: "https://mainnet.optimism.io",
   polygon: "https://1rpc.io/matic",
@@ -137,13 +137,13 @@ export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
 };
 
 export const EVM_FALLBACK_UPSTREAMS: Record<string, string[]> = {
-  ethereum: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.llamarpc.com"],
-  base: ["https://base-rpc.publicnode.com", "https://1rpc.io/base", "https://mainnet.base.org"],
-  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum-one-rpc.publicnode.com", "https://1rpc.io/arb"],
-  optimism: ["https://mainnet.optimism.io", "https://optimism-rpc.publicnode.com", "https://1rpc.io/op"],
+  ethereum: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"],
+  base: ["https://base.drpc.org", "https://1rpc.io/base", "https://base.llamarpc.com", "https://base-rpc.publicnode.com", "https://mainnet.base.org"],
+  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://1rpc.io/arb"],
+  optimism: ["https://mainnet.optimism.io", "https://optimism.drpc.org", "https://1rpc.io/op"],
   polygon: ["https://1rpc.io/matic", "https://polygon.drpc.org", "https://polygon-rpc.com", "https://polygon-bor-rpc.publicnode.com"],
-  avalanche: ["https://api.avax.network/ext/bc/C/rpc", "https://avalanche-c-chain-rpc.publicnode.com"],
-  bnb: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
+  avalanche: ["https://api.avax.network/ext/bc/C/rpc", "https://avalanche.drpc.org"],
+  bnb: ["https://bsc-rpc.publicnode.com", "https://bsc.drpc.org", "https://bsc-dataseed.binance.org"],
 };
 
 export const EVM_CHAIN_IDS_HEX: Record<string, string> = {
@@ -4549,7 +4549,7 @@ export async function handleRpcPost(
       const requiredAmount = isSolanaUsdcExact
         ? BigInt(
             pinnedNode?.name === "Dexter"
-              ? Math.max(635, quote.usdcMicroAmount)
+              ? Math.max(1000, quote.usdcMicroAmount)
               : quote.usdcMicroAmount
           )
         : BigInt(matched.amount);

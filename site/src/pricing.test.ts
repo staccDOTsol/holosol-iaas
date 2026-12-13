@@ -999,11 +999,11 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       );
       expect(rLow.status).toBe(402);
 
-      // Dexter with 635 micro-USDC succeeds and routes strictly to Dexter even if cursor is on PayAI
+      // Dexter with 1000 micro-USDC succeeds and routes strictly to Dexter even if cursor is on PayAI (#465 floor)
       rt.facilitators.rotationCursor = 0;
       const dexterOk = {
         ...dexterLow,
-        accepted: { ...dexterLow.accepted, amount: "635" },
+        accepted: { ...dexterLow.accepted, amount: "1000" },
       };
       const rOk = await handleRpcPost(
         new Request("https://holosol.xyz/rpc", {

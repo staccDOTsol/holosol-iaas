@@ -482,7 +482,15 @@ export function buildMultiChainAccepts(opts: {
   nowMs?: number;
 }): MultiChainAcceptEntry[] {
   const nowMs = opts.nowMs ?? Date.now();
-  const solFacs = pickHealthyFacilitators(opts.pool, SOLANA_MAINNET_CAIP2, "exact", nowMs);
+  const solFacs = pickHealthyFacilitators(opts.pool, SOLANA_MAINNET_CAIP2, "exact", nowMs).filter((f) => {
+    if (f.name === "Dexter") {
+      const solKind = f.kinds.find((k) => k.network === SOLANA_MAINNET_CAIP2 && k.scheme === "exact");
+      const liveFloor = Number(solKind?.extra?.minPaymentAmountAtomic ?? 1000);
+      const minAtomic = Math.max(1000, Number.isFinite(liveFloor) ? liveFloor : 1000);
+      if (opts.usdcMicroAmount < minAtomic) return false;
+    }
+    return true;
+  });
   const verifiedSolFacs = solFacs.filter(
     (f) => VERIFIED_SOLANA_FACILITATOR_NAMES.has(f.name) && Boolean(f.solanaFeePayer)
   );
@@ -865,7 +873,18 @@ export async function verifyWithFacilitatorPool(
     // Solana exact transactions are signed with a specific facilitator's feePayer keypair.
     candidates = [pinnedNode];
   } else {
-    const healthy = pickHealthyFacilitators(pool, network, scheme, nowMs);
+    const reqAmt = (() => {
+      try {
+        return BigInt(String(paymentRequirements.amount ?? "0"));
+      } catch {
+        return 0n;
+      }
+    })();
+    const healthy = pickHealthyFacilitators(pool, network, scheme, nowMs).filter((n) => {
+      if (n.name === "Dexter" && network === SOLANA_MAINNET_CAIP2 && reqAmt < 1000n) return false;
+      if (n.name === "Dexter" && network === "eip155:143" && reqAmt < 2200n) return false;
+      return true;
+    });
     candidates = pinnedNode
       ? [pinnedNode, ...healthy.filter((n) => n.url !== pinnedNode.url)]
       : healthy;
