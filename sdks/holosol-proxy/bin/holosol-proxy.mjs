@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * holosol-proxy — Zero-dependency local HTTP JSON-RPC x402 v2 bridge for Holosol SuperRPC.
+ * holosol-proxy: Zero-dependency local HTTP JSON-RPC x402 v2 bridge for Holosol SuperRPC.
  *
  * Examples:
- *   curl -fsSL https://holosol.xyz/proxy.mjs | node
- *   curl -fsSL https://holosol.xyz/proxy.mjs | node -- --session hs_...
+ *   curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
+ *   curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module - --session hs_...
  *   node ./bin/holosol-proxy.mjs --simulate-only
  *   node ./bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai
  */
@@ -18,7 +18,7 @@ import {
 } from "../lib/x402.mjs";
 
 function printHelp() {
-  console.log(`holosol-proxy — local x402 v2 JSON-RPC bridge for Holosol SuperRPC
+  console.log(`holosol-proxy: local x402 v2 JSON-RPC bridge for Holosol SuperRPC
 
 Usage:
   holosol-proxy [options]

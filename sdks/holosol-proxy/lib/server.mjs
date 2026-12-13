@@ -102,6 +102,10 @@ export function createHolosolProxyServers(opts = {}) {
       if (req.headers["authorization"]) forwardHeaders["authorization"] = req.headers["authorization"];
       if (req.headers["x-holosol-session"]) forwardHeaders["x-holosol-session"] = req.headers["x-holosol-session"];
       if (req.headers["x-api-key"]) forwardHeaders["x-api-key"] = req.headers["x-api-key"];
+      if (req.headers["x-holosol-force-402"]) forwardHeaders["x-holosol-force-402"] = req.headers["x-holosol-force-402"];
+      if (req.headers["x-holosol-trial"]) forwardHeaders["x-holosol-trial"] = req.headers["x-holosol-trial"];
+      if (req.headers["payment-signature"]) forwardHeaders["payment-signature"] = req.headers["payment-signature"];
+      if (req.headers["user-agent"]) forwardHeaders["user-agent"] = req.headers["user-agent"];
 
       const upstreamResp = await client.fetch(upstreamUrl, {
         method: "POST",
@@ -118,6 +122,8 @@ export function createHolosolProxyServers(opts = {}) {
       for (const passthrough of [
         "x-holosol-credits-charged",
         "x-holosol-credits-required",
+        "x-holosol-credits-remaining",
+        "x-holosol-trial-remaining",
         "x-holosol-fee-usd",
         "x-holosol-cache",
         "x-holosol-plane",

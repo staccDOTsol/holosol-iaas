@@ -148,17 +148,18 @@ test("createHolosolFetch + Solana ConnectionOptions + KitTransport + ViemTranspo
   assert.ok(!redactSecrets("Bearer hk_test_secret_123456").includes("hk_test_secret_123456"));
 });
 
-test("LIVE E2E sdks/js against https://holosol.xyz (getHealth, viem Base & Robinhood eth_chainId, simulateOnly 402)", async () => {
+test("LIVE E2E sdks/js against https://holosol.xyz (getVersion, viem Base & Robinhood eth_chainId, simulateOnly 402)", async () => {
   const hFetch = createHolosolFetch({ simulateOnly: true });
 
-  // Free Solana getHealth
+  // Free Solana getVersion (0-credit probe)
   const solRes = await hFetch(HOLOSOL_RPC_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getVersion" }),
   });
   assert.equal(solRes.status, 200);
-  assert.equal((await solRes.json()).result, "ok");
+  const solJson = await solRes.json();
+  assert.equal(typeof solJson.result?.["solana-core"], "string");
 
   // viem transport live free eth_chainId on Base + Robinhood
   const baseClient = createHolosolViemTransport("base")();

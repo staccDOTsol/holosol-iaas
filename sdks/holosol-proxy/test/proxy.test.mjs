@@ -160,10 +160,13 @@ test("402 header parsing, PayAI/Kobaru/Ultravioleta pinning, SPL Memo policy, an
 });
 
 test("secret redactor strips session tokens, bearer tokens, api keys, and base58 secrets", () => {
-  const dirty = "Authorization: Bearer hk_live_secret_token_99999 X-Holosol-Session: hk_sess_1234567890 api-key=superSecretKey123";
+  const dirty =
+    "Authorization: Bearer hk_live_secret_token_99999 X-Holosol-Session: hk_sess_1234567890 https://holosol.xyz/s/hs_live_session_9876543210/evm/base hs_bare_token_11223344 api-key=superSecretKey123";
   const clean = redactSecrets(dirty);
   assert.ok(!clean.includes("hk_live_secret_token_99999"));
   assert.ok(!clean.includes("hk_sess_1234567890"));
+  assert.ok(!clean.includes("hs_live_session_9876543210"));
+  assert.ok(!clean.includes("hs_bare_token_11223344"));
   assert.ok(!clean.includes("superSecretKey123"));
 });
 
@@ -266,7 +269,7 @@ test("holosol-proxy end-to-end 402 -> sign -> cache X-Holosol-Session -> reuse o
   }
 });
 
-test("LIVE E2E against https://holosol.xyz: getHealth, all 13 EVM eth_chainId, and --simulate-only 402 quote", async () => {
+test("LIVE E2E against https://holosol.xyz: getVersion, all 13 EVM eth_chainId, and --simulate-only 402 quote", async () => {
   const quotes = [];
   const proxy = createHolosolProxyServers({
     solanaPort: 0,
@@ -278,15 +281,15 @@ test("LIVE E2E against https://holosol.xyz: getHealth, all 13 EVM eth_chainId, a
   const info = await proxy.start();
 
   try {
-    // 1. Free Solana getHealth via local proxy
-    const healthRes = await fetch(info.solanaUrl, {
+    // 1. Free Solana getVersion via local proxy (0-credit probe, immune to upstream Helius health hiccups)
+    const verRes = await fetch(info.solanaUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getVersion" }),
     });
-    assert.equal(healthRes.status, 200);
-    const healthJson = await healthRes.json();
-    assert.equal(healthJson.result, "ok");
+    assert.equal(verRes.status, 200);
+    const verJson = await verRes.json();
+    assert.equal(typeof verJson.result?.["solana-core"], "string");
 
     // 2. Free eth_chainId across ALL 13 EVM chains + /4663 alias via local proxy
     const entries = Object.values(HOLOSOL_EVM_CHAINS);

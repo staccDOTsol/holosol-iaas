@@ -142,10 +142,14 @@ class HolosolPythonSdkTests(unittest.TestCase):
         asyncio.run(_run_async())
 
     def test_live_free_probes_on_holosol(self):
+        self.assertNotIn(
+            "hs_secret_token_999999",
+            hx.redact_secrets("https://holosol.xyz/s/hs_secret_token_999999/evm/base"),
+        )
         sess = hx.create_holosol_requests_session(simulate_only=True)
-        r_sol = sess.post(hx.HOLOSOL_RPC_URL, json={"jsonrpc": "2.0", "id": 1, "method": "getHealth"}, timeout=10)
+        r_sol = sess.post(hx.HOLOSOL_RPC_URL, json={"jsonrpc": "2.0", "id": 1, "method": "getVersion"}, timeout=10)
         self.assertEqual(r_sol.status_code, 200)
-        self.assertEqual(r_sol.json()["result"], "ok")
+        self.assertIsInstance(r_sol.json()["result"]["solana-core"], str)
 
         r_evm = sess.post(
             hx.get_holosol_evm_url("base"),

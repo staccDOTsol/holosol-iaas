@@ -2,6 +2,17 @@
 
 Zero-dependency drop-in x402 v2 SuperRPC wrappers for `@solana/web3.js`, `@solana/kit`, `viem`, `ethers` v6, and stock `fetch()`.
 
+## Install / Use Locally
+
+This package lives in [`staccDOTsol/holosol-iaas`](https://github.com/staccDOTsol/holosol-iaas) (`sdks/js`) and has zero runtime dependencies:
+
+```bash
+git clone https://github.com/staccDOTsol/holosol-iaas.git
+npm install ./holosol-iaas/sdks/js
+# Or download the hosted zero-dep fetch drop-in directly (Node 20+ / Bun):
+curl -fsSL https://holosol.xyz/fetch.mjs -o holosol-fetch.mjs
+```
+
 ## 1-Line Drop-In Examples
 
 ### `@solana/web3.js`
@@ -44,3 +55,8 @@ const req = new FetchRequest(getHolosolEvmUrl("robinhood"));
 req.getUrlFunc = createHolosolEthersGetUrl({ keypairPath: "~/.config/solana/id.json" });
 const provider = new JsonRpcProvider(req);
 ```
+
+## Live Verification: Pulse & HX402
+
+- **Live Telemetry**: [https://holosol.xyz/pulse](https://holosol.xyz/pulse)
+- **HX402 Verification**: `CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D` (`GET https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D`)

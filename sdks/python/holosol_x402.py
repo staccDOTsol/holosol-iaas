@@ -92,7 +92,8 @@ HOLOSOL_FACILITATORS: Dict[str, Dict[str, Any]] = {
 }
 
 _SECRET_PATTERNS = [
-    (re.compile(r"\b(?:hk|wst)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED_SESSION]"),
+    (re.compile(r"/s/(?:hs|hk|wst|holo)_[A-Za-z0-9_-]{8,}"), "/s/[REDACTED_SESSION]"),
+    (re.compile(r"\b(?:hs|hk|wst|holo)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED_SESSION]"),
     (re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE), "Bearer [REDACTED]"),
     (re.compile(r"(api[-_]?key=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(x-holosol-session:\s*)[^\r\n]+", re.IGNORECASE), r"\1[REDACTED]"),

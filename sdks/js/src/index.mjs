@@ -134,7 +134,8 @@ export function decodeBase64Json(b64) {
 
 export function redactSecrets(input) {
   return String(input ?? "")
-    .replace(/\b(?:hk|wst)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SESSION]")
+    .replace(/\/s\/(?:hs|hk|wst|holo)_[A-Za-z0-9_-]{8,}/g, "/s/[REDACTED_SESSION]")
+    .replace(/\b(?:hs|hk|wst|holo)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SESSION]")
     .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, "Bearer [REDACTED]")
     .replace(/(api[-_]?key=)[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/(x-holosol-session:\s*)[^\r\n]+/gi, "$1[REDACTED]")
