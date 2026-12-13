@@ -674,12 +674,7 @@ export function buildOpenApiSpec() {
         get: { summary: "Fetch Arena Kelly Allocator Endpoint Metadata", security: [], responses: { "200": { description: "Endpoint metadata JSON" } } },
         post: {
           summary: "Execute Multi-Product Kelly Capital Allocation",
-          "x-payment-info": {
-            protocols: ["x402"],
-            pricingMode: "dynamic",
-            estimatedUsd: 0.0001,
-            currency: "USDC",
-          },
+          "x-payment-info": dynamicPaymentInfo,
           requestBody: {
             required: true,
             content: {

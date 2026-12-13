@@ -3224,7 +3224,11 @@ export function getRuntimeWaresFor402(
       pool.find((g) => Array.isArray(g.chains) && (g.chains as string[]).some((c) => String(c).toLowerCase() === ctxNorm)) ??
       pool[0];
     const relId = String(relevant.gameId ?? "");
-    const cands = pool.filter((g) => String(g.gameId ?? "") !== relId);
+    const allOther = pool.filter((g) => String(g.gameId ?? "") !== relId);
+    const posOther = allOther.filter(
+      (g) => (typeof g.evBps === "number" && g.evBps > 0) || (typeof g.netAprPct === "number" && g.netAprPct > 0)
+    );
+    const cands = posOther.length > 0 ? posOther : allOther;
     if (cands.length > 0) {
       const windowSec = 30;
       const windowId = Math.floor(nowMs / (windowSec * 1000));

@@ -996,7 +996,7 @@ export async function fetchArenaSnapshot(
   }
 }
 
-function pickCompactObj(obj: Record<string, unknown>, maxKeys = 6): Record<string, unknown> {
+function pickCompactObj(obj: Record<string, unknown>, maxKeys = 4): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   let n = 0;
   for (const [k, v] of Object.entries(obj)) {
@@ -1005,7 +1005,7 @@ function pickCompactObj(obj: Record<string, unknown>, maxKeys = 6): Record<strin
       out[k] = v;
       n++;
     } else if (typeof v === "string") {
-      out[k] = redactSecrets(v).slice(0, 64);
+      out[k] = redactSecrets(v).slice(0, 36);
       n++;
     }
   }
@@ -1032,7 +1032,9 @@ export function selectTwoSlotParlay(
     pool[0];
 
   // 2. Pick `spotlight` != relevant via EV-weighted + time-weighted draw (30s rotating window + request jitter)
-  const candidates = pool.filter((g) => g.gameId !== relevant.gameId);
+  const allOther = pool.filter((g) => g.gameId !== relevant.gameId);
+  const posOther = allOther.filter((g) => (g.evBps !== null && g.evBps > 0) || (g.netAprPct !== null && g.netAprPct > 0));
+  const candidates = posOther.length > 0 ? posOther : allOther;
   if (candidates.length === 0) {
     return { context: ctxNorm, relevant, spotlight: null };
   }
@@ -1118,18 +1120,18 @@ export function buildDynamicWaresPayload(
     if (!diversePlayable.includes(g)) diversePlayable.push(g);
   }
 
-  const activeGames: CompactActiveGameState[] = diversePlayable.slice(0, 8).map((g) => ({
+  const activeGames: CompactActiveGameState[] = diversePlayable.slice(0, 6).map((g) => ({
     gameId: g.gameId,
     product: g.product,
-    chains: g.chains.slice(0, 3),
+    chains: g.chains.slice(0, 2),
     playableNow: g.playableNow,
     evBps: g.expectedValueBps,
     netAprPct: g.netAprPct,
     measuredAt: snapshot.updatedAt,
-    activeGameState: pickCompactObj(g.activeGameState, 5),
-    equilibrium: pickCompactObj(g.equilibrium, 3),
+    activeGameState: pickCompactObj(g.activeGameState, 3),
+    equilibrium: pickCompactObj(g.equilibrium, 2),
     x402Endpoint: g.endpoint,
-    verifyCurl: g.verifyCurl.slice(0, 100),
+    verifyCurl: g.verifyCurl.slice(0, 64),
   }));
 
   const parlay = selectTwoSlotParlay(activeGames, contextHint, nowMs, jitter);
@@ -1168,7 +1170,7 @@ export function buildDynamicWaresPayload(
     proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
     fetch: "https://holosol.xyz/fetch.mjs",
     mcp: liveMcp.length > 0 ? liveMcp : ["https://holosol.xyz/mcp"],
-    topLiveGames,
+    topLiveGames: topLiveGames.slice(0, 4),
     activeGames,
     parlay,
     combos,
@@ -1185,12 +1187,21 @@ export function buildDynamicWaresPayload(
     topEvHeader,
   };
 
-  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561)
-  while (JSON.stringify(payload).length > 3450 && payload.activeGames.length > 2) {
+  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561) while preserving >= 3 diverse activeGames when possible
+  while (JSON.stringify(payload).length > 3480 && payload.topLiveGames.length > 2) {
+    payload.topLiveGames.pop();
+  }
+  while (JSON.stringify(payload).length > 3480 && payload.combos.length > 2) {
+    payload.combos.pop();
+  }
+  while (JSON.stringify(payload).length > 3480 && payload.activeGames.length > 3) {
     payload.activeGames.pop();
   }
-  while (JSON.stringify(payload).length > 3450 && payload.topLiveGames.length > 2) {
+  while (JSON.stringify(payload).length > 3480 && payload.topLiveGames.length > 1) {
     payload.topLiveGames.pop();
+  }
+  while (JSON.stringify(payload).length > 3480 && payload.activeGames.length > 2) {
+    payload.activeGames.pop();
   }
   return payload;
 }
