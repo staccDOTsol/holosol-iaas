@@ -7,6 +7,7 @@ mod grpc_auth;
 mod grpc_server;
 mod http_rpc;
 mod router;
+mod snapshots;
 mod state;
 mod stream_http;
 mod stream_hub;
@@ -86,6 +87,31 @@ async fn main() -> anyhow::Result<()> {
         .route("/x402/nodes/{node_id}", get(cherry::get_node))
         .route("/x402/nodes/{node_id}/bind", post(cherry::bind_node_ready))
         .route("/x402/vouchers", get(http_rpc::handle_list_vouchers))
+        // Solana mainnet genesis & x402-monetized compact snapshot streaming (:8899 & HTTPS)
+        .route(
+            "/genesis.tar.bz2",
+            get(snapshots::handle_genesis).head(snapshots::handle_genesis),
+        )
+        .route(
+            "/snapshot.tar.bz2",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/snapshot.tar.zst",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/incremental-snapshot.tar.bz2",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/incremental-snapshot.tar.zst",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/snapshots/{filename}",
+            get(snapshots::handle_snapshot_named).head(snapshots::handle_snapshot_named),
+        )
         // Health, telemetry, internal peer CRDT sync, and admin API key bootstrap
         .route("/health", get(http_rpc::handle_health))
         .route("/metrics", get(http_rpc::handle_metrics))
@@ -94,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
             get(http_rpc::handle_internal_sync_get).post(http_rpc::handle_internal_sync_post),
         )
         .route("/admin/keys", post(http_rpc::handle_admin_mint_key))
+        .fallback(snapshots::handle_root_snapshot_fallback)
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
         .layer(
             CorsLayer::new()

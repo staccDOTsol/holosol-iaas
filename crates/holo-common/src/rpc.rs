@@ -105,7 +105,17 @@ pub fn classify_method(method: &str) -> TargetPlane {
         | "getLargestAccounts"
         | "getSupply"
         | "getAsset"
+        | "getAssetBatch"
         | "getAssetsByOwner"
+        | "getAssetsByGroup"
+        | "getAssetsByCreator"
+        | "getAssetsByAuthority"
+        | "getAssetProof"
+        | "getAssetProofBatch"
+        | "getSignaturesForAsset"
+        | "getNftEditions"
+        | "getTokenAccounts"
+        | "getPriorityFeeEstimate"
         | "searchAssets" => TargetPlane::Indexer,
 
         // Plane 1 by default; gateway falls back to Plane 3 (E8 Archive) / Plane 2 (Indexer)

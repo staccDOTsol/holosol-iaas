@@ -168,6 +168,30 @@ pub struct GwConfig {
     /// Max slots retained in the hot in-RAM stream replay ring (bounded for 64 GiB Agave co-residency)
     #[arg(long, env = "HOLO_STREAM_RING_SLOTS", default_value_t = crate::stream_hub::RAM_RING_CAPACITY_SLOTS)]
     pub stream_ring_slots: usize,
+
+    /// Optional internal fleet bypass token (serves local-Agave-first RPC & snapshots with X-Holosol-Caller: stacc-fleet)
+    #[arg(long, env = "HOLO_FLEET_TOKEN")]
+    pub fleet_token: Option<String>,
+
+    /// Local directory holding compact Solana mainnet snapshot archives (`snapshot-*.tar.zst`)
+    #[arg(long, env = "HOLO_SNAPSHOTS_DIR", default_value = "/mnt/ledger/snapshots")]
+    pub snapshots_dir: String,
+
+    /// Local path to Solana mainnet `genesis.tar.bz2`
+    #[arg(long, env = "HOLO_GENESIS_PATH", default_value = "/mnt/ledger/ledger/genesis.tar.bz2")]
+    pub genesis_path: String,
+
+    /// Optional 302 redirect target for `/genesis.tar.bz2` on gateway-only nodes without a local ledger
+    #[arg(long, env = "HOLO_GENESIS_FALLBACK_URL")]
+    pub genesis_fallback_url: Option<String>,
+
+    /// Credits charged per full mainnet snapshot download (default: 200 cr = $0.01 @ 50 micro-USDC/cr)
+    #[arg(long, env = "HOLO_SNAPSHOT_FULL_CREDITS", default_value_t = 200)]
+    pub snapshot_full_credits: u64,
+
+    /// Credits charged per incremental mainnet snapshot download (default: 20 cr = $0.001 @ 50 micro-USDC/cr)
+    #[arg(long, env = "HOLO_SNAPSHOT_INC_CREDITS", default_value_t = 20)]
+    pub snapshot_inc_credits: u64,
 }
 
 impl GwConfig {

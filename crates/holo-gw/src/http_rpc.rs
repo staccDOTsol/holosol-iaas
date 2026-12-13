@@ -75,6 +75,47 @@ pub fn extract_api_key(headers: &HeaderMap, query: &RpcQuery) -> Option<String> 
     None
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Constant-time check for internal fleet token bypass (routes straight through local-Agave-first router).
+pub fn is_fleet_authorized(state: &AppState, headers: &HeaderMap, query: &RpcQuery) -> bool {
+    let Some(ref expected) = state.cfg.fleet_token else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let exp_bytes = expected.as_bytes();
+    if let Some(hdr) = headers
+        .get("x-holosol-fleet-token")
+        .and_then(|v| v.to_str().ok())
+        && ct_eq(hdr.trim().as_bytes(), exp_bytes)
+    {
+        return true;
+    }
+    if let Some(k) = extract_api_key(headers, query)
+        && ct_eq(k.as_bytes(), exp_bytes)
+    {
+        return true;
+    }
+    if let Some(tok) = headers.get("x-token").and_then(|v| v.to_str().ok())
+        && ct_eq(tok.trim().as_bytes(), exp_bytes)
+    {
+        return true;
+    }
+    false
+}
+
 /// Main Solana JSON-RPC 2.0 HTTP entrypoint (`POST /`) with x402 v2 + dynamic per-call cost metering.
 pub async fn handle_rpc_post(
     State(state): State<Arc<AppState>>,
@@ -130,6 +171,30 @@ pub async fn handle_rpc_post(
 
     let admission_floor = admission_floor_credits(&payload);
     let methods_summary = payload.summary_methods();
+
+    // Fast path: internal fleet token bypasses x402 billing while using local-Agave-first Plane 1..4 routing
+    if is_fleet_authorized(&state, &headers, &query) {
+        let t0 = Instant::now();
+        let routed = dispatch_rpc_payload(&state, &payload, None).await;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let mut resp = Response::new(axum::body::Body::from(routed.body));
+        *resp.status_mut() = StatusCode::OK;
+        let hdrs = resp.headers_mut();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        hdrs.insert("x-holosol-caller", HeaderValue::from_static("stacc-fleet"));
+        hdrs.insert(
+            "x-holosol-plane",
+            HeaderValue::from_static(routed.plane_label),
+        );
+        hdrs.insert(
+            "x-holosol-leaf",
+            HeaderValue::from_static(routed.leaf_origin),
+        );
+        if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
+            hdrs.insert("x-holosol-exec-us", v);
+        }
+        return resp;
+    }
 
     // Step 1: Identify caller via API key, Bearer token, or `SIGN-IN-WITH-X`
     let mut active_key = extract_api_key(&headers, &query);
@@ -336,6 +401,10 @@ pub async fn handle_rpc_post(
     hdrs.insert(
         "x-holosol-plane",
         HeaderValue::from_static(routed.plane_label),
+    );
+    hdrs.insert(
+        "x-holosol-leaf",
+        HeaderValue::from_static(routed.leaf_origin),
     );
     if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
         hdrs.insert("x-holosol-exec-us", v);
@@ -1407,6 +1476,123 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[tokio::test]
+    async fn fleet_auth_routes_reads_to_local_leaf_first_and_das_or_errors_to_indexer() {
+        use axum::routing::post;
+        use std::sync::atomic::AtomicU64;
+
+        let leaf_hits = Arc::new(AtomicU64::new(0));
+        let idx_hits = Arc::new(AtomicU64::new(0));
+
+        let lh = leaf_hits.clone();
+        let leaf_app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<holo_common::rpc::JsonRpcRequest>| {
+                let lh = lh.clone();
+                async move {
+                    lh.fetch_add(1, Ordering::SeqCst);
+                    if req.method == "getUnsupportedLocal" {
+                        Json(json!({"jsonrpc":"2.0","id":req.id,"error":{"code":-32601,"message":"method not found"}}))
+                    } else {
+                        Json(json!({"jsonrpc":"2.0","id":req.id,"result":481_050_000u64}))
+                    }
+                }
+            }),
+        );
+        let leaf_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leaf_url = format!("http://{}", leaf_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(leaf_l, leaf_app).await;
+        });
+
+        let ih = idx_hits.clone();
+        let idx_app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<holo_common::rpc::JsonRpcRequest>| {
+                let ih = ih.clone();
+                async move {
+                    ih.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"jsonrpc":"2.0","id":req.id,"result":{"source":"indexer","method":req.method}}))
+                }
+            }),
+        );
+        let idx_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idx_url = format!("http://{}", idx_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(idx_l, idx_app).await;
+        });
+
+        let snap_path = format!("/tmp/holo-gw-leaf-first-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.leaf_urls = vec![leaf_url];
+        cfg.indexer_url = idx_url;
+        cfg.fleet_token = Some("fleet-tok-123".into());
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/", post(handle_rpc_post))
+            .with_state(state);
+
+        // 1. Standard getSlot hits local leaf first (0 indexer hits)
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-123")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get("x-holosol-caller").unwrap(), "stacc-fleet");
+        assert_eq!(r1.headers().get("x-holosol-plane").unwrap(), "plane1-leaf");
+        assert_eq!(leaf_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 0);
+
+        // 2. DAS getAsset routes directly to indexer without hitting local leaf
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-123")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"getAsset","params":{"id":"abc"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get("x-holosol-plane").unwrap(), "plane2-indexer");
+        assert_eq!(leaf_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Leaf -32601 error transparently falls back to indexer
+        let r3 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-123")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"getUnsupportedLocal"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get("x-holosol-plane").unwrap(), "plane1-fallback");
+        assert_eq!(leaf_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_file(&snap_path);
     }
