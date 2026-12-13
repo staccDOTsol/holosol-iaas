@@ -8,20 +8,21 @@ export const MOGAMI_FACILITATOR_URL = "https://facilitator.mogami.tech";
 export const COINBASE_CDP_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402";
 export const DEFAULT_PAYAI_SOLANA_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
 export const DEFAULT_KOBARU_SOLANA_FEE_PAYER = "DGPxUsg8CXEAaniz7Qo5jXJpn5oGGBtWKQGcF2Z9XjKi";
+export const DEFAULT_ULTRAVIOLETA_SOLANA_FEE_PAYER = "F742C4VfFLQ9zRQyithoj5229ZgtX2WqKCSFKgH2EThq";
 export const DEFAULT_DEXTER_SOLANA_FEE_PAYER = "DeXterR2kQm8AvRHnNPatWkE46TfAcMeBDjb6FySoAb8";
 export const DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER = "DuQ4jFMmVABWGxabYHFkGzdyeJgS1hp4wrRuCtsJgT9a";
 export const FACILITATOR_USER_AGENT = "holosol-x402/2 (+https://holosol.xyz)";
-// Proven zero-key mainnet facilitators first (PayAI + Kobaru verified live on Solana USDC);
+// Proven zero-key mainnet facilitators first (PayAI + Kobaru + Ultravioleta x402-rs v2 envelope);
 // Daydreams (requires DAYDREAMS_API_KEY on /verify) and OpenX402 (requires address registration)
 // are opt-in via env so zero external callers ever hit a broken /verify rail.
 export const DEFAULT_FACILITATOR_URLS = [
   PAYAI_FACILITATOR_URL,
   KOBARU_FACILITATOR_URL,
-  DEXTER_FACILITATOR_URL,
   ULTRAVIOLETA_FACILITATOR_URL,
+  DEXTER_FACILITATOR_URL,
   MOGAMI_FACILITATOR_URL,
 ];
-export const VERIFIED_SOLANA_FACILITATOR_NAMES = new Set(["PayAI", "Kobaru"]);
+export const VERIFIED_SOLANA_FACILITATOR_NAMES = new Set(["PayAI", "Kobaru", "Ultravioleta"]);
 
 export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 export const USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -251,7 +252,7 @@ function makeFacilitatorNode(url: string): FacilitatorNodeState {
           ]
         : isUltravioleta
           ? [
-              // Ultravioleta Solana /verify currently rejects x402 v2 VerifyRequestEnvelope; keep EVM chains only
+              { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_ULTRAVIOLETA_SOLANA_FEE_PAYER } },
               { x402Version: 2, scheme: "exact", network: "eip155:1" },
               { x402Version: 2, scheme: "exact", network: "eip155:8453" },
               { x402Version: 2, scheme: "exact", network: "eip155:10" },
@@ -281,11 +282,13 @@ function makeFacilitatorNode(url: string): FacilitatorNodeState {
       ? DEFAULT_PAYAI_SOLANA_FEE_PAYER
       : isKobaru
         ? DEFAULT_KOBARU_SOLANA_FEE_PAYER
-        : isDexter
-          ? DEFAULT_DEXTER_SOLANA_FEE_PAYER
-          : isDaydreams
-            ? DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER
-            : null,
+        : isUltravioleta
+          ? DEFAULT_ULTRAVIOLETA_SOLANA_FEE_PAYER
+          : isDexter
+            ? DEFAULT_DEXTER_SOLANA_FEE_PAYER
+            : isDaydreams
+              ? DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER
+              : null,
     ewmaRttMs: 120,
     failCount: 0,
     cooldownUntilMs: 0,
@@ -403,11 +406,7 @@ export async function refreshFacilitatorSupported(
         }
         const data = (await resp.json()) as { kinds?: SupportedKind[] };
         if (Array.isArray(data.kinds)) {
-          // Keep Ultravioleta EVM-only until its x402-rs Solana VerifyRequestEnvelope is confirmed
-          node.kinds =
-            node.name === "Ultravioleta"
-              ? data.kinds.filter((k) => !String(k.network ?? "").startsWith("solana:"))
-              : data.kinds;
+          node.kinds = data.kinds;
           const solKind = node.kinds.find(
             (k) =>
               k.network === SOLANA_MAINNET_CAIP2 &&
@@ -723,6 +722,63 @@ export function findFacilitatorByHint(
  * routes FIRST to that matching node (for Solana feePayer-signed txs, strictly to that node).
  * Returns a `settle()` closure to call `POST /settle` after RPC execution succeeds.
  */
+/**
+ * Formats the /verify & /settle request envelope per facilitator implementation:
+ * - Ultravioleta (`x402-rs`) strictly requires v2 top-level `{ x402Version: 2, paymentPayload, resource, accepted }`
+ *   with NO `paymentRequirements` key.
+ * - Standard x402 v2 facilitators (PayAI, Kobaru, Dexter, Mogami, CDP) take `{ x402Version: 2, paymentPayload, paymentRequirements }`.
+ */
+export function buildFacilitatorVerifyBody(
+  node: FacilitatorNodeState,
+  paymentPayload: Record<string, unknown>,
+  paymentRequirements: Record<string, unknown>
+): Record<string, unknown> {
+  if (node.name === "Ultravioleta") {
+    const rawRes =
+      paymentPayload.resource && typeof paymentPayload.resource === "object"
+        ? (paymentPayload.resource as Record<string, unknown>)
+        : {};
+    const resource = {
+      url: typeof rawRes.url === "string" && rawRes.url ? rawRes.url : "https://holosol.xyz/rpc",
+      description:
+        typeof rawRes.description === "string" && rawRes.description
+          ? rawRes.description
+          : "Holosol x402 v2 RPC",
+      mimeType:
+        typeof rawRes.mimeType === "string" && rawRes.mimeType
+          ? rawRes.mimeType
+          : "application/json",
+    };
+    const accepted = {
+      scheme: String(paymentRequirements.scheme ?? "exact"),
+      network: String(paymentRequirements.network ?? SOLANA_MAINNET_CAIP2),
+      asset: String(paymentRequirements.asset ?? USDC_SOLANA_MINT),
+      amount: String(paymentRequirements.amount ?? "100"),
+      payTo: String(paymentRequirements.payTo ?? ""),
+      maxTimeoutSeconds: Number(paymentRequirements.maxTimeoutSeconds ?? 60),
+      ...(paymentRequirements.extra && typeof paymentRequirements.extra === "object"
+        ? { extra: paymentRequirements.extra }
+        : {}),
+    };
+    return {
+      x402Version: 2,
+      paymentPayload: {
+        ...paymentPayload,
+        x402Version: 2,
+        resource,
+        accepted,
+      },
+      resource,
+      accepted,
+    };
+  }
+  return {
+    x402Version: 2,
+    paymentPayload,
+    paymentRequirements,
+  };
+}
+
 export async function verifyWithFacilitatorPool(
   pool: FacilitatorPool,
   env: FacilitatorEnv,
@@ -779,15 +835,12 @@ export async function verifyWithFacilitatorPool(
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 4500);
     try {
+      const verifyBody = buildFacilitatorVerifyBody(node, paymentPayload, paymentRequirements);
       const resp = await fetch(`${node.url}/verify`, {
         method: "POST",
         signal: ac.signal,
         headers: authHeadersForFacilitator(node, env),
-        body: JSON.stringify({
-          x402Version: 2,
-          paymentPayload,
-          paymentRequirements,
-        }),
+        body: JSON.stringify(verifyBody),
       });
       const rttMs = Date.now() - started;
       if (resp.status === 429 || resp.status >= 500) {
@@ -834,11 +887,7 @@ export async function verifyWithFacilitatorPool(
               method: "POST",
               signal: sAc.signal,
               headers: authHeadersForFacilitator(node, env),
-              body: JSON.stringify({
-                x402Version: 2,
-                paymentPayload,
-                paymentRequirements,
-              }),
+              body: JSON.stringify(verifyBody),
             });
             const sRtt = Date.now() - sStarted;
             if (sResp.status === 429 || sResp.status >= 500) {

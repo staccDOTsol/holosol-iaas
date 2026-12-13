@@ -43,6 +43,7 @@ import {
   redactSecrets,
 } from "./x402";
 import {
+  buildFacilitatorVerifyBody,
   buildMultiChainAccepts,
   createFacilitatorPool,
   pickHealthyFacilitators,
@@ -418,11 +419,14 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
     );
     expect(listResp.status).toBe(200);
     const listJson = (await listResp.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listJson.result.tools.map((t) => t.name)).toEqual([
-      "holosol_pricing",
-      "holosol_fleet_stats",
-      "holosol_rpc_quote",
-    ]);
+    const toolNames = listJson.result.tools.map((t) => t.name);
+    expect(toolNames).toContain("holosol_chains");
+    expect(toolNames).toContain("holosol_quote");
+    expect(toolNames).toContain("holosol_funnel");
+    expect(toolNames).toContain("holosol_rpc_call");
+    expect(toolNames).toContain("holosol_pricing");
+    expect(toolNames).toContain("holosol_fleet_stats");
+    expect(toolNames).toContain("holosol_rpc_quote");
   });
 
   test("verified Ed25519 voucher forwards and caches subsequent call at 1 cr", async () => {
@@ -980,18 +984,37 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     }
   });
 
-  test("#291 demotes Daydreams/OpenX402/Ultravioleta-Solana and prioritizes proven PayAI+Kobaru", () => {
+  test("#291/#306 demotes Daydreams/OpenX402, unlocks Ultravioleta x402-rs v2 envelope, and prioritizes PayAI+Kobaru+Ultravioleta", () => {
     const pool = createFacilitatorPool();
     const names = pool.nodes.map((n) => n.name);
     expect(names).toContain("PayAI");
     expect(names).toContain("Kobaru");
+    expect(names).toContain("Ultravioleta");
     expect(names).not.toContain("Daydreams");
     expect(names).not.toContain("OpenX402");
-    const uv = pool.nodes.find((n) => n.name === "Ultravioleta");
-    expect(uv?.kinds.some((k) => k.network.startsWith("solana:"))).toBe(false);
+    const uv = pool.nodes.find((n) => n.name === "Ultravioleta")!;
+    expect(uv.solanaFeePayer).toBe("F742C4VfFLQ9zRQyithoj5229ZgtX2WqKCSFKgH2EThq");
 
-    // 4 consecutive builds of accepts must quote ONLY PayAI or Kobaru for primary Solana USDC
-    for (let i = 0; i < 4; i++) {
+    // Ultravioleta x402-rs v2 envelope must omit top-level paymentRequirements and include resource + accepted
+    const uvBody = buildFacilitatorVerifyBody(
+      uv,
+      { x402Version: 2, payload: { transaction: "abc" } },
+      {
+        scheme: "exact",
+        network: SOLANA_MAINNET_CAIP2,
+        amount: "100",
+        asset: USDC_MAINNET_MINT,
+        payTo: TEST_ENV.TREASURY_SOL,
+        maxTimeoutSeconds: 60,
+        extra: { feePayer: uv.solanaFeePayer },
+      }
+    );
+    expect(uvBody.paymentRequirements).toBeUndefined();
+    expect(uvBody.resource).toBeTruthy();
+    expect(uvBody.accepted).toBeTruthy();
+
+    // Consecutive builds of accepts quote ONLY verified zero-key PayAI, Kobaru, or Ultravioleta at 100 micro-USDC
+    for (let i = 0; i < 6; i++) {
       const accepts = buildMultiChainAccepts({
         pool,
         treasurySol: TEST_ENV.TREASURY_SOL,
@@ -1009,7 +1032,11 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
         feePerCallUsd: 0.0001,
       });
       const solUsdc = accepts.find((a) => a.network === SOLANA_MAINNET_CAIP2 && a.scheme === "exact" && a.asset === USDC_MAINNET_MINT)!;
-      expect(["https://facilitator.payai.network", "https://facilitator.kobaru.io"]).toContain(String(solUsdc.extra.facilitator));
+      expect([
+        "https://facilitator.payai.network",
+        "https://facilitator.kobaru.io",
+        "https://facilitator.ultravioletadao.xyz",
+      ]).toContain(String(solUsdc.extra.facilitator));
       expect(solUsdc.amount).toBe("100");
     }
   });
@@ -1251,6 +1278,90 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(snap.usdcUsdBalance).toBe(0.0003);
       expect(snap.confirmedTxCount).toBe(3);
       expect(snap.txCountLast1h).toBe(3);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#306 multi-chain discovery pack (/.well-known/x402, mcp.json, agent-card.json, llms*.txt, openapi.json, sitemap.xml, 404 Link)", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ kinds: [] }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+    try {
+      const rX402 = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402"), TEST_ENV);
+      expect(rX402.status).toBe(200);
+      expect((await rX402.json() as { x402Version: number }).x402Version).toBe(2);
+
+      const rMcp = await worker.fetch(new Request("https://holosol.xyz/.well-known/mcp.json"), TEST_ENV);
+      expect(rMcp.status).toBe(200);
+      const mcpManifest = (await rMcp.json()) as { tools: Array<{ name: string }> };
+      expect(mcpManifest.tools.map((t) => t.name)).toContain("holosol_chains");
+
+      const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), TEST_ENV);
+      expect(rCard.status).toBe(200);
+      const card = (await rCard.json()) as { chains: Array<{ slug: string }> };
+      expect(card.chains.length).toBe(14);
+      expect(card.chains.some((c) => c.slug === "robinhood")).toBe(true);
+
+      const rLlms = await worker.fetch(new Request("https://holosol.xyz/llms.txt"), TEST_ENV);
+      expect(rLlms.status).toBe(200);
+      expect(await rLlms.text()).toContain("robinhood");
+
+      const rLlmsFull = await worker.fetch(new Request("https://holosol.xyz/llms-full.txt"), TEST_ENV);
+      expect(rLlmsFull.status).toBe(200);
+      expect(await rLlmsFull.text()).toContain("PAYMENT-SIGNATURE");
+
+      const rOpenApi = await worker.fetch(new Request("https://holosol.xyz/openapi.json"), TEST_ENV);
+      expect(rOpenApi.status).toBe(200);
+      const oa = (await rOpenApi.json()) as { openapi: string; paths: Record<string, unknown>; info: { "x-x402": unknown } };
+      expect(oa.openapi).toBe("3.1.0");
+      expect(oa.info["x-x402"]).toBeTruthy();
+      expect(oa.paths["/rpc"]).toBeTruthy();
+      expect(oa.paths["/evm/{chain}"]).toBeTruthy();
+
+      const rSitemap = await worker.fetch(new Request("https://holosol.xyz/sitemap.xml"), TEST_ENV);
+      expect(rSitemap.status).toBe(200);
+      const sm = await rSitemap.text();
+      expect(sm).toContain("<urlset");
+      expect(sm).toContain("https://holosol.xyz/evm/robinhood");
+
+      // MCP tools/call: holosol_chains + holosol_rpc_call (free eth_chainId on robinhood -> 0x1237)
+      const rChains = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "holosol_chains", arguments: {} } }),
+        }),
+        TEST_ENV
+      );
+      expect(rChains.status).toBe(200);
+      const jChains = (await rChains.json()) as { result: { structuredContent: { count: number } } };
+      expect(jChains.result.structuredContent.count).toBe(14);
+
+      const rCallRh = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "tools/call",
+            params: { name: "holosol_rpc_call", arguments: { chain: "robinhood", method: "eth_chainId" } },
+          }),
+        }),
+        TEST_ENV
+      );
+      expect(rCallRh.status).toBe(200);
+      const jCallRh = (await rCallRh.json()) as { result: { structuredContent: { result: string } } };
+      expect(jCallRh.result.structuredContent.result).toBe("0x1237");
+
+      // 404 responses MUST carry full Link header (payment + mcp + llms)
+      const r404 = await worker.fetch(new Request("https://holosol.xyz/nonexistent-bot-probe"), TEST_ENV);
+      expect(r404.status).toBe(404);
+      const linkHdr = r404.headers.get("link") ?? "";
+      expect(linkHdr).toContain('rel="payment"');
+      expect(linkHdr).toContain('rel="mcp"');
+      expect(linkHdr).toContain('rel="llms"');
     } finally {
       globalThis.fetch = origFetch;
     }

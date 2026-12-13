@@ -10,10 +10,12 @@ import {
 } from "./pricing";
 import {
   buildAgentCard,
+  buildLlmsFullTxt,
   buildLlmsTxt,
   buildMcpManifest,
   buildOpenApiSpec,
   buildRobotsTxt,
+  buildSitemapXml,
   handleMcpPost,
   withDiscoveryHeaders,
 } from "./discovery";
@@ -1402,7 +1404,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   :root { --bg:#05070b; --card:#0d1119; --line:#1d2536; --fg:#edf2fc; --mut:#7f8da6; --acc:#52ffa8; --cyan:#22d3ee; --warn:#ffd166; --bad:#ff6b6b; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.38 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; }
-  .wrap { max-width:1060px; margin:0 auto; padding:16px 14px 40px; }
+  .wrap { max-width:1180px; margin:0 auto; padding:16px 14px 40px; }
   .top-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; background:var(--card); border:1px solid #224a3c; border-radius:12px; padding:12px 14px; }
   .brand-left { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
   .live-tag { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:999px; background:#091a14; border:1px solid #265f4b; color:var(--acc); font-weight:800; font-size:11px; }
@@ -1414,18 +1416,19 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .btn-primary:active { transform:scale(0.98); }
   .btn-probe { background:#0a1520; color:var(--cyan); border:1px solid #1e4b5a; border-radius:7px; padding:8px 12px; font:700 12px inherit; cursor:pointer; }
   .btn-probe:hover { border-color:var(--cyan); }
-  .pmf-split { display:grid; grid-template-columns:1.35fr 1fr; gap:8px; margin-top:10px; }
-  @media (max-width:860px) { .pmf-split { grid-template-columns:1fr; } }
-  .score-box { background:var(--card); border:1px solid #224a3c; border-radius:10px; padding:10px 12px; }
+  .pmf-split { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+  @media (max-width:980px) { .pmf-split { grid-template-columns:1fr; } }
+  .score-box { background:var(--card); border:1px solid #224a3c; border-radius:10px; padding:10px 11px; min-width:0; }
   .score-box.dogfood { border-color:#4d3f1a; }
-  .score-head { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:10.5px; font-weight:800; text-transform:uppercase; letter-spacing:0.06em; margin-bottom:8px; }
-  .mini-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(108px,1fr)); gap:7px; }
-  .mk { background:#080b12; border:1px solid #161d2b; border-radius:7px; padding:7px 8px; min-width:0; }
-  .mk .l { font-size:9.5px; color:var(--mut); text-transform:uppercase; }
-  .mk .v { font-size:17px; font-weight:900; margin-top:1px; }
-  .mk .s { font-size:10px; color:var(--mut); margin-top:2px; line-height:1.25; }
-  .chain-bar { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; align-items:center; }
-  .c-pill { background:var(--card); border:1px solid var(--line); color:#b9c7df; border-radius:6px; padding:4px 9px; font:700 11px inherit; cursor:pointer; }
+  .score-head { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:10.5px; font-weight:800; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:8px; }
+  .mini-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; }
+  @media (max-width:600px) { .mini-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  .mk { background:#080b12; border:1px solid #161d2b; border-radius:7px; padding:6px 7px; min-width:0; }
+  .mk .l { font-size:9px; color:var(--mut); text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .mk .v { font-size:15.5px; font-weight:900; margin-top:1px; white-space:nowrap; }
+  .mk .s { font-size:9.5px; color:var(--mut); margin-top:2px; line-height:1.25; }
+  .chain-bar { display:flex; flex-wrap:wrap; gap:4px; margin-top:10px; align-items:center; }
+  .c-pill { background:var(--card); border:1px solid var(--line); color:#b9c7df; border-radius:5px; padding:3px 7px; font:700 10.5px inherit; cursor:pointer; white-space:nowrap; }
   .c-pill:hover { border-color:var(--acc); color:var(--acc); }
   .c-pill.active { background:#091a14; border-color:var(--acc); color:var(--acc); }
   .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:8px; margin-top:10px; }
@@ -1968,10 +1971,10 @@ async function routeRequest(
 
   if (request.method === "POST" && url.pathname === "/mcp") {
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
-    return handleMcpPost(request, runtime, pricing, () => computeFleetStats(env));
+    return handleMcpPost(request, env, runtime, pricing, () => computeFleetStats(env));
   }
 
-  if (url.pathname === "/.well-known/x402.json") {
+  if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     await refreshFacilitatorSupported(runtime.facilitators, env);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
@@ -1980,19 +1983,19 @@ async function routeRequest(
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": "no-store",
+        "cache-control": "public, max-age=15",
       },
     });
   }
 
-  if (url.pathname === "/.well-known/agent.json") {
+  if (url.pathname === "/.well-known/agent.json" || url.pathname === "/.well-known/agent-card.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return new Response(JSON.stringify(buildAgentCard(env, pricing), null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": "no-store",
+        "cache-control": "public, max-age=60",
       },
     });
   }
@@ -2015,7 +2018,19 @@ async function routeRequest(
       headers: {
         "content-type": "text/plain; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": "no-store",
+        "cache-control": "public, max-age=60",
+      },
+    });
+  }
+
+  if (url.pathname === "/llms-full.txt") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return new Response(buildLlmsFullTxt(env, pricing), {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=60",
       },
     });
   }
@@ -2035,6 +2050,16 @@ async function routeRequest(
     return new Response(buildRobotsTxt(), {
       headers: {
         "content-type": "text/plain; charset=utf-8",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/sitemap.xml") {
+    return new Response(buildSitemapXml(), {
+      headers: {
+        "content-type": "application/xml; charset=utf-8",
+        "access-control-allow-origin": "*",
         "cache-control": "public, max-age=300",
       },
     });

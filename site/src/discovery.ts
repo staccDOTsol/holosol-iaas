@@ -1,16 +1,62 @@
 import { DynamicPricingSnapshot, METHOD_CREDIT_WEIGHTS } from "./pricing";
 import {
+  DEFAULT_EVM_UPSTREAMS,
+  EVM_CHAIN_IDS_HEX,
   EdgeRuntime,
   GatewayEnv,
   JsonRpcRequest,
   UNCAPPED_METHODS_DISCOVERY,
   extractWorkUnits,
   getMethodFeesSnapshot,
+  probeHeliusEdgeHealth,
   quoteRpcPayload,
 } from "./x402";
 
-export const DISCOVERY_LINK_HEADER = '<https://holosol.xyz/.well-known/x402.json>; rel="payment"';
 export const DISCOVERY_URL = "https://holosol.xyz/.well-known/x402.json";
+export const DISCOVERY_LINK_HEADER =
+  '<https://holosol.xyz/.well-known/x402.json>; rel="payment", <https://holosol.xyz/.well-known/mcp.json>; rel="mcp", <https://holosol.xyz/llms.txt>; rel="llms"';
+
+export interface ChainCatalogEntry {
+  slug: string;
+  name: string;
+  family: "solana" | "evm";
+  caip2: string;
+  chainIdHex?: string;
+  rpcEndpoint: string;
+  bareMetalEndpoint?: string;
+  wsEndpoint?: string;
+  grpcEndpoint?: string;
+  freeProbeMethod: string;
+  uncappedMethods: string[];
+}
+
+export const ALL_14_CHAINS: ChainCatalogEntry[] = [
+  {
+    slug: "solana",
+    name: "Solana Mainnet",
+    family: "solana",
+    caip2: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+    rpcEndpoint: "https://holosol.xyz/rpc",
+    bareMetalEndpoint: "https://rpc.holosol.xyz",
+    wsEndpoint: "wss://rpc.holosol.xyz/ws",
+    grpcEndpoint: "https://grpc.holosol.xyz:443",
+    freeProbeMethod: "getVersion",
+    uncappedMethods: ["getMultipleAccounts", "getSignatureStatuses", "getSignaturesForAddress", "getBlocks", "batch(500)"],
+  },
+  { slug: "base", name: "Base", family: "evm", caip2: "eip155:8453", chainIdHex: "0x2105", rpcEndpoint: "https://holosol.xyz/evm/base", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "ethereum", name: "Ethereum", family: "evm", caip2: "eip155:1", chainIdHex: "0x1", rpcEndpoint: "https://holosol.xyz/evm/ethereum", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "arbitrum", name: "Arbitrum One", family: "evm", caip2: "eip155:42161", chainIdHex: "0xa4b1", rpcEndpoint: "https://holosol.xyz/evm/arbitrum", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "optimism", name: "OP Mainnet", family: "evm", caip2: "eip155:10", chainIdHex: "0xa", rpcEndpoint: "https://holosol.xyz/evm/optimism", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "polygon", name: "Polygon PoS", family: "evm", caip2: "eip155:137", chainIdHex: "0x89", rpcEndpoint: "https://holosol.xyz/evm/polygon", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "avalanche", name: "Avalanche C-Chain", family: "evm", caip2: "eip155:43114", chainIdHex: "0xa86a", rpcEndpoint: "https://holosol.xyz/evm/avalanche", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "bnb", name: "BNB Chain", family: "evm", caip2: "eip155:56", chainIdHex: "0x38", rpcEndpoint: "https://holosol.xyz/evm/bnb", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "monad", name: "Monad", family: "evm", caip2: "eip155:143", chainIdHex: "0x8f", rpcEndpoint: "https://holosol.xyz/evm/monad", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "sei", name: "Sei EVM", family: "evm", caip2: "eip155:1329", chainIdHex: "0x531", rpcEndpoint: "https://holosol.xyz/evm/sei", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "xlayer", name: "X Layer", family: "evm", caip2: "eip155:196", chainIdHex: "0xc4", rpcEndpoint: "https://holosol.xyz/evm/xlayer", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "hyperevm", name: "HyperEVM", family: "evm", caip2: "eip155:999", chainIdHex: "0x3e7", rpcEndpoint: "https://holosol.xyz/evm/hyperevm", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "elysium", name: "Elysium", family: "evm", caip2: "eip155:99901", chainIdHex: "0x1863d", rpcEndpoint: "https://holosol.xyz/evm/elysium", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+  { slug: "robinhood", name: "Robinhood Chain", family: "evm", caip2: "eip155:4663", chainIdHex: "0x1237", rpcEndpoint: "https://holosol.xyz/evm/robinhood", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
+];
 
 export function withDiscoveryHeaders(resp: Response): Response {
   const headers = new Headers(resp.headers);
@@ -25,48 +71,64 @@ export function withDiscoveryHeaders(resp: Response): Response {
 
 export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot) {
   return {
-    name: "Holosol x402 RPC Agent",
+    name: "Holosol x402 Multi-Chain RPC Agent",
     description:
-      "Zero-signup Solana + 5-chain EVM JSON-RPC edge gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods over x402 v2.",
+      "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods over x402 v2.",
     url: "https://holosol.xyz",
     version: "2.0.0",
     provider: {
       organization: "Holosol",
       url: "https://holosol.xyz",
     },
-    documentationUrl: "https://holosol.xyz/llms.txt",
+    documentationUrl: "https://holosol.xyz/llms-full.txt",
     capabilities: {
-      streaming: false,
+      streaming: true,
       pushNotifications: false,
       stateTransitionHistory: false,
     },
     authentication: {
       schemes: ["x402-v2", "Bearer"],
       x402Manifest: DISCOVERY_URL,
-      acceptedAssets: ["USDC (Solana)", "SOL (Solana)", `NOFLOWERS (${env.NOFLOWERS_CA} on Elysium 99901)`],
+      x402Alias: "https://holosol.xyz/.well-known/x402",
+      mcpManifest: "https://holosol.xyz/.well-known/mcp.json",
+      acceptedAssets: [
+        "USDC (Solana, Base, Ethereum, Arbitrum, Optimism, Polygon, Avalanche, BNB, Monad, Sei, X Layer)",
+        "SOL (Solana native exact & batch-settlement)",
+        `NOFLOWERS (${env.NOFLOWERS_CA} on Elysium 99901)`,
+      ],
     },
     defaultInputModes: ["application/json"],
     defaultOutputModes: ["application/json"],
+    chains: ALL_14_CHAINS,
     skills: [
       {
         id: "solana-x402-rpc",
-        name: "Uncapped Solana JSON-RPC over x402 v2",
+        name: "Uncapped Solana JSON-RPC, WSS & gRPC over x402 v2",
         description:
-          "Pay-per-credit Solana JSON-RPC including uncapped getMultipleAccounts (10k keys), getSignatureStatuses (10k sigs), getSignaturesForAddress (limit 10k), getBlocks (5M slot span), and batches (500 calls).",
-        tags: ["solana", "rpc", "x402", "uncapped", "dynamic-pricing"],
+          "Pay-per-credit Solana JSON-RPC including uncapped getMultipleAccounts (10k keys), getSignatureStatuses (10k sigs), getSignaturesForAddress (limit 10k), getBlocks (5M slot span), and batches (500 calls), plus WSS and Yellowstone gRPC.",
+        tags: ["solana", "rpc", "wss", "grpc", "x402", "uncapped", "dynamic-pricing"],
         examples: [
           'POST https://holosol.xyz/rpc {"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[["...500 keys..."]]}',
         ],
       },
       {
-        id: "evm-x402-rpc",
-        name: "Multi-Chain EVM JSON-RPC with Uncapped eth_getLogs",
+        id: "evm-13-chains-x402-rpc",
+        name: "13-Chain EVM JSON-RPC with Uncapped eth_getLogs",
         description:
-          "Base, Ethereum, Arbitrum, HyperEVM, and Elysium JSON-RPC with automatic 5,000-block eth_getLogs range splitting up to 500,000 blocks.",
-        tags: ["evm", "eth_getLogs", "x402", "base", "ethereum"],
+          "Base, Ethereum, Arbitrum, Optimism, Polygon, Avalanche, BNB, Monad, Sei, X Layer, HyperEVM, Elysium, and Robinhood Chain 4663 JSON-RPC with automatic 5,000-block eth_getLogs range splitting up to 500,000 blocks.",
+        tags: ["evm", "eth_getLogs", "x402", "base", "ethereum", "arbitrum", "robinhood", "monad", "hyperevm"],
         examples: [
           'POST https://holosol.xyz/evm/base {"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1000000","toBlock":"0x10061a8"}]}',
+          'POST https://holosol.xyz/evm/robinhood {"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}',
         ],
+      },
+      {
+        id: "compact-snapshots-x402",
+        name: "10 Gbps Solana Compact Snapshots over x402 v2",
+        description:
+          "Direct 10 Gbps bare-metal Solana snapshot downloads with live manifest at https://lt1.holosol.xyz/snapshots/latest.json.",
+        tags: ["solana", "snapshots", "x402", "agave"],
+        examples: ["GET https://lt1.holosol.xyz/snapshots/latest.json"],
       },
     ],
     livePricing: {
@@ -83,22 +145,41 @@ export function buildMcpManifest() {
     mcpVersion: "2025-03-26",
     name: "holosol-x402",
     description:
-      "Holosol x402 v2 real-time break-even pricing, fleet telemetry, and uncapped Solana/EVM RPC quote MCP server.",
+      "Holosol x402 v2 14-chain RPC catalog, real-time break-even pricing quotes, live conversion funnel telemetry, and JSON-RPC execution MCP server.",
     endpoint: "https://holosol.xyz/mcp",
     transport: "streamable-http",
     x402Discovery: DISCOVERY_URL,
+    agentCard: "https://holosol.xyz/.well-known/agent-card.json",
+    llmsTxt: "https://holosol.xyz/llms.txt",
+    openApi: "https://holosol.xyz/openapi.json",
     tools: [
+      {
+        name: "holosol_chains",
+        description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with RPC/WSS/gRPC endpoints, CAIP-2 IDs, and uncapped methods.",
+      },
+      {
+        name: "holosol_quote",
+        description: "Compute an exact real-time x402 v2 USD/USDC/SOL fee quote for any Solana or EVM JSON-RPC method including uncapped batch/range sizes.",
+      },
+      {
+        name: "holosol_funnel",
+        description: "Fetch live x402 conversion funnel stages, structured drop-off reasons, rolling /hr PMF rates, and on-chain treasury settlement status.",
+      },
+      {
+        name: "holosol_rpc_call",
+        description: "Execute free probe JSON-RPC calls (getHealth, getVersion, eth_chainId) directly or return an exact live x402 v2 payment quote for any paid method across 14 chains.",
+      },
       {
         name: "holosol_pricing",
         description: "Fetch live real-time dynamic break-even usdPerCredit, 3-tier promotion progress, and per-method dynamic fees.",
       },
       {
         name: "holosol_fleet_stats",
-        description: "Fetch live Holosol fleet telemetry (active backend, Helius edge slot/RTT, standby bare metal, burn vs revenue).",
+        description: "Fetch live Holosol fleet telemetry (active backend, slot/RTT, standby bare metal, rolling /hr rates, burn vs revenue).",
       },
       {
         name: "holosol_rpc_quote",
-        description: "Compute an exact real-time x402 v2 USD/USDC/SOL fee quote for any Solana or EVM JSON-RPC method including uncapped batch/range sizes.",
+        description: "Alias of holosol_quote for backward compatibility.",
       },
     ],
   };
@@ -107,94 +188,238 @@ export function buildMcpManifest() {
 export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
   return `# Holosol x402 v2 (https://holosol.xyz)
 
-> Zero-signup Solana + 5-chain EVM JSON-RPC edge gateway with real-time dynamic break-even pricing, per-method usage scaling, caller volume tiers, and uncapped auto-chunked RPC methods over x402 v2.
+> Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with real-time dynamic break-even pricing and uncapped auto-chunked RPC over x402 v2.
 
-## Discovery Endpoints
-- x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json
-- Live Dynamic Pricing: https://holosol.xyz/x402/pricing
-- Live Fleet Telemetry: https://holosol.xyz/api/fleet-stats
-- A2A Agent Card: https://holosol.xyz/.well-known/agent.json
+## Discovery Manifests (Free HTTP 200)
+- x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402)
+- Full Agent Guide: https://holosol.xyz/llms-full.txt
+- A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
 - MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (POST https://holosol.xyz/mcp)
 - OpenAPI 3.1 Spec: https://holosol.xyz/openapi.json
+- Sitemap: https://holosol.xyz/sitemap.xml
+- Live Pricing & Telemetry: https://holosol.xyz/x402/pricing | https://holosol.xyz/api/fleet-stats | https://holosol.xyz/api/funnel
 
-## RPC & Streaming Endpoints
-- Solana Mainnet JSON-RPC (POST): https://holosol.xyz/rpc (and POST https://holosol.xyz/, https://rpc.holosol.xyz/)
-- Solana Live WebSockets (WSS): wss://rpc.holosol.xyz/ws (bare-IP port :8900)
-- Live Yellowstone / LaserStream gRPC (HTTP/2): https://grpc.holosol.xyz:443 (bare-IP port :10000, geyser.Geyser/*)
-- 10 Gbps Compact Snapshots (x402): https://lt1.holosol.xyz/snapshots/latest.json (pay-per-snapshot over x402 v2)
-- EVM JSON-RPC (POST): https://holosol.xyz/evm/{base|ethereum|arbitrum|hyperevm|elysium}
+## All 14 Supported Chains
+- Solana Mainnet: POST https://holosol.xyz/rpc (bare-metal: https://rpc.holosol.xyz, WSS: wss://rpc.holosol.xyz/ws, gRPC: https://grpc.holosol.xyz:443, Snapshots: https://lt1.holosol.xyz/snapshots/latest.json)
+- 13 EVM Chains (POST https://holosol.xyz/evm/{chain}): base, ethereum, arbitrum, optimism, polygon, avalanche, bnb, monad, sei, xlayer, hyperevm, elysium, robinhood (alias: /evm/4663, chainId 0x1237)
 - Free Probes (0 cr, HTTP 200): getHealth, getVersion, eth_chainId
 
-## Real-Time Dynamic Pricing
-- Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1,000 standard reads; ${pricing.vsHeliusLowUtilMultiplier.toFixed(1)}x cheaper than Helius $8.54/1k)
-- Credit formula: clamp(floor $0.000005, (burnUsdPerHr * 1.35) / max(ewmaCreditsPerHr, 1800), ceiling $0.000050)
-- Per-call fee formula: max(effectiveCredits * floor, effectiveCredits * liveUsdPerCredit * methodUsageMult[0.85..3.0] * callerTierMult[0.55..1.35])
-- Payment rails: Solana USDC (batch-settlement 175B Ed25519 voucher & exact), Solana SOL (voucher & exact), Elysium 99901 NOFLOWERS ERC-20 (exact)
+## Real-Time Dynamic Pricing & Payment
+- Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1k standard reads; ${pricing.vsHeliusLowUtilMultiplier.toFixed(1)}x cheaper than Helius $8.54/1k)
+- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter, Mogami + Holosol native voucher/SOL/NOFLOWERS
+- Flow: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED header -> sign tx -> retry with PAYMENT-SIGNATURE header -> HTTP 200 + PAYMENT-RESPONSE
 
-## Uncapped Auto-Chunked Methods (No Artificial Paid RPS Wall)
-- getMultipleAccounts: up to 10,000 keys (auto-chunked <=100, exact order merge), 1 + ceil(N/10) cr
-- getSignatureStatuses: up to 10,000 sigs (auto-chunked <=256, exact order merge), 1 + ceil(N/32) cr
-- getSignaturesForAddress: up to limit=10,000 (auto-paginated via before cursor), 3 * ceil(limit/1000) cr
-- getBlocks: up to 5,000,000 slot span (auto-split <=500k windows), 5 * ceil(span/500000) cr
-- eth_getLogs: up to 500,000 block span (auto-split <=5k chunks on /evm/{chain}), 3 * ceil(span/5000) cr
-- JSON-RPC batch arrays: up to 500 calls, summing exact uncapped credits
+## Uncapped Auto-Chunked Methods
+- getMultipleAccounts (10k keys), getSignatureStatuses (10k sigs), getSignaturesForAddress (10k limit), getBlocks (5M slots), eth_getLogs (500k blocks on all 13 EVM chains), JSON-RPC batches (500 calls)
+`;
+}
+
+export function buildLlmsFullTxt(env: GatewayEnv, pricing: DynamicPricingSnapshot): string {
+  const chainLines = ALL_14_CHAINS.map(
+    (c) =>
+      `- **${c.name}** (\`${c.slug}\`, \`${c.caip2}\`${c.chainIdHex ? `, chainId \`${c.chainIdHex}\`` : ""}): \`POST ${c.rpcEndpoint}\` | free probe: \`${c.freeProbeMethod}\` | uncapped: ${c.uncappedMethods.join(", ")}`
+  ).join("\n");
+
+  return `# Holosol x402 v2 Full Agent Integration Guide (https://holosol.xyz)
+
+## 1. Quickstart (Zero Signup, 2-Step x402 v2)
+1. Send any JSON-RPC 2.0 request to \`https://holosol.xyz/rpc\` (Solana) or \`https://holosol.xyz/evm/{chain}\` (13 EVM chains).
+2. Free probes (\`getHealth\`, \`getVersion\`, \`eth_chainId\`) return HTTP \`200\` immediately at \`0\` credits.
+3. Paid methods return HTTP \`402\` with base64-encoded JSON in the \`PAYMENT-REQUIRED\` header (always \`<= 12 KiB\` for stock Node v24 \`fetch()\`) and full \`agentGuide\` + \`dynamicPricing\` in the JSON body.
+4. Pick any rail from \`accepts[]\` (e.g. Solana USDC via PayAI/Kobaru/Ultravioleta at \`100\` micro-USDC = \`$0.0001\`, or EVM USDC on Base/Ethereum/Arbitrum/Optimism/Polygon/Avalanche/BNB/Monad/Sei/X Layer, or Elysium NOFLOWERS).
+5. Retry the exact same request with \`PAYMENT-SIGNATURE: <base64(JSON)>\` where JSON is:
+   \`\`\`json
+   {
+     "x402Version": 2,
+     "accepted": { "scheme": "exact", "network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", "amount": "100", "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "payTo": "${env.TREASURY_SOL}", "extra": { "feePayer": "<from accepts>", "facilitator": "<from accepts>" } },
+     "payload": { "transaction": "<base64 partially-signed Solana v0 tx>" }
+   }
+   \`\`\`
+6. Receive HTTP \`200\` with \`PAYMENT-RESPONSE\` (on-chain tx signature + credits charged + optional reusable \`sessionToken\`).
+
+## 2. All 14 Chains & Endpoints
+${chainLines}
+
+## 3. Streaming & Snapshots (Pay-Per-Byte / Pay-Per-Snapshot)
+- Solana WebSockets (WSS): \`wss://rpc.holosol.xyz/ws\` (bare-IP \`:8900\`)
+- Yellowstone / LaserStream gRPC: \`https://grpc.holosol.xyz:443\` (bare-IP \`:10000\`, \`geyser.Geyser/*\`)
+- Stream byte metering: \`1 credit / 64 KiB\` ingress+egress (\`$0.80/GB\` cold start dropping smoothly to \`$0.08/GB\` floor)
+- 10 Gbps Compact Snapshots: \`GET https://lt1.holosol.xyz/snapshots/latest.json\`
+
+## 4. Real-Time Dynamic Break-Even Pricing
+- Live rate: \`$${pricing.liveUsdPerCredit.toFixed(6)}/credit\` (\`$${pricing.effectiveCostPer1k.toFixed(3)}/1k\` standard reads; \`${pricing.vsHeliusLowUtilMultiplier.toFixed(1)}x\` cheaper than Helius \`$8.54/1k\`)
+- Formula: \`clamp($0.000005, (burnUsdPerHr * 1.35) / max(ewmaCreditsPerHr, 1800), $0.000050)\`
+- Congestion multiplier: \`0.85x..3.0x\` per method; caller volume tier: \`1.0x..0.55x\` automatic discount
+
+## 5. Uncapped Auto-Chunked Methods
+- \`getMultipleAccounts\`: up to \`10,000\` keys (auto-chunked \`<= 100\`, exact order merge), \`1 + ceil(N/10)\` cr
+- \`getSignatureStatuses\`: up to \`10,000\` signatures (auto-chunked \`<= 256\`), \`1 + ceil(N/32)\` cr
+- \`getSignaturesForAddress\`: up to \`limit=10,000\` (auto-paginated via \`before\` cursor), \`3 * ceil(limit/1000)\` cr
+- \`getBlocks\`: up to \`5,000,000\` slot span (auto-split \`<= 500k\` windows), \`5 * ceil(span/500000)\` cr
+- \`eth_getLogs\`: up to \`500,000\` block span on all 13 EVM chains (auto-split \`<= 5,000\` chunks), \`3 * ceil(span/5000)\` cr
+- JSON-RPC batch arrays: up to \`500\` items
+
+## 6. Machine-Readable Discovery & Telemetry
+- \`GET https://holosol.xyz/.well-known/x402.json\` (alias \`/.well-known/x402\`)
+- \`GET https://holosol.xyz/.well-known/agent-card.json\` (alias \`/.well-known/agent.json\`)
+- \`GET https://holosol.xyz/.well-known/mcp.json\` & \`POST https://holosol.xyz/mcp\`
+- \`GET https://holosol.xyz/openapi.json\` | \`GET https://holosol.xyz/sitemap.xml\`
+- \`GET https://holosol.xyz/api/fleet-stats\` | \`GET https://holosol.xyz/api/funnel\` | \`GET https://holosol.xyz/x402/pricing\`
 `;
 }
 
 export function buildOpenApiSpec() {
+  const evmSlugs = Object.keys(DEFAULT_EVM_UPSTREAMS);
   return {
     openapi: "3.1.0",
     info: {
-      title: "Holosol x402 v2 Real-Time Break-Even RPC API",
+      title: "Holosol x402 v2 Multi-Chain Uncapped RPC API",
       version: "2.0.0",
       description:
-        "Zero-signup Solana + 5-chain EVM JSON-RPC gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods.",
+        "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods.",
+      "x-x402": {
+        version: 2,
+        discoveryUrl: DISCOVERY_URL,
+        facilitators: ["PayAI", "Kobaru", "Ultravioleta", "Dexter", "Mogami", "holosol-native"],
+        chains: ALL_14_CHAINS.map((c) => ({ slug: c.slug, caip2: c.caip2, endpoint: c.rpcEndpoint })),
+      },
     },
     servers: [
-      { url: "https://holosol.xyz", description: "Cloudflare Edge x402 v2 Gateway" },
-      { url: "https://rpc.holosol.xyz", description: "Cherry SE-Stockholm x402 v2 RPC & WSS (:8899 / :8900 / :8545)" },
+      { url: "https://holosol.xyz", description: "Cloudflare Edge x402 v2 Gateway (14 chains)" },
+      { url: "https://rpc.holosol.xyz", description: "Cherry LT-Siauliai Dedicated x402 v2 RPC & WSS (:8899 / :8900 / :8545)" },
       { url: "https://grpc.holosol.xyz:443", description: "Live Yellowstone / LaserStream HTTP/2 gRPC (:443 / :10000)" },
+      { url: "https://lt1.holosol.xyz", description: "10 Gbps Compact Snapshots & Bare-Metal Telemetry" },
     ],
+    components: {
+      headers: {
+        "PAYMENT-REQUIRED": {
+          description: "Base64-encoded x402 v2 JSON payment requirement envelope (<= 12 KiB)",
+          schema: { type: "string", format: "byte" },
+        },
+        "PAYMENT-RESPONSE": {
+          description: "Base64-encoded x402 v2 JSON settlement receipt with tx signature and creditsCharged",
+          schema: { type: "string", format: "byte" },
+        },
+      },
+      schemas: {
+        X402PaymentRequiredBody: {
+          type: "object",
+          properties: {
+            jsonrpc: { type: "string", const: "2.0" },
+            id: {},
+            error: {
+              type: "object",
+              properties: {
+                code: { type: "integer", const: -32042 },
+                message: { type: "string" },
+                data: {
+                  type: "object",
+                  properties: {
+                    x402Version: { type: "integer", const: 2 },
+                    creditsRequired: { type: "integer" },
+                    feePerCallUsd: { type: "number" },
+                    accepts: { type: "array", items: { type: "object" } },
+                    agentGuide: { type: "object" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
     paths: {
       "/rpc": {
         post: {
           summary: "Solana Mainnet JSON-RPC 2.0 (x402 v2)",
+          "x-x402": { paid: true, freeMethods: ["getHealth", "getVersion"], network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
           description:
             "Free for getHealth and getVersion. All other methods return HTTP 402 PAYMENT-REQUIRED with live dynamic pricing + agentGuide, or execute on valid PAYMENT-SIGNATURE / Bearer session token.",
           responses: {
             "200": { description: "JSON-RPC 2.0 result with PAYMENT-RESPONSE header" },
-            "402": { description: "x402 v2 Payment Required with base64 PAYMENT-REQUIRED header" },
+            "402": {
+              description: "x402 v2 Payment Required with base64 PAYMENT-REQUIRED header",
+              headers: { "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" } },
+              content: { "application/json": { schema: { $ref: "#/components/schemas/X402PaymentRequiredBody" } } },
+            },
           },
         },
       },
       "/evm/{chain}": {
         post: {
-          summary: "EVM JSON-RPC 2.0 with uncapped auto-split eth_getLogs (x402 v2)",
+          summary: "13-Chain EVM JSON-RPC 2.0 with uncapped auto-split eth_getLogs (x402 v2)",
+          "x-x402": { paid: true, freeMethods: ["eth_chainId"], chains: evmSlugs },
           parameters: [
             {
               name: "chain",
               in: "path",
               required: true,
-              schema: { type: "string", enum: ["base", "ethereum", "arbitrum", "hyperevm", "elysium"] },
+              schema: { type: "string", enum: evmSlugs },
             },
           ],
           responses: {
             "200": { description: "JSON-RPC 2.0 result (eth_chainId is free)" },
+            "402": {
+              description: "x402 v2 Payment Required",
+              headers: { "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" } },
+              content: { "application/json": { schema: { $ref: "#/components/schemas/X402PaymentRequiredBody" } } },
+            },
+          },
+        },
+      },
+      "/ws": {
+        get: {
+          summary: "Solana Mainnet WebSockets (wss://rpc.holosol.xyz/ws)",
+          "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
+          responses: {
+            "101": { description: "WebSocket upgrade" },
             "402": { description: "x402 v2 Payment Required" },
           },
         },
       },
+      "/grpc": {
+        post: {
+          summary: "Yellowstone / LaserStream HTTP/2 gRPC (https://grpc.holosol.xyz:443)",
+          "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
+          responses: {
+            "200": { description: "gRPC stream" },
+            "402": { description: "x402 v2 Payment Required (grpc-status: 16)" },
+          },
+        },
+      },
+      "/snapshots/latest.json": {
+        get: {
+          summary: "10 Gbps Solana Compact Snapshot Manifest (https://lt1.holosol.xyz/snapshots/latest.json)",
+          "x-x402": { paid: false, snapshotDownloadPaid: true },
+          responses: { "200": { description: "Snapshot manifest JSON" } },
+        },
+      },
       "/.well-known/x402.json": {
-        get: { summary: "x402 v2 payment discovery manifest & live pricing", responses: { "200": { description: "JSON manifest" } } },
+        get: { summary: "x402 v2 payment discovery manifest & live pricing (alias: /.well-known/x402)", responses: { "200": { description: "JSON manifest" } } },
+      },
+      "/.well-known/agent-card.json": {
+        get: { summary: "A2A Agent Card advertising all 14 chains (alias: /.well-known/agent.json)", responses: { "200": { description: "Agent Card JSON" } } },
+      },
+      "/.well-known/mcp.json": {
+        get: { summary: "MCP server manifest", responses: { "200": { description: "MCP Manifest JSON" } } },
       },
       "/x402/pricing": {
         get: { summary: "Live dynamic break-even pricing & per-method fee table", responses: { "200": { description: "Pricing JSON" } } },
       },
       "/api/fleet-stats": {
-        get: { summary: "Live fleet telemetry, burn vs revenue, and 3-tier promotion progress", responses: { "200": { description: "Fleet stats JSON" } } },
+        get: { summary: "Live rolling /hr fleet telemetry, PMF split, funnel, and on-chain treasury floor", responses: { "200": { description: "Fleet stats JSON" } } },
+      },
+      "/api/funnel": {
+        get: { summary: "Real-time x402 conversion funnel & structured drop-off telemetry", responses: { "200": { description: "Funnel telemetry JSON" } } },
       },
       "/mcp": {
         post: { summary: "Model Context Protocol (MCP) JSON-RPC 2.0 server", responses: { "200": { description: "MCP JSON-RPC result" } } },
+      },
+      "/llms.txt": {
+        get: { summary: "Concise LLM/agent discovery guide", responses: { "200": { description: "Markdown text" } } },
+      },
+      "/llms-full.txt": {
+        get: { summary: "Full 14-chain LLM/agent integration guide", responses: { "200": { description: "Markdown text" } } },
       },
       "/health": {
         get: { summary: "Gateway health & live Solana slot probe", responses: { "200": { description: "Health JSON" } } },
@@ -207,18 +432,43 @@ export function buildRobotsTxt(): string {
   return [
     "User-agent: *",
     "Allow: /",
-    "# Holosol x402 v2 Agent & Payment Discovery",
-    "# x402: https://holosol.xyz/.well-known/x402.json",
-    "# llms: https://holosol.xyz/llms.txt",
-    "# a2a:  https://holosol.xyz/.well-known/agent.json",
-    "# mcp:  https://holosol.xyz/.well-known/mcp.json",
-    "Sitemap: https://holosol.xyz/openapi.json",
+    "# Holosol x402 v2 14-Chain Agent & Payment Discovery",
+    "# x402:      https://holosol.xyz/.well-known/x402.json",
+    "# x402-alias:https://holosol.xyz/.well-known/x402",
+    "# llms:      https://holosol.xyz/llms.txt",
+    "# llms-full: https://holosol.xyz/llms-full.txt",
+    "# a2a:       https://holosol.xyz/.well-known/agent-card.json",
+    "# mcp:       https://holosol.xyz/.well-known/mcp.json",
+    "# openapi:   https://holosol.xyz/openapi.json",
+    "Sitemap: https://holosol.xyz/sitemap.xml",
     "",
   ].join("\n");
 }
 
+export function buildSitemapXml(): string {
+  const urls = [
+    "https://holosol.xyz/",
+    "https://holosol.xyz/.well-known/x402.json",
+    "https://holosol.xyz/.well-known/x402",
+    "https://holosol.xyz/.well-known/agent-card.json",
+    "https://holosol.xyz/.well-known/agent.json",
+    "https://holosol.xyz/.well-known/mcp.json",
+    "https://holosol.xyz/llms.txt",
+    "https://holosol.xyz/llms-full.txt",
+    "https://holosol.xyz/openapi.json",
+    "https://holosol.xyz/x402/pricing",
+    "https://holosol.xyz/api/fleet-stats",
+    "https://holosol.xyz/api/funnel",
+    ...ALL_14_CHAINS.map((c) => c.rpcEndpoint),
+    "https://holosol.xyz/evm/4663",
+  ];
+  const entries = urls.map((u) => `  <url><loc>${u}</loc></url>`).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
+}
+
 export async function handleMcpPost(
   request: Request,
+  env: GatewayEnv,
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
   getFleetStats: () => Promise<Record<string, unknown>>
@@ -264,6 +514,41 @@ export async function handleMcpPost(
         result: {
           tools: [
             {
+              name: "holosol_chains",
+              description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with endpoints, CAIP-2 IDs, and uncapped methods.",
+              inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            },
+            {
+              name: "holosol_quote",
+              description: "Compute an exact live dynamic x402 v2 quote for any Solana or EVM JSON-RPC method and params.",
+              inputSchema: {
+                type: "object",
+                required: ["method"],
+                properties: {
+                  method: { type: "string", description: "JSON-RPC method name (e.g. getMultipleAccounts, eth_getLogs)" },
+                  params: { type: "array", description: "Optional JSON-RPC params array" },
+                },
+              },
+            },
+            {
+              name: "holosol_funnel",
+              description: "Fetch live x402 conversion funnel stages, structured drop-off reasons, and rolling /hr PMF rates.",
+              inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            },
+            {
+              name: "holosol_rpc_call",
+              description: "Run free probe methods (getHealth, getVersion, eth_chainId) directly or return live x402 v2 payment quote for any paid RPC method across 14 chains.",
+              inputSchema: {
+                type: "object",
+                required: ["method"],
+                properties: {
+                  chain: { type: "string", description: "Chain slug (solana, base, ethereum, arbitrum, robinhood, ...). Default: solana" },
+                  method: { type: "string", description: "JSON-RPC method name" },
+                  params: { type: "array", description: "Optional JSON-RPC params array" },
+                },
+              },
+            },
+            {
               name: "holosol_pricing",
               description: "Get live real-time dynamic break-even pricing, per-method multipliers, and uncapped method specs.",
               inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -275,13 +560,13 @@ export async function handleMcpPost(
             },
             {
               name: "holosol_rpc_quote",
-              description: "Compute an exact live dynamic x402 v2 quote for a Solana or EVM JSON-RPC method and params.",
+              description: "Alias of holosol_quote.",
               inputSchema: {
                 type: "object",
                 required: ["method"],
                 properties: {
-                  method: { type: "string", description: "JSON-RPC method name (e.g. getMultipleAccounts, eth_getLogs)" },
-                  params: { type: "array", description: "Optional JSON-RPC params array" },
+                  method: { type: "string" },
+                  params: { type: "array" },
                 },
               },
             },
@@ -295,6 +580,22 @@ export async function handleMcpPost(
   if (method === "tools/call") {
     const name = String(body.params?.name ?? "");
     const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+
+    if (name === "holosol_chains") {
+      const payload = {
+        count: ALL_14_CHAINS.length,
+        x402Manifest: DISCOVERY_URL,
+        chains: ALL_14_CHAINS,
+      };
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], structuredContent: payload },
+        },
+        { headers: cors }
+      );
+    }
 
     if (name === "holosol_pricing") {
       const payload = {
@@ -325,7 +626,24 @@ export async function handleMcpPost(
       );
     }
 
-    if (name === "holosol_rpc_quote") {
+    if (name === "holosol_funnel") {
+      const stats = await getFleetStats();
+      const payload = {
+        updatedAt: stats.updatedAt,
+        funnel: stats.funnel,
+        treasuryOnchain: stats.treasuryOnchain,
+      };
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], structuredContent: payload },
+        },
+        { headers: cors }
+      );
+    }
+
+    if (name === "holosol_quote" || name === "holosol_rpc_quote") {
       const rpcMethod = String(args.method ?? "getSlot");
       const rpcParams = Array.isArray(args.params) ? args.params : [];
       const rpcReq: JsonRpcRequest = { jsonrpc: "2.0", id: 1, method: rpcMethod, params: rpcParams };
@@ -351,14 +669,65 @@ export async function handleMcpPost(
       );
     }
 
+    if (name === "holosol_rpc_call") {
+      const chain = String(args.chain ?? "solana").toLowerCase();
+      const rpcMethod = String(args.method ?? "getVersion");
+      const rpcParams = Array.isArray(args.params) ? args.params : [];
+      if (rpcMethod === "getVersion") {
+        const res = { freeProbe: true, chain: "solana", result: { "solana-core": "2.2.0-holosol-x402" } };
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },
+          { headers: cors }
+        );
+      }
+      if (rpcMethod === "getHealth") {
+        const h = await probeHeliusEdgeHealth(env, runtime);
+        const res = { freeProbe: true, chain: "solana", result: h.healthy ? "ok" : "degraded", slot: h.slot, rttMs: h.rttMs };
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },
+          { headers: cors }
+        );
+      }
+      if (rpcMethod === "eth_chainId") {
+        const hex = EVM_CHAIN_IDS_HEX[chain] ?? "0x1";
+        const res = { freeProbe: true, chain, result: hex };
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },
+          { headers: cors }
+        );
+      }
+      const rpcReq: JsonRpcRequest = { jsonrpc: "2.0", id: 1, method: rpcMethod, params: rpcParams };
+      const check = extractWorkUnits(rpcReq);
+      if (check.validationError) {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: check.validationError }] } },
+          { headers: cors }
+        );
+      }
+      const quote = quoteRpcPayload([rpcReq], false, runtime, pricing);
+      const endpoint = chain === "solana" ? "https://holosol.xyz/rpc" : `https://holosol.xyz/evm/${chain}`;
+      const res = {
+        paymentRequired: true,
+        httpStatus: 402,
+        endpoint,
+        x402Manifest: DISCOVERY_URL,
+        quote,
+        nextStep: `POST ${endpoint} with PAYMENT-SIGNATURE header (get exact accepts[] from 402 PAYMENT-REQUIRED or /.well-known/x402.json)`,
+      };
+      return Response.json(
+        { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], structuredContent: res } },
+        { headers: cors }
+      );
+    }
+
     return Response.json(
-      { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${name}` } },
-      { status: 400, headers: cors }
+      { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } },
+      { status: 404, headers: cors }
     );
   }
 
   return Response.json(
-    { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } },
+    { jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported MCP method: ${method}` } },
     { status: 404, headers: cors }
   );
 }
