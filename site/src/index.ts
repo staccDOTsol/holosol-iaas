@@ -9,7 +9,9 @@ import {
   computePricingSnapshot,
 } from "./pricing";
 import {
+  ALL_14_CHAINS,
   buildAgentCard,
+  buildAiPluginManifest,
   buildLlmsFullTxt,
   buildLlmsTxt,
   buildMcpManifest,
@@ -1160,29 +1162,36 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     callerTierMult: 1,
     feePerCallUsd: standardFeeUsd,
   });
+  const evmEndpoints = {
+    ethereum: `${edgeOrigin}/evm/ethereum`,
+    base: `${edgeOrigin}/evm/base`,
+    arbitrum: `${edgeOrigin}/evm/arbitrum`,
+    optimism: `${edgeOrigin}/evm/optimism`,
+    polygon: `${edgeOrigin}/evm/polygon`,
+    avalanche: `${edgeOrigin}/evm/avalanche`,
+    bnb: `${edgeOrigin}/evm/bnb`,
+    monad: `${edgeOrigin}/evm/monad`,
+    sei: `${edgeOrigin}/evm/sei`,
+    xlayer: `${edgeOrigin}/evm/xlayer`,
+    hyperevm: `${edgeOrigin}/evm/hyperevm`,
+    elysium: `${edgeOrigin}/evm/elysium`,
+    robinhood: `${edgeOrigin}/evm/robinhood`,
+  };
   return {
+    version: 1,
+    resources: [`${edgeOrigin}/rpc`, ...Object.values(evmEndpoints)],
     x402Version: 2,
+    chains: ALL_14_CHAINS,
+    extensions: {
+      bazaar: buildBazaarExtension(runtime.facilitators, `${edgeOrigin}/rpc`, "getSlot", false),
+    },
     brand: "Holosol",
     site: edgeOrigin,
-    activeBackend: "cherry-eu1+helius-edge",
+    activeBackend: "cherry-lt1+helius-edge",
     rpcEndpoint: `${bareMetalOrigin}/`,
     edgeRpcEndpoint: `${edgeOrigin}/rpc`,
     rpcPostRoot: `${edgeOrigin}/`,
-    evmEndpoints: {
-      ethereum: `${edgeOrigin}/evm/ethereum`,
-      base: `${edgeOrigin}/evm/base`,
-      arbitrum: `${edgeOrigin}/evm/arbitrum`,
-      optimism: `${edgeOrigin}/evm/optimism`,
-      polygon: `${edgeOrigin}/evm/polygon`,
-      avalanche: `${edgeOrigin}/evm/avalanche`,
-      bnb: `${edgeOrigin}/evm/bnb`,
-      monad: `${edgeOrigin}/evm/monad`,
-      sei: `${edgeOrigin}/evm/sei`,
-      xlayer: `${edgeOrigin}/evm/xlayer`,
-      hyperevm: `${edgeOrigin}/evm/hyperevm`,
-      elysium: `${edgeOrigin}/evm/elysium`,
-      robinhood: `${edgeOrigin}/evm/robinhood`,
-    },
+    evmEndpoints,
     bareMetalRpcOrigin: `${bareMetalOrigin}/`,
     wsEndpoint: "wss://rpc.holosol.xyz/ws",
     grpcEndpoint: "https://grpc.holosol.xyz:443",
@@ -2035,9 +2044,20 @@ async function routeRequest(
     });
   }
 
-  if (url.pathname === "/openapi.json") {
+  if (url.pathname === "/openapi.json" || url.pathname === "/swagger.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     return new Response(JSON.stringify(buildOpenApiSpec(), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/ai-plugin.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildAiPluginManifest(), null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",

@@ -527,8 +527,14 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     );
     expect(rSol.status).toBe(402);
     const prSol = decodeHeaderJson<{
+      resource: { serviceName?: string; tags?: string[] };
       accepts: Array<{ scheme: string; network: string; asset: string; payTo: string; amount: string; extra?: { decimals?: number } }>;
-      extensions: { bazaar: { discoverable: boolean; outputSchema: Record<string, unknown> } };
+      extensions: {
+        bazaar: {
+          info: { input: { type: string; method: string; bodyType: string; body: Record<string, unknown> }; output: { type: string; example: Record<string, unknown> } };
+          schema: { $schema: string; required: string[] };
+        };
+      };
     }>(rSol.headers.get(HEADER_PAYMENT_REQUIRED)!);
 
     expect(prSol.accepts.length).toBe(15);
@@ -542,8 +548,12 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     const base = prSol.accepts.find((a) => a.network === "eip155:8453" && a.scheme === "exact")!;
     expect(base.extra?.decimals).toBe(6);
     expect(base.amount).toBe("100");
-    expect(prSol.extensions.bazaar.discoverable).toBe(true);
-    expect(prSol.extensions.bazaar.outputSchema).toBeTruthy();
+    expect(prSol.resource.serviceName).toBe("Holosol x402 SuperRPC");
+    expect(prSol.extensions.bazaar.info.input.type).toBe("http");
+    expect(prSol.extensions.bazaar.info.input.method).toBe("POST");
+    expect(prSol.extensions.bazaar.info.input.bodyType).toBe("json");
+    expect(prSol.extensions.bazaar.schema.$schema).toContain("2020-12");
+    expect(prSol.extensions.bazaar.schema.required).toContain("input");
 
     // Chain affinity: /evm/base puts Base (eip155:8453) first!
     const rBase = await handleRpcPost(
@@ -1367,6 +1377,72 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(linkHdr).toContain('rel="payment"');
       expect(linkHdr).toContain('rel="mcp"');
       expect(linkHdr).toContain('rel="llms"');
+
+      // #317: Empty POST /rpc and POST /evm/base return HTTP 402 (not 400) with spec-compliant Bazaar schema <= 12288 B
+      const rEmptySol = await worker.fetch(new Request("https://holosol.xyz/rpc", { method: "POST" }), TEST_ENV);
+      expect(rEmptySol.status).toBe(402);
+      const prEmptySolHdr = rEmptySol.headers.get(HEADER_PAYMENT_REQUIRED)!;
+      expect(prEmptySolHdr.length).toBeLessThanOrEqual(12288);
+      const prEmptySol = decodeHeaderJson<{
+        resource: { serviceName: string; tags: string[] };
+        extensions: { bazaar: { info: { input: { body: { method: string } } }; schema: { required: string[] } } };
+      }>(prEmptySolHdr);
+      expect(prEmptySol.resource.serviceName).toBe("Holosol x402 SuperRPC");
+      expect(prEmptySol.extensions.bazaar.info.input.body.method).toBe("getSlot");
+
+      const rEmptyEvm = await worker.fetch(new Request("https://holosol.xyz/evm/base", { method: "POST" }), TEST_ENV);
+      expect(rEmptyEvm.status).toBe(402);
+      const prEmptyEvmHdr = rEmptyEvm.headers.get(HEADER_PAYMENT_REQUIRED)!;
+      expect(prEmptyEvmHdr.length).toBeLessThanOrEqual(12288);
+      const prEmptyEvm = decodeHeaderJson<{
+        extensions: { bazaar: { info: { input: { body: { method: string } } } } };
+      }>(prEmptyEvmHdr);
+      expect(prEmptyEvm.extensions.bazaar.info.input.body.method).toBe("eth_blockNumber");
+
+      // #317: /.well-known/x402 includes version:1 and all 14 resources; /openapi.json has concrete paths + x-payment-info + security:[]
+      const rWk317 = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402"), TEST_ENV);
+      const jWk317 = (await rWk317.json()) as { version: number; resources: string[] };
+      expect(jWk317.version).toBe(1);
+      expect(jWk317.resources.length).toBe(14);
+      expect(jWk317.resources).toContain("https://holosol.xyz/rpc");
+      expect(jWk317.resources).toContain("https://holosol.xyz/evm/robinhood");
+
+      const rOa317 = await worker.fetch(new Request("https://holosol.xyz/openapi.json"), TEST_ENV);
+      const jOa317 = (await rOa317.json()) as {
+        info: { contact?: { url: string }; "x-guidance"?: string };
+        paths: Record<string, { post?: { "x-payment-info"?: unknown }; get?: { security?: unknown[] } }>;
+      };
+      expect(jOa317.info.contact?.url).toBe("https://holosol.xyz");
+      expect(jOa317.info["x-guidance"]).toBeTruthy();
+      expect(jOa317.paths["/rpc"].post?.["x-payment-info"]).toBeTruthy();
+      expect(jOa317.paths["/evm/base"].post?.["x-payment-info"]).toBeTruthy();
+      expect(jOa317.paths["/evm/robinhood"].post?.["x-payment-info"]).toBeTruthy();
+      expect(jOa317.paths["/health"].get?.security).toEqual([]);
+
+      // #320: multischema (/swagger.json, /.well-known/ai-plugin.json, 402 JSON body dual v1+v2)
+      const rSwag = await worker.fetch(new Request("https://holosol.xyz/swagger.json"), TEST_ENV);
+      expect(rSwag.status).toBe(200);
+      expect(((await rSwag.json()) as { openapi: string }).openapi).toBe("3.1.0");
+
+      const rAi = await worker.fetch(new Request("https://holosol.xyz/.well-known/ai-plugin.json"), TEST_ENV);
+      expect(rAi.status).toBe(200);
+      const jAi = (await rAi.json()) as { api: { url: string }; x402_discovery_url: string };
+      expect(jAi.api.url).toBe("https://holosol.xyz/openapi.json");
+      expect(jAi.x402_discovery_url).toBe("https://holosol.xyz/.well-known/x402.json");
+
+      const body402 = (await rEmptySol.json()) as {
+        x402Version: number;
+        accepts: unknown[];
+        extensions: { bazaar: unknown };
+        outputSchema: { input: unknown; output: unknown };
+        agentGuide: unknown;
+        x402ManifestUrl: string;
+      };
+      expect(body402.x402Version).toBe(2);
+      expect(body402.accepts.length).toBe(15);
+      expect(body402.extensions.bazaar).toBeTruthy();
+      expect(body402.outputSchema.input).toBeTruthy();
+      expect(body402.x402ManifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
     } finally {
       globalThis.fetch = origFetch;
     }

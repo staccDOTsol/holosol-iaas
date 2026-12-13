@@ -634,40 +634,75 @@ export function buildMultiChainAccepts(opts: {
   return [...solanaRails, ...evmRails.map((r) => r.entry), elysiumRail];
 }
 
-export function buildBazaarExtension(pool: FacilitatorPool, resourceUrl: string, methodSummary: string) {
+export function buildBazaarExtension(
+  _pool: FacilitatorPool,
+  resourceUrl: string,
+  methodSummary: string,
+  isEvm = false
+) {
+  const defaultMethod =
+    methodSummary && !methodSummary.includes(",")
+      ? methodSummary
+      : isEvm
+        ? "eth_blockNumber"
+        : "getSlot";
+  const exampleResult = isEvm ? "0x1" : 480880000;
   return {
-    discoverable: true,
-    category: "blockchain-rpc",
-    tags: [
-      "solana",
-      "evm",
-      "rpc",
-      "uncapped",
-      "yellowstone-grpc",
-      "wss",
-      "x402",
-      "dynamic-pricing",
-    ],
-    facilitators: [...pool.nodes.map((n) => n.url), "holosol-native"],
-    inputSchema: {
-      type: "http",
-      method: "POST",
-      url: resourceUrl,
-      bodyType: "json",
-      bodyFields: {
-        jsonrpc: { type: "string", required: true, default: "2.0" },
-        id: { type: "number", required: true, default: 1 },
-        method: { type: "string", required: true, description: `Solana/EVM JSON-RPC method (e.g. ${methodSummary})` },
-        params: { type: "array", required: false, default: [] },
+    info: {
+      input: {
+        type: "http",
+        method: "POST",
+        bodyType: "json",
+        body: {
+          jsonrpc: "2.0",
+          id: 1,
+          method: defaultMethod,
+          params: [],
+        },
+      },
+      output: {
+        type: "json",
+        example: {
+          jsonrpc: "2.0",
+          id: 1,
+          result: exampleResult,
+        },
       },
     },
-    outputSchema: {
+    schema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
       type: "object",
       properties: {
-        jsonrpc: { type: "string" },
-        id: { type: "number" },
-        result: { description: "Standard JSON-RPC 2.0 result (auto-chunked & merged for uncapped methods)" },
+        input: {
+          type: "object",
+          properties: {
+            type: { type: "string", const: "http" },
+            method: { type: "string", enum: ["POST"] },
+            bodyType: { type: "string", enum: ["json"] },
+            body: {
+              type: "object",
+              properties: {
+                jsonrpc: { type: "string" },
+                id: { type: "number" },
+                method: { type: "string" },
+                params: { type: "array" },
+              },
+              required: ["jsonrpc", "method"],
+            },
+          },
+          required: ["type", "method", "bodyType", "body"],
+          additionalProperties: false,
+        },
+        output: {
+          type: "object",
+          properties: {
+            type: { type: "string" },
+            example: { type: "object" },
+          },
+          required: ["type"],
+        },
       },
+      required: ["input"],
     },
   };
 }

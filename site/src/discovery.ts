@@ -269,7 +269,47 @@ ${chainLines}
 }
 
 export function buildOpenApiSpec() {
+  const evmChains = ALL_14_CHAINS.filter((c) => c.family === "evm");
   const evmSlugs = Object.keys(DEFAULT_EVM_UPSTREAMS);
+  const dynamicPaymentInfo = {
+    protocols: ["x402"],
+    price: { mode: "dynamic", currency: "USD", min: "0.00001", max: "0.01" },
+  };
+  const concreteEvmPaths: Record<string, unknown> = {};
+  for (const chain of evmChains) {
+    concreteEvmPaths[`/evm/${chain.slug}`] = {
+      post: {
+        summary: `${chain.name} (${chain.caip2}) JSON-RPC 2.0 with uncapped eth_getLogs (x402 v2)`,
+        "x-payment-info": dynamicPaymentInfo,
+        "x-x402": { paid: true, freeMethods: ["eth_chainId"], network: chain.caip2 },
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["jsonrpc", "method"],
+                properties: {
+                  jsonrpc: { type: "string", example: "2.0" },
+                  id: { type: "integer", example: 1 },
+                  method: { type: "string", example: "eth_blockNumber" },
+                  params: { type: "array", items: {}, example: [] },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: `${chain.name} JSON-RPC 2.0 result (eth_chainId is free)` },
+          "402": {
+            description: "x402 v2 Payment Required with base64 PAYMENT-REQUIRED header",
+            headers: { "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" } },
+            content: { "application/json": { schema: { $ref: "#/components/schemas/X402PaymentRequiredBody" } } },
+          },
+        },
+      },
+    };
+  }
   return {
     openapi: "3.1.0",
     info: {
@@ -277,6 +317,9 @@ export function buildOpenApiSpec() {
       version: "2.0.0",
       description:
         "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods.",
+      contact: { url: "https://holosol.xyz" },
+      "x-guidance":
+        "Send JSON-RPC 2.0 POST requests to /rpc (Solana) or /evm/{chain} (13 EVM chains). Free probes (getHealth, getVersion, eth_chainId) return HTTP 200 at 0 credits. Paid methods return HTTP 402 with a base64 PAYMENT-REQUIRED header containing x402 v2 accepts[] across PayAI, Kobaru, Ultravioleta, Dexter, Mogami, and native rails; sign and retry with PAYMENT-SIGNATURE.",
       "x-x402": {
         version: 2,
         discoveryUrl: DISCOVERY_URL,
@@ -332,9 +375,27 @@ export function buildOpenApiSpec() {
       "/rpc": {
         post: {
           summary: "Solana Mainnet JSON-RPC 2.0 (x402 v2)",
+          "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, freeMethods: ["getHealth", "getVersion"], network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
           description:
             "Free for getHealth and getVersion. All other methods return HTTP 402 PAYMENT-REQUIRED with live dynamic pricing + agentGuide, or execute on valid PAYMENT-SIGNATURE / Bearer session token.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["jsonrpc", "method"],
+                  properties: {
+                    jsonrpc: { type: "string", example: "2.0" },
+                    id: { type: "integer", example: 1 },
+                    method: { type: "string", example: "getSlot" },
+                    params: { type: "array", items: {}, example: [] },
+                  },
+                },
+              },
+            },
+          },
           responses: {
             "200": { description: "JSON-RPC 2.0 result with PAYMENT-RESPONSE header" },
             "402": {
@@ -345,9 +406,11 @@ export function buildOpenApiSpec() {
           },
         },
       },
+      ...concreteEvmPaths,
       "/evm/{chain}": {
         post: {
           summary: "13-Chain EVM JSON-RPC 2.0 with uncapped auto-split eth_getLogs (x402 v2)",
+          "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, freeMethods: ["eth_chainId"], chains: evmSlugs },
           parameters: [
             {
@@ -370,6 +433,7 @@ export function buildOpenApiSpec() {
       "/ws": {
         get: {
           summary: "Solana Mainnet WebSockets (wss://rpc.holosol.xyz/ws)",
+          "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
           responses: {
             "101": { description: "WebSocket upgrade" },
@@ -380,6 +444,7 @@ export function buildOpenApiSpec() {
       "/grpc": {
         post: {
           summary: "Yellowstone / LaserStream HTTP/2 gRPC (https://grpc.holosol.xyz:443)",
+          "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
           responses: {
             "200": { description: "gRPC stream" },
@@ -390,39 +455,40 @@ export function buildOpenApiSpec() {
       "/snapshots/latest.json": {
         get: {
           summary: "10 Gbps Solana Compact Snapshot Manifest (https://lt1.holosol.xyz/snapshots/latest.json)",
+          security: [],
           "x-x402": { paid: false, snapshotDownloadPaid: true },
           responses: { "200": { description: "Snapshot manifest JSON" } },
         },
       },
       "/.well-known/x402.json": {
-        get: { summary: "x402 v2 payment discovery manifest & live pricing (alias: /.well-known/x402)", responses: { "200": { description: "JSON manifest" } } },
+        get: { summary: "x402 v2 payment discovery manifest & live pricing (alias: /.well-known/x402)", security: [], responses: { "200": { description: "JSON manifest" } } },
       },
       "/.well-known/agent-card.json": {
-        get: { summary: "A2A Agent Card advertising all 14 chains (alias: /.well-known/agent.json)", responses: { "200": { description: "Agent Card JSON" } } },
+        get: { summary: "A2A Agent Card advertising all 14 chains (alias: /.well-known/agent.json)", security: [], responses: { "200": { description: "Agent Card JSON" } } },
       },
       "/.well-known/mcp.json": {
-        get: { summary: "MCP server manifest", responses: { "200": { description: "MCP Manifest JSON" } } },
+        get: { summary: "MCP server manifest", security: [], responses: { "200": { description: "MCP Manifest JSON" } } },
       },
       "/x402/pricing": {
-        get: { summary: "Live dynamic break-even pricing & per-method fee table", responses: { "200": { description: "Pricing JSON" } } },
+        get: { summary: "Live dynamic break-even pricing & per-method fee table", security: [], responses: { "200": { description: "Pricing JSON" } } },
       },
       "/api/fleet-stats": {
-        get: { summary: "Live rolling /hr fleet telemetry, PMF split, funnel, and on-chain treasury floor", responses: { "200": { description: "Fleet stats JSON" } } },
+        get: { summary: "Live rolling /hr fleet telemetry, PMF split, funnel, and on-chain treasury floor", security: [], responses: { "200": { description: "Fleet stats JSON" } } },
       },
       "/api/funnel": {
-        get: { summary: "Real-time x402 conversion funnel & structured drop-off telemetry", responses: { "200": { description: "Funnel telemetry JSON" } } },
+        get: { summary: "Real-time x402 conversion funnel & structured drop-off telemetry", security: [], responses: { "200": { description: "Funnel telemetry JSON" } } },
       },
       "/mcp": {
-        post: { summary: "Model Context Protocol (MCP) JSON-RPC 2.0 server", responses: { "200": { description: "MCP JSON-RPC result" } } },
+        post: { summary: "Model Context Protocol (MCP) JSON-RPC 2.0 server", security: [], responses: { "200": { description: "MCP JSON-RPC result" } } },
       },
       "/llms.txt": {
-        get: { summary: "Concise LLM/agent discovery guide", responses: { "200": { description: "Markdown text" } } },
+        get: { summary: "Concise LLM/agent discovery guide", security: [], responses: { "200": { description: "Markdown text" } } },
       },
       "/llms-full.txt": {
-        get: { summary: "Full 14-chain LLM/agent integration guide", responses: { "200": { description: "Markdown text" } } },
+        get: { summary: "Full 14-chain LLM/agent integration guide", security: [], responses: { "200": { description: "Markdown text" } } },
       },
       "/health": {
-        get: { summary: "Gateway health & live Solana slot probe", responses: { "200": { description: "Health JSON" } } },
+        get: { summary: "Gateway health & live Solana slot probe", security: [], responses: { "200": { description: "Health JSON" } } },
       },
     },
   };
@@ -443,6 +509,29 @@ export function buildRobotsTxt(): string {
     "Sitemap: https://holosol.xyz/sitemap.xml",
     "",
   ].join("\n");
+}
+
+export function buildAiPluginManifest() {
+  return {
+    schema_version: "v1",
+    name_for_human: "Holosol x402 SuperRPC",
+    name_for_model: "holosol_x402_rpc",
+    description_for_human:
+      "Zero-signup 14-chain Solana & EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshots paid per credit over x402 v2.",
+    description_for_model:
+      "Multi-chain Solana + 13 EVM JSON-RPC gateway over x402 v2 with uncapped auto-chunking (getMultipleAccounts 10k, eth_getLogs 500k) and real-time dynamic break-even pricing. Free probes: getHealth, getVersion, eth_chainId. Paid methods return HTTP 402 PAYMENT-REQUIRED.",
+    auth: { type: "none" },
+    api: {
+      type: "openapi",
+      url: "https://holosol.xyz/openapi.json",
+    },
+    logo_url: "https://holosol.xyz/og.svg",
+    contact_email: "ops@holosol.xyz",
+    legal_info_url: "https://holosol.xyz/",
+    x402_discovery_url: DISCOVERY_URL,
+    mcp_manifest_url: "https://holosol.xyz/.well-known/mcp.json",
+    llms_txt_url: "https://holosol.xyz/llms.txt",
+  };
 }
 
 export function buildSitemapXml(): string {

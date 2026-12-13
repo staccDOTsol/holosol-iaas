@@ -1646,17 +1646,21 @@ export function buildPaymentRequired(
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const issuedAt = new Date().toISOString();
 
+  const isEvm = Boolean(affinityChainSlug) || resourceUrl.includes("/evm/");
+
   return {
     x402Version: X402_VERSION,
     ...(errorMsg ? { error: errorMsg } : {}),
     resource: {
       url: resourceUrl,
+      serviceName: "Holosol x402 SuperRPC",
+      tags: ["solana", "evm", "rpc", "uncapped", "x402"],
       description: `Solana/EVM JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr x ${quote.methodUsageMult}x usage x ${quote.callerTierMult}x tier = $${quote.feePerCallUsd.toFixed(6)})`,
       mimeType: "application/json",
     },
     accepts,
     extensions: {
-      bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, methodsSummary),
+      bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, methodsSummary, isEvm),
       "sign-in-with-x": {
         info: {
           domain: "holosol.xyz",
@@ -1766,12 +1770,7 @@ export function build402Response(
     resource: pr.resource,
     accepts: compactAccepts,
     extensions: {
-      bazaar: {
-        discoverable: pr.extensions.bazaar.discoverable,
-        category: pr.extensions.bazaar.category,
-        tags: pr.extensions.bazaar.tags,
-        outputSchema: pr.extensions.bazaar.outputSchema,
-      },
+      bazaar: pr.extensions.bazaar,
       "sign-in-with-x": pr.extensions["sign-in-with-x"],
       dynamicPricing: {
         liveUsdPerCredit: pricing.liveUsdPerCredit,
@@ -1793,6 +1792,16 @@ export function build402Response(
   const body = {
     jsonrpc: "2.0",
     id: rpcId ?? null,
+    x402Version: X402_VERSION,
+    resource: pr.resource,
+    accepts: pr.accepts,
+    extensions: pr.extensions,
+    outputSchema: {
+      input: pr.extensions.bazaar.info.input,
+      output: pr.extensions.bazaar.info.output,
+    },
+    agentGuide: pr.extensions.agentGuide,
+    x402ManifestUrl: "https://holosol.xyz/.well-known/x402.json",
     error: {
       code: JSONRPC_ERR_PAYMENT_REQUIRED,
       message: "Payment Required",
@@ -2624,24 +2633,48 @@ export async function handleRpcPost(
   const url = new URL(request.url);
   const resourceUrl = `${url.origin}${url.pathname === "/" ? "/rpc" : url.pathname}`;
 
+  const isEvmRoute = Boolean(upstreamOverride?.planeLabel?.startsWith("evm-"));
+  const defaultProbeMethod = isEvmRoute ? "eth_blockNumber" : "getSlot";
+  const hasAnyPaymentOrAuth = Boolean(
+    request.headers.get(HEADER_PAYMENT_SIGNATURE) ||
+      request.headers.get("x-payment") ||
+      request.headers.get("x-holosol-session") ||
+      extractApiKey(request, url)
+  );
+
   let rawBody: string;
   let parsed: unknown;
   try {
     rawBody = await request.text();
-    parsed = JSON.parse(rawBody);
+    if (!rawBody.trim() && !hasAnyPaymentOrAuth) {
+      // Unauthenticated empty probe (e.g. x402scan / Bazaar crawler): return standard HTTP 402 challenge instead of 400
+      parsed = { jsonrpc: "2.0", id: 1, method: defaultProbeMethod, params: [] };
+      rawBody = JSON.stringify(parsed);
+    } else {
+      parsed = JSON.parse(rawBody);
+    }
   } catch {
-    return Response.json(
-      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON" } },
-      { status: 400, headers: { "access-control-allow-origin": "*" } }
-    );
+    if (!hasAnyPaymentOrAuth) {
+      parsed = { jsonrpc: "2.0", id: 1, method: defaultProbeMethod, params: [] };
+      rawBody = JSON.stringify(parsed);
+    } else {
+      return Response.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON" } },
+        { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
   }
 
   const isBatch = Array.isArray(parsed);
-  const reqs: JsonRpcRequest[] = isBatch
+  let reqs: JsonRpcRequest[] = isBatch
     ? parsed.filter((x): x is JsonRpcRequest => Boolean(x && typeof x === "object" && typeof (x as JsonRpcRequest).method === "string"))
     : parsed && typeof parsed === "object" && typeof (parsed as JsonRpcRequest).method === "string"
       ? [parsed as JsonRpcRequest]
       : [];
+
+  if (reqs.length === 0 && !hasAnyPaymentOrAuth) {
+    reqs = [{ jsonrpc: "2.0", id: 1, method: defaultProbeMethod, params: [] }];
+  }
 
   if (reqs.length === 0) {
     return Response.json(
