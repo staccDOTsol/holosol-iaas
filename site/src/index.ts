@@ -1475,6 +1475,10 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .f-step .fv { font-size:15px; font-weight:900; margin-top:1px; }
   .f-step .fs { font-size:10px; color:var(--mut); margin-top:1px; }
   .drop-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:7px; font-size:10.5px; }
+  .proof-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; background:linear-gradient(90deg,#091914,#0c1421); border:1px solid #265f4b; border-radius:10px; padding:8px 12px; margin-top:8px; }
+  .proof-pills { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:11px; }
+  .proof-cta { background:var(--acc); color:#04120b; border-radius:6px; padding:5px 11px; font:900 11.5px inherit; text-decoration:none; white-space:nowrap; }
+  .proof-cta:hover { filter:brightness(1.08); }
   .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; min-width:0; }
   .node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; font-size:11.5px; }
   .node-top b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
@@ -1571,6 +1575,18 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     <div class="tier-mini" id="tier-mini">
       ${p.tiers.map((t) => `<span><b>${escHtml(t.label)}</b> · ${t.breakEvenRps.toFixed(2)} RPS · ${t.promotionProgressPct.toFixed(0)}%</span>`).join("")}
     </div>
+  </section>
+
+  <section class="proof-bar">
+    <div class="proof-pills">
+      <b class="hi">LIVE PROOF: FTL</b>
+      <span class="pill">$500-$2.5k/mo &rarr; $0 INCR</span>
+      <span class="pill">11 &rarr; 37 SOLANA DEXS</span>
+      <span class="pill">450 MB · lt-1 €0.265/hr</span>
+      <span class="pill">DAS + WSS + lp-zap 1bp</span>
+      <span class="pill warn">8 APPS · 25+ RPS SHARED</span>
+    </div>
+    <a class="proof-cta" href="https://ftl.holosol.xyz" target="_blank" rel="noopener">Open FTL &#8599;</a>
   </section>
 
   <section class="split">

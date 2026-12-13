@@ -211,6 +211,13 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 
 ## Uncapped Auto-Chunked Methods
 - getMultipleAccounts (10k keys), getSignatureStatuses (10k sigs), getSignaturesForAddress (10k limit), getBlocks (5M slots), eth_getLogs (500k blocks on all 13 EVM chains), JSON-RPC batches (500 calls)
+
+## Live Proof: FTL (https://ftl.holosol.xyz)
+- FTL (Social LP Aggregator + Atomic Composer) was sunset at $500 to $2,500+/mo incumbent RPC/DAS/stream + Fly compute bills (11 DEXs).
+- Revived LIVE on Holosol at $0 incremental RPC/compute (450 MB RSS on holosol-lt-1 at EUR 0.265/hr).
+- Expanded from 11 to 37 Solana LP DEXs streaming live over Holosol WSS + DAS.
+- Atomic mainnet lp-zap v4 Composer (ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ, 1 bp fee).
+- Shares holosol-lt-1 cleanly with 7 other live apps at 25+ combined RPS.
 `;
 }
 
@@ -265,6 +272,13 @@ ${chainLines}
 - \`GET https://holosol.xyz/.well-known/mcp.json\` & \`POST https://holosol.xyz/mcp\`
 - \`GET https://holosol.xyz/openapi.json\` | \`GET https://holosol.xyz/sitemap.xml\`
 - \`GET https://holosol.xyz/api/fleet-stats\` | \`GET https://holosol.xyz/api/funnel\` | \`GET https://holosol.xyz/x402/pricing\`
+
+## 7. Live Proof: FTL (https://ftl.holosol.xyz)
+- **FTL (Social LP Aggregator + Atomic Composer)**: previously sunset at \`$500 to $2,500+/mo\` incumbent RPC/DAS/stream + Fly bills (\`11\` DEXs).
+- Revived LIVE on Holosol at \`$0\` incremental RPC/compute (\`450 MB\` RSS on \`holosol-lt-1\` \`EUR 0.265/hr\`).
+- Expanded \`11 -> 37\` Solana LP DEXs with live DAS + WSS streaming.
+- Mainnet atomic \`lp-zap\` v4 Composer (\`ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ\`, \`1 bp\`).
+- Shares \`holosol-lt-1\` cleanly with 7 other live apps at \`25+ RPS\`.
 `;
 }
 

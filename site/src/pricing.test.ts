@@ -774,6 +774,8 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain("Edge Upstream ($49/mo)");
     expect(html).toContain("Active holosol-lt-1");
     expect(html).toContain("Scale 2x Leaf");
+    expect(html).toContain("LIVE PROOF: FTL");
+    expect(html).toContain("https://ftl.holosol.xyz");
     expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
     expect(html).not.toContain("holosol-eu-1");
     } finally {
@@ -1320,11 +1322,16 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
 
       const rLlms = await worker.fetch(new Request("https://holosol.xyz/llms.txt"), TEST_ENV);
       expect(rLlms.status).toBe(200);
-      expect(await rLlms.text()).toContain("robinhood");
+      const llmsTxt = await rLlms.text();
+      expect(llmsTxt).toContain("robinhood");
+      expect(llmsTxt).toContain("https://ftl.holosol.xyz");
+      expect(llmsTxt).toContain("37 Solana LP DEXs");
 
       const rLlmsFull = await worker.fetch(new Request("https://holosol.xyz/llms-full.txt"), TEST_ENV);
       expect(rLlmsFull.status).toBe(200);
-      expect(await rLlmsFull.text()).toContain("PAYMENT-SIGNATURE");
+      const llmsFullTxt = await rLlmsFull.text();
+      expect(llmsFullTxt).toContain("PAYMENT-SIGNATURE");
+      expect(llmsFullTxt).toContain("https://ftl.holosol.xyz");
 
       const rOpenApi = await worker.fetch(new Request("https://holosol.xyz/openapi.json"), TEST_ENV);
       expect(rOpenApi.status).toBe(200);

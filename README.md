@@ -9,6 +9,14 @@ Single-domain (`https://rpc.holosol.xyz`), zero-signup **Solana + 5-Chain EVM (`
 
 > **Ecosystem Mesh**: **[holosol.xyz](https://holosol.xyz)** (Bare-metal x402 v2 RPC, live fleet P&L & Cherry IaaS) ↔ **[noflowers.fyi](https://noflowers.fyi)** (`NOFLOWERS` ERC-20 `0xF761f24d99Df4717DE6ba8d5543b39440a6B726b` on Elysium `99901` — official Day-1 x402 payment rail alongside Solana USDC & SOL) ↔ **[torosol.fun](https://torosol.fun)** (live Solana LST dApp migrating off `$49/mo` Helius flat tiers onto Holosol x402).
 
+## Live Proof: FTL ([ftl.holosol.xyz](https://ftl.holosol.xyz))
+
+- **Previous incumbent stack**: `FTL` (Social LP Aggregator + Atomic Composer) was sunset under `$500 to $2,500+/mo` incumbent RPC, DAS, stream, and Fly compute bills covering `11` DEXs.
+- **Revived on Holosol**: running live at **`$0` incremental RPC and compute** (`450 MB` RSS on `holosol-lt-1` at `EUR 0.265/hr`).
+- **Expanded DEX coverage**: `11 -> 37` Solana LP DEXs streaming live over Holosol WSS and DAS.
+- **On-chain Composer**: mainnet `lp-zap` v4 (`ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ`, `1 bp` fee).
+- **Shared fleet load**: co-hosted cleanly on `holosol-lt-1` alongside 7 other live apps at `25+` combined RPS.
+
 ## Components (All Day 1)
 
 - **`crates/holo-common`**: x402 v2 wire structs (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`, `SIGN-IN-WITH-X`, `batch-settlement` 175-byte Ed25519 vouchers), JSON-RPC 2.0 single/batch parser, EVM method classifier (`eth_blockNumber`/`eth_gasPrice`/`eth_chainId` short-TTL cache, finalized block/receipt cache, `eth_getLogs`/`debug_trace*` admission floors), dynamic execution-cost metering (`cache_hit ? 1 : floor + bytes/128KiB + exec_us/25ms`), and zero-bloat Solana legacy/v0 wire tx decoder + `feePayer` co-signer.
