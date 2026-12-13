@@ -1697,10 +1697,10 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
                 ? `${g.expectedValueBps >= 0 ? "+" : ""}${g.expectedValueBps} bps`
                 : "LIVE";
           const ch = (g.chains?.[0] ?? "solana").toUpperCase();
-          return `<tr><td><span class="dot-sm"></span><b>${escHtml(g.gameId)}</b></td><td><span class="pill mut-p">${escHtml(ch)}</span></td><td class="num hi">${escHtml(evTxt)}</td><td class="num"><button class="copy-mini" type="button" data-copy="${escHtml(g.verifyCurl)}">Play</button></td></tr>`;
+          return `<tr><td><span class="dot-sm"></span><b>${escHtml(g.gameId)}</b></td><td class="col-chain"><span class="pill mut-p">${escHtml(ch)}</span></td><td class="num hi">${escHtml(evTxt)}</td><td class="num"><button class="copy-mini" type="button" data-copy="${escHtml(g.verifyCurl)}">Play</button></td></tr>`;
         })
         .join("")
-    : `<tr><td><span class="dot-sm"></span><b>${escHtml(ssrTopGameId)}</b></td><td><span class="pill mut-p">${escHtml(ssrTopGameChain)}</span></td><td class="num hi">${escHtml(ssrTopGameEv)}</td><td class="num"><button class="copy-mini" type="button" data-copy="${escHtml(ssrTopGameCurl)}">Play</button></td></tr>`;
+    : `<tr><td><span class="dot-sm"></span><b>${escHtml(ssrTopGameId)}</b></td><td class="col-chain"><span class="pill mut-p">${escHtml(ssrTopGameChain)}</span></td><td class="num hi">${escHtml(ssrTopGameEv)}</td><td class="num"><button class="copy-mini" type="button" data-copy="${escHtml(ssrTopGameCurl)}">Play</button></td></tr>`;
 
   const initialEventsHtml = stats.recentEvents
     .map(
@@ -1764,6 +1764,9 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     .arena-spot-ev { font-size:17px; }
     .mk .v { font-size:14px; }
     th, td { padding:5px 3px; font-size:10.5px; }
+    .arena-tbl { table-layout:fixed; width:100%; }
+    .arena-tbl .col-chain { display:none; }
+    .arena-tbl td:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   }
   .top-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; background:var(--card); border:1px solid #224a3c; border-radius:12px; padding:12px 14px; }
   .brand-left { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
@@ -2050,8 +2053,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <div class="arena-disc">Half-Kelly default · 0 custody · unsigned tx/calldata only · 5 free allocs/10m then x402 v2</div>
     </div>
     <div style="overflow-x:auto;">
-      <table>
-        <thead><tr><th>Game</th><th>Chain</th><th class="num">EV / APR</th><th class="num">Action</th></tr></thead>
+      <table class="arena-tbl">
+        <thead><tr><th>Game</th><th class="col-chain">Chain</th><th class="num" style="width:92px;">EV / APR</th><th class="num" style="width:54px;">Action</th></tr></thead>
         <tbody id="arena-tbody">${ssrArenaRowsHtml}</tbody>
       </table>
     </div>
@@ -2281,7 +2284,7 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
           var ev = g.netAprPct != null ? Number(g.netAprPct).toFixed(1) + "% APR" : (g.expectedValueBps != null ? (g.expectedValueBps >= 0 ? "+" : "") + g.expectedValueBps + " bps" : "LIVE");
           var ch = (Array.isArray(g.chains) && g.chains[0] ? String(g.chains[0]) : "solana").toUpperCase();
           var cmd = g.verifyCurl || ("curl -s " + (g.endpoint || "https://holosol.xyz/api/x402/arena"));
-          return '<tr><td><span class="dot-sm"></span><b>' + esc(g.gameId) + '</b></td><td><span class="pill mut-p">' + esc(ch) + '</span></td><td class="num hi">' + esc(ev) + '</td><td class="num"><button class="copy-mini" type="button" data-copy="' + esc(cmd) + '">Play</button></td></tr>';
+          return '<tr><td><span class="dot-sm"></span><b>' + esc(g.gameId) + '</b></td><td class="col-chain"><span class="pill mut-p">' + esc(ch) + '</span></td><td class="num hi">' + esc(ev) + '</td><td class="num"><button class="copy-mini" type="button" data-copy="' + esc(cmd) + '">Play</button></td></tr>';
         }).join("");
       }
       var cb = document.getElementById("arena-combos");
