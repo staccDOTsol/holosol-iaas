@@ -5,7 +5,8 @@ export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
 export const GAME_SCHEMA_VERSION = "holosol.game.v1";
 export const ARENA_CACHE_TTL_MS = 15_000;
 export const WARES_CACHE_TTL_MS = 30_000;
-export const SIBLING_FETCH_TIMEOUT_MS = 3_500;
+export const SIBLING_FETCH_TIMEOUT_MS = 5_000;
+export const SIBLING_LKG_TTL_MS = 5 * 60_000;
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
 
 export interface SiblingOriginConfig {
@@ -328,6 +329,7 @@ export interface ArenaCacheState {
   wares: DynamicWaresPayload | null;
   waresAtMs: number;
   lastRefreshKickMs: number;
+  lkgByProduct: Map<string, { status: ArenaOriginStatus; games: ArenaGameEntry[]; savedAtMs: number }>;
 }
 
 export function createArenaCacheState(): ArenaCacheState {
@@ -337,6 +339,7 @@ export function createArenaCacheState(): ArenaCacheState {
     wares: null,
     waresAtMs: 0,
     lastRefreshKickMs: 0,
+    lkgByProduct: new Map(),
   };
 }
 
@@ -927,9 +930,27 @@ export async function fetchArenaSnapshot(
   const fetchFn = opts.fetchFn ?? fetch;
 
   // Never store/share unsettled Promises across Cloudflare Worker requests (caches resolved values only!)
-  const siblingResults = await Promise.all(
+  const rawSiblingResults = await Promise.all(
     ARENA_SIBLING_ORIGINS.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
   );
+  const siblingResults = rawSiblingResults.map((res) => {
+    if (res.status.status === "live") {
+      cache.lkgByProduct.set(res.status.product, {
+        status: res.status,
+        games: res.games,
+        savedAtMs: nowMs,
+      });
+      return res;
+    }
+    const lkg = cache.lkgByProduct.get(res.status.product);
+    if (lkg && nowMs - lkg.savedAtMs < SIBLING_LKG_TTL_MS) {
+      return {
+        status: { ...lkg.status, rttMs: res.status.rttMs },
+        games: lkg.games,
+      };
+    }
+    return res;
+  });
   const nativeGames = buildHolosolNativeGames(ctx);
   const holosolOriginStatus: ArenaOriginStatus = {
     product: "holosol",
