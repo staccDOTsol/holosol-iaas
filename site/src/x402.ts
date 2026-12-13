@@ -893,16 +893,24 @@ function getOrCreateCallerStage(
   return c;
 }
 
+function normalizeFunnelAttempt(rec: FunnelAttemptRecord): FunnelAttemptRecord {
+  const cleanUa = redactSecrets(rec.ua ?? "");
+  const bucket: CallerBucket =
+    cleanUa && STACC_FLEET_UA_RE.test(cleanUa) ? "stacc" : rec.bucket;
+  return {
+    ...rec,
+    bucket,
+    path: redactSecrets(rec.path ?? ""),
+    ua: cleanUa,
+    ...(rec.reason ? { reason: redactSecrets(rec.reason) } : {}),
+  };
+}
+
 function pushFunnelAttempt(
   runtime: EdgeRuntime,
   rec: FunnelAttemptRecord
 ): void {
-  const safeRec: FunnelAttemptRecord = {
-    ...rec,
-    path: redactSecrets(rec.path),
-    ua: redactSecrets(rec.ua),
-    ...(rec.reason ? { reason: redactSecrets(rec.reason) } : {}),
-  };
+  const safeRec = normalizeFunnelAttempt(rec);
   runtime.funnel.recentAttempts.unshift(safeRec);
   if (runtime.funnel.recentAttempts.length > 25) {
     runtime.funnel.recentAttempts.length = 25;
@@ -1114,7 +1122,7 @@ export function buildFunnelSnapshot(
     external: extRes.summary,
     stacc: staccRes.summary,
     dropoffs,
-    recentAttempts: runtime.funnel.recentAttempts.slice(0, 20),
+    recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
     topPaths: redactCountMap(upstreamExt?.top_paths ?? upstreamExt?.topPaths),
     topUas: redactCountMap(upstreamExt?.top_uas ?? upstreamExt?.topUas),
     topStatuses: redactCountMap(upstreamExt?.top_statuses ?? upstreamExt?.topStatuses),
@@ -1289,7 +1297,9 @@ export async function hydrateTelemetryFromKv(
       }
     }
     if (Array.isArray(blob.recentAttempts) && runtime.funnel.recentAttempts.length === 0) {
-      runtime.funnel.recentAttempts.push(...blob.recentAttempts.slice(0, 20));
+      runtime.funnel.recentAttempts.push(
+        ...blob.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt)
+      );
     }
     if (Array.isArray(blob.rollingExtBuckets)) {
       const cutoff60 = Math.floor(nowMs / 60_000) - 59;
@@ -1381,7 +1391,7 @@ export async function persistTelemetryToKv(
       extDropoffs: Array.from(mergedDropoffs.values())
         .sort((a, b) => b.count - a.count)
         .slice(0, 32),
-      recentAttempts: runtime.funnel.recentAttempts.slice(0, 20),
+      recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
       rollingExtBuckets: Array.from(mergedByMin.values()).sort((a, b) => a.minute - b.minute),
       lastUpstreamRaw: runtime.funnel.lastUpstreamRaw ?? prev.lastUpstreamRaw ?? null,
     };

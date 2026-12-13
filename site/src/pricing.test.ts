@@ -2738,4 +2738,57 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     );
     expect(ext.bucket).toBe("external");
   });
+
+  test("#578 regression: KV-hydrated fleet UAs in recentAttempts reclassify to stacc & concurrent wares.json requests never share unsettled Promises", async () => {
+    const now = Date.UTC(2026, 11, 13, 15, 20, 0);
+    const kvStore = new Map<string, string>();
+    kvStore.set(
+      "telemetry:v1",
+      JSON.stringify({
+        updatedAtMs: now - 5_000,
+        staccPaidCalls: 0,
+        staccSettledUsd: 0,
+        extPaidCalls: 0,
+        extSettledUsd: 0,
+        extDropoffs: [],
+        recentAttempts: [
+          { ts: "15:10:00", bucket: "external", stage: "challenged_402", method: "getSlot", path: "/rpc", status: 402, ua: "starswar-x402/1.0" },
+          { ts: "15:10:01", bucket: "external", stage: "challenged_402", method: "getSlot", path: "/rpc", status: 402, ua: "holosol-x402/2 (+https://holosol.xyz)" },
+          { ts: "15:10:02", bucket: "external", stage: "challenged_402", method: "getSlot", path: "/rpc", status: 402, ua: "curl/8.7.1" },
+        ],
+      })
+    );
+    const kv = {
+      async get(k: string) {
+        return kvStore.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        kvStore.set(k, v);
+      },
+    };
+    const rt = createEdgeRuntime();
+    await hydrateTelemetryFromKv({ ...TEST_ENV, HOLOSOL_TELEMETRY_KV: kv }, rt, now);
+    const snap = buildFunnelSnapshot(rt, null, now);
+    expect(snap.recentAttempts.find((r) => r.ua === "starswar-x402/1.0")?.bucket).toBe("stacc");
+    expect(snap.recentAttempts.find((r) => r.ua.startsWith("holosol-x402/"))?.bucket).toBe("stacc");
+    expect(snap.recentAttempts.find((r) => r.ua === "curl/8.7.1")?.bucket).toBe("external");
+
+    // Verify concurrent GET /api/x402/wares.json?context=... never throw cross-request Promise errors
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "not found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      const [r1, r2] = await Promise.all([
+        worker.fetch(new Request("https://holosol.xyz/api/x402/wares.json?fresh=1&context=ftl"), TEST_ENV),
+        worker.fetch(new Request("https://holosol.xyz/api/x402/wares.json?fresh=1&context=solana"), TEST_ENV),
+      ]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

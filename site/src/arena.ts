@@ -327,7 +327,7 @@ export interface ArenaCacheState {
   snapshotAtMs: number;
   wares: DynamicWaresPayload | null;
   waresAtMs: number;
-  refreshing: Promise<ArenaSnapshot> | null;
+  lastRefreshKickMs: number;
 }
 
 export function createArenaCacheState(): ArenaCacheState {
@@ -336,7 +336,7 @@ export function createArenaCacheState(): ArenaCacheState {
     snapshotAtMs: 0,
     wares: null,
     waresAtMs: 0,
-    refreshing: null,
+    lastRefreshKickMs: 0,
   };
 }
 
@@ -924,76 +924,65 @@ export async function fetchArenaSnapshot(
   if (!opts.forceFresh && cache.snapshot && nowMs - cache.snapshotAtMs < ARENA_CACHE_TTL_MS) {
     return cache.snapshot;
   }
-  if (!opts.forceFresh && cache.refreshing) {
-    return cache.refreshing;
-  }
   const fetchFn = opts.fetchFn ?? fetch;
 
-  const work = (async (): Promise<ArenaSnapshot> => {
-    const siblingResults = await Promise.all(
-      ARENA_SIBLING_ORIGINS.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
-    );
-    const nativeGames = buildHolosolNativeGames(ctx);
-    const holosolOriginStatus: ArenaOriginStatus = {
-      product: "holosol",
-      name: "Holosol 14-Chain SuperRPC & Compact Snapshots",
-      origin: "https://holosol.xyz",
-      gamesUrl: "https://holosol.xyz/api/x402/arena",
-      mcpUrl: "https://holosol.xyz/mcp",
-      status: "live",
-      httpStatus: 200,
-      rttMs: 0,
-      gamesCount: nativeGames.length,
-      playableCount: nativeGames.filter((g) => g.playableNow).length,
-      slotOrBlock: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
-    };
+  // Never store/share unsettled Promises across Cloudflare Worker requests (caches resolved values only!)
+  const siblingResults = await Promise.all(
+    ARENA_SIBLING_ORIGINS.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
+  );
+  const nativeGames = buildHolosolNativeGames(ctx);
+  const holosolOriginStatus: ArenaOriginStatus = {
+    product: "holosol",
+    name: "Holosol 14-Chain SuperRPC & Compact Snapshots",
+    origin: "https://holosol.xyz",
+    gamesUrl: "https://holosol.xyz/api/x402/arena",
+    mcpUrl: "https://holosol.xyz/mcp",
+    status: "live",
+    httpStatus: 200,
+    rttMs: 0,
+    gamesCount: nativeGames.length,
+    playableCount: nativeGames.filter((g) => g.playableNow).length,
+    slotOrBlock: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+  };
 
-    const origins: ArenaOriginStatus[] = [holosolOriginStatus, ...siblingResults.map((r) => r.status)];
-    const allGames: ArenaGameEntry[] = [
-      ...nativeGames,
-      ...siblingResults.flatMap((r) => r.games),
-    ].sort((a, b) => scoreGameForRanking(b) - scoreGameForRanking(a));
+  const origins: ArenaOriginStatus[] = [holosolOriginStatus, ...siblingResults.map((r) => r.status)];
+  const allGames: ArenaGameEntry[] = [
+    ...nativeGames,
+    ...siblingResults.flatMap((r) => r.games),
+  ].sort((a, b) => scoreGameForRanking(b) - scoreGameForRanking(a));
 
-    const playableGames = allGames.filter((g) => g.playableNow);
-    const readOnlyOrPausedGames = allGames.filter((g) => !g.playableNow);
-    const baseAssets = resolveFleetBaseAssets(allGames);
-    const yzMatrix = computeYzMatrix(allGames, baseAssets);
-    const combos = buildArenaCombos(allGames, origins, ctx);
+  const playableGames = allGames.filter((g) => g.playableNow);
+  const readOnlyOrPausedGames = allGames.filter((g) => !g.playableNow);
+  const baseAssets = resolveFleetBaseAssets(allGames);
+  const yzMatrix = computeYzMatrix(allGames, baseAssets);
+  const combos = buildArenaCombos(allGames, origins, ctx);
 
-    const snapshot: ArenaSnapshot = {
-      schema: ARENA_SCHEMA_VERSION,
-      updatedAt: new Date(nowMs).toISOString(),
-      cacheTtlSec: Math.round(ARENA_CACHE_TTL_MS / 1000),
-      productsChecked: origins.length,
-      productsLive: origins.filter((o) => o.status === "live").length,
-      totalVerifiableGames: allGames.length,
-      playableGamesCount: playableGames.length,
-      readOnlyOrPausedCount: readOnlyOrPausedGames.length,
-      claimEndpoint: "https://holosol.xyz/x402/claim",
-      allocateEndpoint: "https://holosol.xyz/api/x402/arena/allocate",
-      waresEndpoint: "https://holosol.xyz/api/x402/wares.json",
-      origins,
-      playableGames,
-      readOnlyOrPausedGames,
-      games: allGames,
-      baseAssets,
-      yzMatrix,
-      combos,
-    };
+  const snapshot: ArenaSnapshot = {
+    schema: ARENA_SCHEMA_VERSION,
+    updatedAt: new Date(nowMs).toISOString(),
+    cacheTtlSec: Math.round(ARENA_CACHE_TTL_MS / 1000),
+    productsChecked: origins.length,
+    productsLive: origins.filter((o) => o.status === "live").length,
+    totalVerifiableGames: allGames.length,
+    playableGamesCount: playableGames.length,
+    readOnlyOrPausedCount: readOnlyOrPausedGames.length,
+    claimEndpoint: "https://holosol.xyz/x402/claim",
+    allocateEndpoint: "https://holosol.xyz/api/x402/arena/allocate",
+    waresEndpoint: "https://holosol.xyz/api/x402/wares.json",
+    origins,
+    playableGames,
+    readOnlyOrPausedGames,
+    games: allGames,
+    baseAssets,
+    yzMatrix,
+    combos,
+  };
 
-    cache.snapshot = snapshot;
-    cache.snapshotAtMs = nowMs;
-    cache.wares = buildDynamicWaresPayload(snapshot, ctx);
-    cache.waresAtMs = nowMs;
-    return snapshot;
-  })();
-
-  cache.refreshing = work;
-  try {
-    return await work;
-  } finally {
-    if (cache.refreshing === work) cache.refreshing = null;
-  }
+  cache.snapshot = snapshot;
+  cache.snapshotAtMs = nowMs;
+  cache.wares = buildDynamicWaresPayload(snapshot, ctx);
+  cache.waresAtMs = nowMs;
+  return snapshot;
 }
 
 function pickCompactObj(obj: Record<string, unknown>, maxKeys = 4): Record<string, unknown> {

@@ -2426,8 +2426,9 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
 function scheduleWaresRefresh(env: Env, waitUntil?: (p: Promise<unknown>) => void): void {
   const nowMs = Date.now();
   if (arenaCache.wares && nowMs - arenaCache.waresAtMs < WARES_CACHE_TTL_MS) return;
-  if (arenaCache.refreshing) return;
+  if (nowMs - arenaCache.lastRefreshKickMs < 10_000) return;
   if (!waitUntil) return;
+  arenaCache.lastRefreshKickMs = nowMs;
   waitUntil(getLiveArenaSnapshot(env, false).catch(() => {}));
 }
 
