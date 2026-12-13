@@ -3199,7 +3199,10 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     expect(jWk.t22VerifyEndpoint).toBe("https://holosol.xyz/api/x402/t22/{mint}");
     expect(jWk.onchainRegistry.holoEscrowProgram).toBe("4GMGc9aorW8GAWhAY3GrskuEX5PWnxwka9XGvYvz8Fvj");
     expect(jWk.onchainRegistry.programs.blenderVenue).toBe("34xEGh8xQdeovFrvP4owSYFsSFWRXyPbfeRe23qHWsbT");
-    expect(Object.keys(jWk.onchainRegistry.programs).length).toBeGreaterThanOrEqual(12);
+    expect(jWk.onchainRegistry.programs.rayGaugesReactor).toBe("6cTQx6vvnJomCoKVa5buNyjzUGu2B8odyG4eD9D6mfwL");
+    expect(jWk.onchainRegistry.programs.kashLongtail).toBe("826BVFL3MTKJgc81BbLhdQYBYYgDRzTBXJCTnoBpUX4H");
+    expect(jWk.onchainRegistry.programs.maxtierSolana).toBe("FKmWqyTjigXye2escSanximyM8N6pm4SPdQCeNi6n9EH");
+    expect(Object.keys(jWk.onchainRegistry.programs).length).toBe(22);
 
     // 2. Build a wire-exact synthetic Token-2022 mint with inline TokenMetadata TLV (type 19) containing x402:v=2
     const enc = new TextEncoder();
