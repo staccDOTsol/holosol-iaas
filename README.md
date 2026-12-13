@@ -18,7 +18,22 @@ Single-domain (`https://rpc.holosol.xyz`), zero-signup **Solana + 5-Chain EVM (`
 - **`programs/holo-escrow`**: On-chain Solana SBF escrow program for `batch-settlement` monotonic Ed25519 voucher settlement via native `Ed25519SigVerify` precompile introspection.
 - **`crates/holo-bench`**: Multi-stage async RPS ramp tester (`50 -> 200 -> 500 -> 1500+ RPS`) reporting achieved RPS, p50/p95/p99, cache hit rate, and actual dynamic credits charged.
 - **`sdk/x402-solana`**: `@holosol/x402-solana` drop-in `createX402Fetch`, `connectX402WebSocket`, `VoucherSigner`, `buildElysiumNoFlowersPayload`, and `deployDedicatedCherryNode` for `@solana/web3.js` / `@solana/kit` / `torosol.fun`.
+- **`sdks/`**: Zero-bloat drop-in local HTTP proxy (`sdks/holosol-proxy`, zero runtime deps, `127.0.0.1:8899` Solana + `127.0.0.1:8545/:chain` for all 13 EVM chains) and multi-language x402 v2 SDKs (`sdks/js`, `sdks/python`, `sdks/rust/holosol-x402-client`, `sdks/go/holosolx402`).
 - **`deploy/cherry/`**: Automated 3-node FRA + CHI Cherry Servers bare-metal provisioner (`provision_fleet.py`), `cloud-init-leaf.sh`, `cloud-init-indexer.sh`, and `torosol-cutover.env.example`.
+
+## Ecosystem Adapters & Native SDK Forks
+
+- **14 Drop-In Adapters, CLI Kit, Agent Plugins, IDE MCP Configs & API Collections**: [staccDOTsol/holosol-adapters](https://github.com/staccDOTsol/holosol-adapters) (`wagmi`, `anchor`, `web3py`, `solana-py`, `go`, `cli-kit`, `defi-bots`, `langchain`, `ai-sdk`, `eliza-plugin-holosol`, `solana-agent-kit-holosol`, `ide-mcp-configs`, `a2a-crewai`, `api-collections`)
+- **Public SDK Forks (Native x402 v2 SuperRPC Support)**:
+  - [`staccDOTsol/solana-web3.js`](https://github.com/staccDOTsol/solana-web3.js/tree/feat/holosol-x402-rpc) (`feat/holosol-x402-rpc`)
+  - [`staccDOTsol/kit`](https://github.com/staccDOTsol/kit/tree/feat/holosol-x402-transport) (`feat/holosol-x402-transport`)
+  - [`staccDOTsol/viem`](https://github.com/staccDOTsol/viem/tree/feat/holosol-x402-transport) (`feat/holosol-x402-transport`)
+  - [`staccDOTsol/ethers.js`](https://github.com/staccDOTsol/ethers.js/tree/feat/holosol-x402-provider) (`feat/holosol-x402-provider`)
+- **Live Proof (37-DEX Solana LP Aggregator & Mainnet `lp-zap` Composer)**: [staccDOTsol/ftl](https://github.com/staccDOTsol/ftl) ([https://ftl.holosol.xyz](https://ftl.holosol.xyz))
+
+## License
+
+MIT. See [LICENSE](./LICENSE).
 
 ## Quick Verification
 
