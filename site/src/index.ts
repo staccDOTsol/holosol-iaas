@@ -1,6 +1,16 @@
 import { getOgPngBytes } from "./og-image";
 import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
 import {
+  ARENA_CACHE_TTL_MS,
+  HolosolNativeArenaContext,
+  WARES_CACHE_TTL_MS,
+  buildDynamicWaresPayload,
+  computeArenaAllocation,
+  createArenaCacheState,
+  fetchArenaSnapshot,
+  getCachedWaresFast,
+} from "./arena";
+import {
   DEFAULT_PRICING_CONFIG,
   DynamicPricingSnapshot,
   HELIUS_EDGE_BURN_USD_PER_HR,
@@ -51,6 +61,8 @@ import {
   getLiveBucketEwmaCreditsPerHr,
   getLiveEwmaCreditsPerHr,
   getMethodFeesSnapshot,
+  getRuntimeTopEvHeader,
+  handleArenaAllocatePost,
   handleClaimInfoGet,
   handleClaimPost,
   handleRpcPost,
@@ -413,6 +425,8 @@ interface NodeMetricsPayload {
   externalReqs?: number;
   external_402s?: number;
   external402s?: number;
+  external_402s_60m?: number;
+  external402s60m?: number;
   external_unique_callers?: number;
   externalUniqueCallers?: number;
   unique_external_callers?: number;
@@ -738,6 +752,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   let upstreamReportedFleetOk = 0;
   let upstreamReportedFleetRps = 0;
   let upstreamExtReqsReported = 0;
+  let upstreamExt402s60m = 0;
   let upstreamExtUniqueCallers = 0;
   let earliestStartedAtUnix = runtime.metrics.startedAtUnix;
   const mergedUpstreamFunnel: UpstreamExternalFunnel = {
@@ -782,6 +797,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       asNum(m?.x402Challenges),
       asNum(m?.external_402s ?? m?.external402s)
     );
+    upstreamExt402s60m += asNum(m?.external_402s_60m ?? m?.external402s60m);
     const nodeX402Settlements = asNum(m?.x402Settlements);
     const nodeExtReqs = Math.max(
       asNum(m?.external_reqs ?? m?.externalReqs),
@@ -1130,7 +1146,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     1,
     Math.round(liveBurnUsdPerHr / (pricing.liveUsdPerCredit * DEFAULT_PRICING_CONFIG.avgCreditsPerReq))
   );
-  // Single unified monotonic 15m rolling window for BOTH PMF External and Funnel Strip (resilient to lt-1 log truncates!)
+  // Single unified monotonic 15m rolling window for BOTH PMF External and Funnel Strip (#563 restart-safe!)
   const rollingWindowMinutes = 15;
   const rollingWindowHrs = rollingWindowMinutes / 60;
   const unifiedUpstreamInput: UpstreamExternalFunnel = {
@@ -1139,9 +1155,18 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     settled_200: Math.max(mergedUpstreamFunnel.settled_200 ?? 0, upstreamExtPaid),
   };
   const rollingUpstream15m = ingestUpstreamFunnelDelta(runtime, unifiedUpstreamInput, nowMs);
+  // Ground-truth cap from live 60m node counters: a 15m window can NEVER exceed 60m node totals,
+  // and right after cold-start/restart (delta=0) derive honest 15m estimate from external_402s_60m / 4.
+  const groundedChallenged15m =
+    upstreamExt402s60m > 0
+      ? rollingUpstream15m.challenged_402 > 0
+        ? Math.min(rollingUpstream15m.challenged_402, upstreamExt402s60m)
+        : Math.round(upstreamExt402s60m / 4)
+      : rollingUpstream15m.challenged_402;
   const rollingFunnelUpstream: UpstreamExternalFunnel = {
     ...unifiedUpstreamInput,
     ...rollingUpstream15m,
+    challenged_402: groundedChallenged15m,
   };
   const baseFunnel = buildFunnelSnapshot(runtime, rollingFunnelUpstream);
   const unifiedExtChallenges402 = baseFunnel.external.challenged_402;
@@ -1401,6 +1426,9 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
     streamInfoEndpoint: `${edgeOrigin}/api/stream-info`,
+    arenaEndpoint: `${edgeOrigin}/api/x402/arena`,
+    arenaAllocateEndpoint: `${edgeOrigin}/api/x402/arena/allocate`,
+    waresEndpoint: `${edgeOrigin}/api/x402/wares.json`,
     discovery: {
       agentCard: `${edgeOrigin}/.well-known/agent-card.json`,
       agentJson: `${edgeOrigin}/.well-known/agent.json`,
@@ -1725,16 +1753,24 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   #main-stack { display:flex; flex-direction:column; }
   .sec-pmf { order:1; }
   .sec-proof { order:2; }
-  .sec-funnel { order:3; }
-  .sec-cov { order:4; }
-  .sec-split { order:5; }
-  .sec-fleet { order:6; }
-  .sec-dev { order:7; }
-  .sec-agent { order:8; }
+  .sec-arena { order:3; }
+  .sec-funnel { order:4; }
+  .sec-cov { order:5; }
+  .sec-split { order:6; }
+  .sec-fleet { order:7; }
+  .sec-dev { order:8; }
+  .sec-agent { order:9; }
+  #main-stack[data-lens="arena"] .sec-arena { order:0; }
+  #main-stack[data-lens="arena"] .sec-proof { order:1; }
   #main-stack[data-lens="dev"] .sec-dev { order:0; }
   #main-stack[data-lens="dev"] .sec-proof { order:1; }
   #main-stack[data-lens="agent"] .sec-agent { order:0; }
   #main-stack[data-lens="agent"] .sec-dev { order:1; }
+  .arena-deck { background:linear-gradient(90deg,#081713,#0d1119); border:1px solid #224a3c; border-radius:10px; padding:10px 12px; margin-top:10px; }
+  .arena-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; font-size:11px; font-weight:800; }
+  .arena-controls { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
+  .arena-out { margin:8px 0 0; background:#06090f; border:1px solid #1b3648; border-radius:6px; padding:8px; font-size:10.5px; color:#d8e6ff; max-height:190px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .combo-bar { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; font-size:10.5px; }
   .agent-deck { background:linear-gradient(90deg,#08131d,#0d1119); border:1px solid #1e4b5a; border-radius:10px; padding:10px 12px; margin-top:10px; }
   .agent-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:7px; font-size:11px; font-weight:800; }
   .agent-grid { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
@@ -1755,6 +1791,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     <div class="cta-group">
       <div class="lens-seg" id="lens-seg" role="tablist" aria-label="Audience Lens">
         <button class="lens-btn active" type="button" data-lens="live">LIVE</button>
+        <button class="lens-btn" type="button" data-lens="arena">ARENA</button>
         <button class="lens-btn" type="button" data-lens="dev">DEV</button>
         <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
       </div>
@@ -1859,6 +1896,41 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         </table>
       </div>
     </div>
+  </section>
+
+  <section class="arena-deck sec-arena" id="arena-deck">
+    <div class="arena-top">
+      <span class="hi">VERIFIABLE x402 GAME ARENA · LIVE POSITIVE-EV &amp; (Y, Z) KELLY ALLOCATOR</span>
+      <div class="arena-controls">
+        <button class="c-pill active" type="button" data-cap="1000">$1k</button>
+        <button class="c-pill" type="button" data-cap="10000">$10k</button>
+        <button class="c-pill" type="button" data-cap="100000">$100k</button>
+        <button class="c-pill" type="button" data-risk="conservative">Conservative</button>
+        <button class="c-pill active" type="button" data-risk="kelly">Half-Kelly</button>
+        <button class="c-pill" type="button" data-risk="aggressive">Full-Kelly</button>
+        <button id="arena-alloc-btn" class="btn-primary" type="button" style="padding:5px 11px;font-size:11px;">Run Kelly Preview</button>
+      </div>
+    </div>
+    <div class="mini-kpis" style="margin-bottom:8px;">
+      <div class="mk"><div class="l">Products Live</div><div class="v hi" id="ar-live">-</div><div class="s" id="ar-checked">9 origins</div></div>
+      <div class="mk"><div class="l">Playable EV Games</div><div class="v hi" id="ar-playable">-</div><div class="s" id="ar-total">verifiable</div></div>
+      <div class="mk"><div class="l">Top Verified EV</div><div class="v hi" id="ar-top-ev">-</div><div class="s" id="ar-top-id">loading...</div></div>
+      <div class="mk"><div class="l">Feed &amp; Wares</div><div class="v" style="font-size:12px;"><a class="d-link" href="/api/x402/arena">arena</a> <a class="d-link" href="/api/x402/wares.json">wares.json</a></div><div class="s">5 free trial allocs</div></div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>Game</th><th>Product</th><th class="num">EV / APR</th><th class="num">Max Loss</th><th class="num">State</th></tr></thead>
+        <tbody id="arena-tbody"><tr><td colspan="5" class="mut">Fetching live holosol.game.v1 feeds...</td></tr></tbody>
+      </table>
+    </div>
+    <div class="combo-bar" id="arena-combos">
+      <span class="mut" style="font-weight:800;">HEADLINER COMBOS:</span>
+      <span class="pill">toroSOL x Stars War</span>
+      <span class="pill">FTL lp-zap x toroSOL CLMM</span>
+      <span class="pill">Surebets x toroSOL</span>
+      <span class="pill">chi-1 Fastlane x Stars War</span>
+    </div>
+    <pre id="arena-alloc-out" class="arena-out" style="display:none;"></pre>
   </section>
 
   <section class="fleet-grid sec-fleet" id="fleet-grid">${nodesHtml}</section>
@@ -1986,13 +2058,64 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
   var CHAINS = ${safeChainsJson};
 
   function setLens(lens){
-    if (lens !== "live" && lens !== "dev" && lens !== "agent") lens = "live";
+    if (lens !== "live" && lens !== "arena" && lens !== "dev" && lens !== "agent") lens = "live";
     var stack = document.getElementById("main-stack");
     if (stack) stack.setAttribute("data-lens", lens);
     document.querySelectorAll(".lens-btn").forEach(function(el){
       el.classList.toggle("active", el.getAttribute("data-lens") === lens);
     });
+    if (lens === "arena") loadArenaLive();
   }
+  var arenaCap = 1000, arenaRisk = "kelly", arenaLoaded = false;
+  async function loadArenaLive(){
+    try {
+      var r = await fetch("/api/x402/arena", { cache: "no-store" });
+      if (!r.ok) return;
+      var a = await r.json();
+      arenaLoaded = true;
+      setTxt("ar-live", String(a.productsLive || 0) + "/" + String(a.productsChecked || 9));
+      setTxt("ar-playable", String(a.playableGamesCount || 0));
+      setTxt("ar-total", String(a.totalVerifiableGames || 0) + " total · " + String(a.readOnlyOrPausedCount || 0) + " standby");
+      var top = (a.playableGames || [])[0];
+      if (top) {
+        var evTxt = top.netAprPct != null ? Number(top.netAprPct).toFixed(1) + "% APR" : (top.expectedValueBps != null ? "+" + top.expectedValueBps + " bps" : "LIVE");
+        setTxt("ar-top-ev", evTxt);
+        setTxt("ar-top-id", top.gameId);
+      }
+      var tb = document.getElementById("arena-tbody");
+      if (tb && Array.isArray(a.games)) {
+        tb.innerHTML = a.games.slice(0, 10).map(function(g){
+          var ev = g.netAprPct != null ? Number(g.netAprPct).toFixed(1) + "% APR" : (g.expectedValueBps != null ? (g.expectedValueBps >= 0 ? "+" : "") + g.expectedValueBps + " bps" : "-");
+          var st = g.playableNow ? '<span class="pill">PLAYABLE</span>' : '<span class="pill warn">READ-ONLY</span>';
+          return '<tr><td><b>' + esc(g.gameId) + '</b></td><td class="mut">' + esc(g.product) + '</td><td class="num hi">' + esc(ev) + '</td><td class="num mut">' + Number(g.maxLossBps || 0) + ' bps</td><td class="num">' + st + '</td></tr>';
+        }).join("");
+      }
+      var cb = document.getElementById("arena-combos");
+      if (cb && Array.isArray(a.combos)) {
+        cb.innerHTML = '<span class="mut" style="font-weight:800;">HEADLINER COMBOS:</span>' + a.combos.map(function(c){
+          var cls = c.playableNow ? "" : "warn";
+          var evs = c.compositeEvBps != null ? " · +" + c.compositeEvBps + "bps" : "";
+          return '<span class="pill ' + cls + '" title="' + esc(c.summary || "") + '">' + esc(c.comboId.replace("combo:", "")) + evs + '</span>';
+        }).join("");
+      }
+    } catch (e) {}
+  }
+  async function runArenaPreview(){
+    var out = document.getElementById("arena-alloc-out");
+    if (out) { out.style.display = "block"; out.textContent = "Computing Kelly + (y, z) allocation for $" + arenaCap.toLocaleString() + " (" + arenaRisk + ")..."; }
+    try {
+      var r = await fetch("/api/x402/arena/allocate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ capitalUsd: arenaCap, riskProfile: arenaRisk })
+      });
+      var j = await r.json();
+      if (out) out.textContent = "HTTP " + r.status + " · $" + arenaCap.toLocaleString() + " (" + arenaRisk + ")\\n" + JSON.stringify(r.status === 200 ? { allocatedUsd: j.allocatedUsd, cashReserveUsd: j.cashReserveUsd, expectedPortfolioEvBps: j.expectedPortfolioEvBps, maxDrawdownBoundBps: j.maxDrawdownBoundBps, legs: (j.legs || []).map(function(l){ return { gameId: l.gameId, usd: l.allocatedUsd, weightPct: l.weightPct }; }), topYzPairs: (j.yzPairs || []).slice(0, 3).map(function(p){ return { pair: p.pairId, compositeEvBps: p.compositeEvBps }; }) } : { status: r.status, claim: "https://holosol.xyz/x402/claim", hint: j.error && j.error.message }, null, 2);
+    } catch (e) {
+      if (out) out.textContent = "Allocation preview failed";
+    }
+  }
+  setTimeout(loadArenaLive, 450);
   try {
     var initLens = new URLSearchParams(window.location.search).get("lens");
     if (initLens) setLens(initLens);
@@ -2022,13 +2145,32 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       var slug = cp.getAttribute("data-chain");
       var cfg = CHAINS[slug];
       if (!cfg) return;
-      document.querySelectorAll(".c-pill").forEach(function(el){ el.classList.toggle("active", el === cp); });
+      document.querySelectorAll(".c-pill[data-chain]").forEach(function(el){ el.classList.toggle("active", el === cp); });
       var s1 = document.getElementById("s1-code"), b1 = document.getElementById("s1-btn");
       var s2 = document.getElementById("s2-code"), b2 = document.getElementById("s2-btn");
       var s3 = document.getElementById("s3-code"), b3 = document.getElementById("s3-btn");
       if (s1) s1.textContent = cfg.c1; if (b1) b1.setAttribute("data-copy", cfg.c1);
       if (s2) s2.textContent = cfg.c2; if (b2) b2.setAttribute("data-copy", cfg.c2);
       if (s3) s3.textContent = cfg.c3; if (b3) b3.setAttribute("data-copy", cfg.c3);
+      return;
+    }
+    var acap = ev.target && ev.target.closest ? ev.target.closest(".c-pill[data-cap]") : null;
+    if (acap) {
+      arenaCap = Number(acap.getAttribute("data-cap") || 1000);
+      document.querySelectorAll(".c-pill[data-cap]").forEach(function(el){ el.classList.toggle("active", el === acap); });
+      runArenaPreview();
+      return;
+    }
+    var arisk = ev.target && ev.target.closest ? ev.target.closest(".c-pill[data-risk]") : null;
+    if (arisk) {
+      arenaRisk = arisk.getAttribute("data-risk") || "kelly";
+      document.querySelectorAll(".c-pill[data-risk]").forEach(function(el){ el.classList.toggle("active", el === arisk); });
+      runArenaPreview();
+      return;
+    }
+    var abtn = ev.target && ev.target.closest ? ev.target.closest("#arena-alloc-btn") : null;
+    if (abtn) {
+      runArenaPreview();
       return;
     }
     var b = ev.target && ev.target.closest ? ev.target.closest(".copy-mini") : null;
@@ -2258,6 +2400,37 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
 </html>`;
 }
 
+const arenaCache = createArenaCacheState();
+
+function buildArenaNativeContext(env: Env): HolosolNativeArenaContext {
+  const activeBurn = getActiveBurnUsdPerHr(env);
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+  const chi1Node = lastFleetSample?.payload.nodes.find((n) => n.name === "holosol-chi-1");
+  return {
+    pricing,
+    chi1Slot: chi1Node?.slot ?? lastFleetSample?.payload.pmf.maxSlot ?? 0,
+    chi1Healthy: chi1Node ? chi1Node.status === "LIVE" : true,
+    ftlIncumbentSavedUsdPerMo: lastFleetSample?.payload.ftlProof.incumbentUsdPerMo ?? 746,
+  };
+}
+
+async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
+  const ctxObj = buildArenaNativeContext(env);
+  const snap = await fetchArenaSnapshot(arenaCache, ctxObj, { forceFresh });
+  const wares = buildDynamicWaresPayload(snap, ctxObj, "solana", Date.now(), runtime.metrics.x402Challenges);
+  runtime.waresSnapshot = wares as unknown as Record<string, unknown>;
+  runtime.waresTopEvHeader = wares.topEvHeader;
+  return { snap, wares, ctxObj };
+}
+
+function scheduleWaresRefresh(env: Env, waitUntil?: (p: Promise<unknown>) => void): void {
+  const nowMs = Date.now();
+  if (arenaCache.wares && nowMs - arenaCache.waresAtMs < WARES_CACHE_TTL_MS) return;
+  if (arenaCache.refreshing) return;
+  if (!waitUntil) return;
+  waitUntil(getLiveArenaSnapshot(env, false).catch(() => {}));
+}
+
 async function routeRequest(
   request: Request,
   env: Env,
@@ -2265,6 +2438,8 @@ async function routeRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const activeBurn = getActiveBurnUsdPerHr(env);
+  const waitUntilFn = ctx && typeof ctx.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : undefined;
+  scheduleWaresRefresh(env, waitUntilFn);
 
   if (request.method === "OPTIONS") {
     return new Response(null, {
@@ -2275,7 +2450,7 @@ async function routeRequest(
         "access-control-allow-headers":
           "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Source",
         "access-control-expose-headers":
-          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
         "access-control-max-age": "86400",
       },
     });
@@ -2288,8 +2463,6 @@ async function routeRequest(
       ctx.waitUntil(p);
     }
   };
-
-  const waitUntilFn = ctx && typeof ctx.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : undefined;
 
   if (url.pathname === "/x402/claim") {
     if (request.method === "POST") {
@@ -2460,9 +2633,103 @@ async function routeRequest(
     return resp;
   }
 
+  if (url.pathname === "/api/x402/arena/allocate") {
+    if (request.method === "POST") {
+      return handleArenaAllocatePost(
+        request,
+        env,
+        runtime,
+        activeBurn,
+        async (input) => {
+          const { snap } = await getLiveArenaSnapshot(env, false);
+          return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
+        },
+        waitUntilFn
+      );
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+      const meta = {
+        endpoint: "POST https://holosol.xyz/api/x402/arena/allocate",
+        arenaEndpoint: "https://holosol.xyz/api/x402/arena",
+        waresEndpoint: "https://holosol.xyz/api/x402/wares.json",
+        freeTrialCallsPer10m: 5,
+        zeroSdkClaim: "https://holosol.xyz/x402/claim",
+        requestSchema: {
+          capitalUsd: 10000,
+          riskProfile: "conservative | kelly | aggressive",
+          chains: ["solana", "base"],
+          baseAssets: [{ symbol: "toroSOL", floorAprPct: 8.5, swapBps: 200 }],
+        },
+      };
+      return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "public, max-age=60",
+        },
+      });
+    }
+  }
+
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/x402/arena") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const forceFresh = url.searchParams.get("fresh") === "1";
+    const { snap } = await getLiveArenaSnapshot(env, forceFresh);
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(snap, null, 2), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": forceFresh ? "no-store" : `public, max-age=${Math.round(ARENA_CACHE_TTL_MS / 1000)}`,
+      },
+    });
+  }
+
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/x402/wares.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const forceFresh = url.searchParams.get("fresh") === "1";
+    const contextHint = url.searchParams.get("context")?.trim().toLowerCase() || "solana";
+    const { snap, ctxObj } = await getLiveArenaSnapshot(env, forceFresh);
+    const wares = buildDynamicWaresPayload(
+      snap,
+      ctxObj,
+      contextHint,
+      Date.now(),
+      runtime.metrics.x402Challenges + runtime.metrics.httpRequests
+    );
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(wares), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": forceFresh ? "no-store" : `public, max-age=${Math.round(WARES_CACHE_TTL_MS / 1000)}`,
+        "x-holosol-top-ev": wares.topEvHeader,
+      },
+    });
+  }
+
   if (request.method === "POST" && url.pathname === "/mcp") {
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
-    return handleMcpPost(request, env, runtime, pricing, () => computeFleetStats(env), activeBurn);
+    return handleMcpPost(
+      request,
+      env,
+      runtime,
+      pricing,
+      () => computeFleetStats(env),
+      activeBurn,
+      {
+        getArenaSnapshot: async (forceFresh?: boolean) => {
+          const { snap } = await getLiveArenaSnapshot(env, Boolean(forceFresh));
+          return snap as unknown as Record<string, unknown>;
+        },
+        computeAllocation: async (input) => {
+          const { snap } = await getLiveArenaSnapshot(env, false);
+          return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
+        },
+      }
+    );
   }
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/mcp") {
@@ -2484,7 +2751,8 @@ async function routeRequest(
     const isReadOrPost =
       url.pathname === "/" ||
       url.pathname === "/mcp" ||
-      url.pathname === "/x402/claim";
+      url.pathname === "/x402/claim" ||
+      url.pathname === "/api/x402/arena/allocate";
     const isGetOnly =
       url.pathname === "/index.html" ||
       url.pathname === "/health" ||
@@ -2498,6 +2766,8 @@ async function routeRequest(
       url.pathname === "/api/fleet-stats" ||
       url.pathname === "/api/funnel" ||
       url.pathname === "/api/stream-info" ||
+      url.pathname === "/api/x402/arena" ||
+      url.pathname === "/api/x402/wares.json" ||
       url.pathname === "/og.png" ||
       url.pathname === "/og.svg" ||
       url.pathname === "/proxy.mjs" ||
@@ -2859,6 +3129,8 @@ async function routeRequest(
     {
       error: "Not Found",
       discovery: "https://holosol.xyz/.well-known/x402.json",
+      arena: "https://holosol.xyz/api/x402/arena",
+      wares: getCachedWaresFast(arenaCache, buildArenaNativeContext(env)),
     },
     { status: 404, headers: { "access-control-allow-origin": "*" } }
   );
@@ -2872,14 +3144,15 @@ export default {
   ): Promise<Response> {
     try {
       const resp = await routeRequest(request, env, ctx);
-      return withDiscoveryHeaders(resp);
+      return withDiscoveryHeaders(resp, getRuntimeTopEvHeader(runtime));
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : "internal error", env.HELIUS_RPC_URL);
       return withDiscoveryHeaders(
         Response.json(
           { error: "Internal Gateway Error", detail: safeMsg },
           { status: 500, headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } }
-        )
+        ),
+        getRuntimeTopEvHeader(runtime)
       );
     }
   },
@@ -2887,6 +3160,7 @@ export default {
     const task = (async () => {
       await refreshFacilitatorSupported(runtime.facilitators, env);
       await computeFleetStats(env, false);
+      await getLiveArenaSnapshot(env, true).catch(() => {});
       await persistTelemetryToKv(env, runtime, true);
     })();
     if (ctx && typeof ctx.waitUntil === "function") {

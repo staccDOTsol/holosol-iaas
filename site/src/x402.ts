@@ -499,6 +499,9 @@ function matchStaccWallet(payer: string | null | undefined): boolean {
   return STACC_WALLET_PREFIXES.some((p) => lower.startsWith(p.toLowerCase()));
 }
 
+const STACC_FLEET_UA_RE =
+  /^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-)/i;
+
 /**
  * Strictly separates STACC / adjacent internal dogfood from TRUE EXTERNAL non-stacc PMF.
  * Stores only salted/hashed caller identifiers (zero raw IPs or PII).
@@ -529,6 +532,9 @@ export function classifyCaller(
   }
   if (sourceHdr === "stacc-probe" || sourceHdr.startsWith("stacc")) {
     return { bucket: "stacc", appLabel: "holosol.xyz-probe", callerHash };
+  }
+  if (ua && STACC_FLEET_UA_RE.test(ua)) {
+    return { bucket: "stacc", appLabel: ua.split("/")[0].toLowerCase().slice(0, 32), callerHash };
   }
   const dom =
     matchStaccDomain(cfWorker) ??
@@ -756,6 +762,8 @@ export interface EdgeRuntime {
   facilitators: FacilitatorPool;
   bareMetalReadPool: BareMetalReadNodeState[];
   bareMetalReadCursor: number;
+  waresSnapshot: Record<string, unknown> | null;
+  waresTopEvHeader: string;
   funnel: {
     external: FunnelBucketState;
     stacc: FunnelBucketState;
@@ -830,6 +838,8 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       { name: "holosol-lt-1", planeLabel: "cherry-lt1", url: "https://lt1.holosol.xyz/", weight: 1, cooldownUntilMs: 0, failCount: 0 },
     ],
     bareMetalReadCursor: 0,
+    waresSnapshot: null,
+    waresTopEvHeader: "holosol:rpc=$0.10/1k;holosol:snapshots=live;ftl:dex-venues=37",
     funnel: {
       external: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
@@ -1158,11 +1168,13 @@ export function ingestUpstreamFunnelDelta(
   let anyDelta = false;
   for (const k of keys) {
     if (prev) {
-      // If upstream counter dropped (log truncate / restart), reset baseline cleanly without wiping rolling window
-      delta[k] = cur[k] < prev[k] ? cur[k] : Math.max(0, cur[k] - prev[k]);
+      // #563: On upstream restart/drop (cur[k] < prev[k]), reset baseline cleanly with delta=0
+      // so a holo-gw restart or node drop NEVER injects cumulative totals into the 15m rolling window!
+      delta[k] = cur[k] < prev[k] ? 0 : Math.max(0, cur[k] - prev[k]);
     } else {
-      // Cold isolate: avoid double-counting if KV already hydrated rolling buckets
-      delta[k] = Math.max(0, cur[k] - sumExisting15[k]);
+      // #563: On cold isolate first observation, establish baseline ONLY (delta=0)
+      // so Worker deploys NEVER dump lifetime cumulative counters into the 15m rolling window!
+      delta[k] = 0;
     }
     if (delta[k] > 0) anyDelta = true;
   }
@@ -2329,7 +2341,19 @@ export async function handleClaimPost(
   }
   const persistP = persistTelemetryToKv(env, runtime, true);
   if (waitUntil) waitUntil(persistP);
-  return new Response(JSON.stringify(res, null, 2), { status: 200, headers: cors });
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr);
+  return new Response(
+    JSON.stringify({ ...res, wares: getRuntimeWaresFor402(runtime, pricing) }, null, 2),
+    {
+      status: 200,
+      headers: {
+        ...cors,
+        "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
+        "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
+        "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
+      },
+    }
+  );
 }
 
 export function handleClaimInfoGet(
@@ -2361,6 +2385,7 @@ export function handleClaimInfoGet(
         liveUsdPerCredit: pricing.liveUsdPerCredit,
         creditsPerUsd: Math.floor(1 / pricing.liveUsdPerCredit),
         freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
+        wares: getRuntimeWaresFor402(runtime, pricing),
         requestSchema: {
           chain: "solana | ethereum | base | arbitrum | optimism | polygon | avalanche | bnb | monad | sei | xlayer | hyperevm | elysium | robinhood",
           txSig: "<confirmed Solana tx signature (when chain=solana)>",
@@ -2377,6 +2402,9 @@ export function handleClaimInfoGet(
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
         "cache-control": "no-store",
+        "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
+        "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
+        "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
       },
     }
   );
@@ -3103,6 +3131,150 @@ export function recordBucketPaid(
   if (usdSettled > 0) target.settledUsd += usdSettled;
 }
 
+export function getRuntimeTopEvHeader(
+  runtime: EdgeRuntime,
+  pricing?: DynamicPricingSnapshot
+): string {
+  if (runtime.waresTopEvHeader) return runtime.waresTopEvHeader;
+  const eff = pricing ? pricing.effectiveCostPer1k.toFixed(2) : "0.10";
+  return `holosol:rpc=$${eff}/1k;holosol:snapshots=live;ftl:dex-venues=37`;
+}
+
+export function getRuntimeWaresFor402(
+  runtime: EdgeRuntime,
+  pricing: DynamicPricingSnapshot,
+  contextHint = "solana",
+  nowMs = Date.now()
+): Record<string, unknown> {
+  const ctxNorm = String(contextHint || "solana").trim().toLowerCase();
+  const eff1k = Number(pricing.effectiveCostPer1k.toFixed(3));
+  const rpcSavingsBps = Math.max(0, Math.round(((8.54 - eff1k) / 8.54) * 10_000));
+  const nowIso = new Date(nowMs).toISOString();
+  const baseWares = runtime.waresSnapshot ?? {
+    updatedAt: nowIso,
+    arena: "https://holosol.xyz/api/x402/arena",
+    claim: "https://holosol.xyz/x402/claim",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    fetch: "https://holosol.xyz/fetch.mjs",
+    mcp: ["https://holosol.xyz/mcp", "https://ftl.holosol.xyz/mcp"],
+    activeGames: [
+      {
+        gameId: "holosol:uncapped-rpc-arb",
+        product: "holosol",
+        chains: ["solana", "base", "ethereum"],
+        playableNow: true,
+        evBps: rpcSavingsBps,
+        netAprPct: null,
+        measuredAt: nowIso,
+        activeGameState: {
+          effectiveCostPer1kUsd: eff1k,
+          incumbentBenchmarkPer1kUsd: 8.54,
+          chainsLive: 14,
+        },
+        equilibrium: {
+          strategy: "ROUTE_HEAVY_BATCH_AND_UNCAPPED_READS_TO_HOLOSOL",
+          expectedSavingsBps: rpcSavingsBps,
+          maxLossBps: 0,
+        },
+        x402Endpoint: "https://holosol.xyz/rpc",
+        verifyCurl: "curl -s https://holosol.xyz/x402/pricing",
+      },
+      {
+        gameId: "holosol:snapshot-fastboot",
+        product: "holosol",
+        chains: ["solana"],
+        playableNow: true,
+        evBps: 0,
+        netAprPct: null,
+        measuredAt: nowIso,
+        activeGameState: {
+          chi1Healthy: true,
+          genesisFree: true,
+          snapshotPriceUsd: 0.25,
+        },
+        equilibrium: {
+          strategy: "STREAM_10G_RANGE_SNAPSHOT_FOR_FASTBOOT",
+          maxLossBps: 0,
+        },
+        x402Endpoint: "https://chi1.holosol.xyz/snapshot.tar.bz2",
+        verifyCurl: "curl -sI https://chi1.holosol.xyz/snapshot.tar.bz2",
+      },
+    ],
+    liveProof: {
+      chains: 14,
+      ftlDexVenues: 37,
+      chi1SnapshotReady: true,
+      liveUsdPer1k: eff1k,
+      treasuryAta: TREASURY_USDC_ATA,
+    },
+    topEvHeader: getRuntimeTopEvHeader(runtime, pricing),
+  };
+
+  // Pick 2-slot parlay: `relevant` (route/chain/product match) + 1 time-weighted EV random `spotlight` != relevant (#561)
+  const rawActive = Array.isArray((baseWares as { activeGames?: unknown[] }).activeGames)
+    ? ((baseWares as { activeGames: Array<Record<string, unknown>> }).activeGames)
+    : [];
+  const playable = rawActive.filter((g) => Boolean(g && g.playableNow));
+  const pool = playable.length > 0 ? playable : rawActive;
+  let relevant: Record<string, unknown> | null = null;
+  let spotlight: Record<string, unknown> | null = null;
+  if (pool.length > 0) {
+    relevant =
+      pool.find((g) => String(g.product ?? "").toLowerCase() === ctxNorm || String(g.gameId ?? "").toLowerCase().startsWith(ctxNorm + ":")) ??
+      pool.find((g) => Array.isArray(g.chains) && (g.chains as string[]).some((c) => String(c).toLowerCase() === ctxNorm)) ??
+      pool[0];
+    const relId = String(relevant.gameId ?? "");
+    const cands = pool.filter((g) => String(g.gameId ?? "") !== relId);
+    if (cands.length > 0) {
+      const windowSec = 30;
+      const windowId = Math.floor(nowMs / (windowSec * 1000));
+      const jitter = runtime.metrics.x402Challenges;
+      const weights = cands.map((c) => {
+        const ev = typeof c.evBps === "number" && c.evBps > 0 ? c.evBps : 0;
+        const apr = typeof c.netAprPct === "number" && c.netAprPct > 0 ? c.netAprPct * 10 : 0;
+        const evScore = Math.max(1, ev || apr || 1);
+        let decay = 1;
+        if (typeof c.measuredAt === "string") {
+          const ageSec = Math.max(0, (nowMs - Date.parse(c.measuredAt)) / 1000);
+          if (Number.isFinite(ageSec)) decay = Math.exp(-ageSec / 3600);
+        }
+        return Math.max(0.1, evScore * Math.max(0.25, decay));
+      });
+      let h = 2166136261 >>> 0;
+      const seedStr = `${windowId}:${ctxNorm}:${jitter}`;
+      for (let i = 0; i < seedStr.length; i++) {
+        h ^= seedStr.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      const totalW = weights.reduce((a, b) => a + b, 0);
+      let acc = ((h >>> 0) / 4294967296) * totalW;
+      let chosen = cands[cands.length - 1];
+      for (let i = 0; i < cands.length; i++) {
+        acc -= weights[i];
+        if (acc <= 0) {
+          chosen = cands[i];
+          break;
+        }
+      }
+      spotlight = {
+        ...chosen,
+        selectedReason: "timeweighted_ev_draw",
+        windowSec,
+        windowId,
+      };
+    }
+  }
+
+  return {
+    ...baseWares,
+    parlay: {
+      context: ctxNorm,
+      relevant,
+      spotlight,
+    },
+  };
+}
+
 export function build402Response(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -3194,6 +3366,7 @@ export function build402Response(
     },
     agentGuide: pr.extensions.agentGuide,
     x402ManifestUrl: "https://holosol.xyz/.well-known/x402.json",
+    wares: getRuntimeWaresFor402(runtime, pricing, affinityChainSlug ?? (methodsSummary === "arena_allocate" ? "arena" : "solana")),
     error: {
       code: JSONRPC_ERR_PAYMENT_REQUIRED,
       message: zeroSdkHint,
@@ -3218,8 +3391,11 @@ export function build402Response(
       "content-type": "application/json; charset=utf-8",
       "access-control-allow-origin": "*",
       "access-control-expose-headers":
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
       [HEADER_PAYMENT_REQUIRED]: encoded,
+      "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
+      "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
+      "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
       "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
       "x-holosol-fee-usd": quote.feePerCallUsd.toFixed(9),
       "x-holosol-usage-mult": quote.methodUsageMult.toFixed(4),
@@ -5335,8 +5511,11 @@ export async function handleRpcPost(
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
     [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
+    "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
+    "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
+    "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
     "x-holosol-plane": isDevTrial ? "dev-trial" : cacheHit ? "edge-cache" : resolvedPlaneLabel,
     "x-holosol-upstream": cacheHit ? "edge-cache" : resolvedPlaneLabel,
     "x-holosol-cache": cacheHit ? "HIT" : "MISS",
@@ -5359,4 +5538,293 @@ export async function handleRpcPost(
   }
 
   return new Response(responseBody, { status: 200, headers: outHeaders });
+}
+
+export async function handleArenaAllocatePost(
+  request: Request,
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  activeBurnUsdPerHr: number,
+  computePlan: (input: { capitalUsd?: number; riskProfile?: "conservative" | "kelly" | "aggressive"; chains?: string[] }) => Promise<Record<string, unknown>>,
+  waitUntil?: (p: Promise<unknown>) => void
+): Promise<Response> {
+  const nowMs = Date.now();
+  const url = new URL(request.url);
+  const resourceUrl = "https://holosol.xyz/api/x402/arena/allocate";
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
+  const syntheticReq: JsonRpcRequest = { jsonrpc: "2.0", id: 1, method: "getBalance", params: [] };
+  const quote = quoteRpcPayload([syntheticReq], false, runtime, pricing, null, nowMs);
+
+  const rawText = await request.text();
+  let parsedObj: Record<string, unknown> | null = null;
+  let isEmptyDiscoveryProbe = false;
+  if (!rawText || !rawText.trim()) {
+    isEmptyDiscoveryProbe = true;
+  } else {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json(
+          { error: "Expected JSON object: { capitalUsd, riskProfile?, chains? }" },
+          { status: 400, headers: { "access-control-allow-origin": "*" } }
+        );
+      }
+      parsedObj = parsed as Record<string, unknown>;
+      if (Object.keys(parsedObj).length === 0) {
+        isEmptyDiscoveryProbe = true;
+      }
+    } catch {
+      return Response.json(
+        { error: "Invalid JSON body" },
+        { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+  }
+
+  let activeSession: SessionLedgerEntry | null = null;
+  let authorizedByInternalKey = false;
+  let callerId: string | null = null;
+  const sessionHeaderToken = request.headers.get("x-holosol-session")?.trim() || "";
+  const apiKey = extractApiKey(request, url);
+  if (
+    apiKey &&
+    ((env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY) ||
+      (env.HOLOSOL_FLEET_TOKEN && apiKey === env.HOLOSOL_FLEET_TOKEN))
+  ) {
+    authorizedByInternalKey = true;
+    callerId = "internal";
+  } else {
+    const candidateTok = sessionHeaderToken || apiKey || "";
+    if (candidateTok) {
+      const sess = await loadSessionByToken(env, runtime, candidateTok);
+      if (sess) {
+        activeSession = sess;
+        callerId = sess.payer;
+      }
+    }
+  }
+
+  const classification = classifyCaller(request, env, callerId);
+  const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE) ?? request.headers.get("x-payment");
+  const hasAnyPaymentOrAuth = Boolean(sigHdr || sessionHeaderToken || apiKey || request.headers.get("authorization"));
+
+  let pendingFacilitatorSettle: (() => Promise<FacilitatorSettleResult>) | null = null;
+  let facilitatedNetwork: string | undefined;
+  let facilitatedPayer: string | undefined;
+  let facilitatedUrl: string | undefined;
+
+  if (!authorizedByInternalKey && !activeSession && sigHdr) {
+    const payPayload = parsePaymentSignature(sigHdr);
+    if (!payPayload || payPayload.x402Version !== X402_VERSION) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", 0, "invalid PAYMENT-SIGNATURE", undefined, classification.bucket);
+    }
+    const pr = buildPaymentRequired(env, runtime, pricing, quote, resourceUrl, "arena_allocate");
+    const acc = payPayload.accepted;
+    const matched = pr.accepts.find(
+      (a) =>
+        a.scheme === acc?.scheme &&
+        a.network === acc?.network &&
+        a.asset.toLowerCase() === String(acc?.asset ?? "").toLowerCase()
+    );
+    if (!matched) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", 0, "accepted rail mismatch", undefined, classification.bucket);
+    }
+    const vRes = await verifyWithFacilitatorPool(
+      runtime.facilitators,
+      env,
+      payPayload as unknown as Record<string, unknown>,
+      matched as unknown as Record<string, unknown>,
+      nowMs
+    );
+    if (!vRes.ok) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", 0, vRes.error, undefined, classification.bucket);
+    }
+    pendingFacilitatorSettle = vRes.settle;
+    facilitatedNetwork = matched.network;
+    facilitatedPayer = vRes.payer;
+    facilitatedUrl = vRes.facilitatorUrl;
+  }
+
+  if (activeSession && activeSession.credits < quote.totalCredits) {
+    return build402Response(
+      env,
+      runtime,
+      pricing,
+      quote,
+      1,
+      resourceUrl,
+      "arena_allocate",
+      activeSession.credits,
+      "Session credits exhausted. Top up at https://holosol.xyz/x402/claim",
+      undefined,
+      classification.bucket
+    );
+  }
+
+  let isDevTrial = false;
+  let trialRemaining = 0;
+
+  if (!authorizedByInternalKey && !activeSession && !pendingFacilitatorSettle) {
+    const force402Raw = (request.headers.get("x-holosol-force-402") ?? "").trim().toLowerCase();
+    const force402 = force402Raw === "1" || force402Raw === "true" || force402Raw === "yes";
+    const rawUa = request.headers.get("user-agent") ?? "";
+    const isScannerOrX402Ua = /x402|agentcash|bazaar|holosol-session|holosol-probe|pay\/|solana-pay/i.test(rawUa);
+    const eligibleForTrial =
+      !isEmptyDiscoveryProbe &&
+      !hasAnyPaymentOrAuth &&
+      !force402 &&
+      !isScannerOrX402Ua &&
+      classification.bucket === "external";
+
+    if (eligibleForTrial) {
+      const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
+      const trialMemKey = classification.callerHash;
+      const trialKvKey = `${TRIAL_KV_PREFIX}${trialMemKey}:${windowId}`;
+      const trialCacheReq = new Request(`https://holosol.xyz/__edge_trial/${trialMemKey}/${windowId}`);
+      const edgeCache = getColoEdgeCache();
+      let usedCount = 0;
+      const memRec = runtime.trialUsage.get(trialMemKey);
+      if (memRec && memRec.windowId === windowId) usedCount = Math.max(usedCount, memRec.count);
+      if (edgeCache) {
+        try {
+          const hit = await edgeCache.match(trialCacheReq);
+          if (hit) {
+            const parsedCnt = Number.parseInt(await hit.text(), 10);
+            if (Number.isFinite(parsedCnt) && parsedCnt > usedCount) usedCount = parsedCnt;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (usedCount === 0 && env.HOLOSOL_TELEMETRY_KV) {
+        try {
+          const kvRaw = await env.HOLOSOL_TELEMETRY_KV.get(trialKvKey);
+          if (kvRaw) {
+            const parsedCnt = Number.parseInt(kvRaw, 10);
+            if (Number.isFinite(parsedCnt) && parsedCnt > usedCount) usedCount = parsedCnt;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (usedCount < FREE_TRIAL_LIMIT) {
+        const nextCount = usedCount + 1;
+        runtime.trialUsage.set(trialMemKey, { windowId, count: nextCount });
+        isDevTrial = true;
+        trialRemaining = FREE_TRIAL_LIMIT - nextCount;
+        const writes: Promise<unknown>[] = [];
+        if (edgeCache) {
+          writes.push(
+            edgeCache
+              .put(
+                trialCacheReq,
+                new Response(String(nextCount), {
+                  headers: { "content-type": "text/plain", "cache-control": `public, max-age=${Math.ceil(FREE_TRIAL_WINDOW_MS / 1000)}` },
+                })
+              )
+              .catch(() => {})
+          );
+        }
+        if (env.HOLOSOL_TELEMETRY_KV) {
+          writes.push(
+            env.HOLOSOL_TELEMETRY_KV
+              .put(trialKvKey, String(nextCount), { expirationTtl: Math.ceil(FREE_TRIAL_WINDOW_MS / 1000) + 60 })
+              .catch(() => {})
+          );
+        }
+        if (writes.length > 0) {
+          const allW = Promise.all(writes);
+          if (waitUntil) waitUntil(allW);
+          else await allW;
+        }
+      }
+    }
+
+    if (!isDevTrial) {
+      return build402Response(
+        env,
+        runtime,
+        pricing,
+        quote,
+        1,
+        resourceUrl,
+        "arena_allocate",
+        0,
+        undefined,
+        undefined,
+        classification.bucket
+      );
+    }
+  }
+
+  const input: { capitalUsd?: number; riskProfile?: "conservative" | "kelly" | "aggressive"; chains?: string[] } = {
+    capitalUsd: typeof parsedObj?.capitalUsd === "number" ? parsedObj.capitalUsd : Number(parsedObj?.capitalUsd ?? 1000),
+    riskProfile:
+      parsedObj?.riskProfile === "conservative" || parsedObj?.riskProfile === "aggressive"
+        ? parsedObj.riskProfile
+        : "kelly",
+    chains: Array.isArray(parsedObj?.chains)
+      ? parsedObj.chains.filter((c): c is string => typeof c === "string")
+      : undefined,
+  };
+
+  const plan = await computePlan(input);
+
+  if (pendingFacilitatorSettle) {
+    const settleRes = await pendingFacilitatorSettle();
+    if (!settleRes.ok) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", 0, settleRes.error ?? "settlement failed", undefined, classification.bucket);
+    }
+    if (settleRes.transaction) {
+      const lockP = lockClaimedTxInKv(
+        env,
+        runtime,
+        caip2ToCanonicalChain(settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2),
+        settleRes.transaction,
+        { settledAtMs: Date.now(), source: "arena-allocate" },
+        false
+      );
+      if (waitUntil) waitUntil(lockP);
+      else await lockP;
+    }
+    runtime.metrics.x402Settlements += 1;
+    runtime.metrics.usdcMicroSettled += quote.usdcMicroAmount;
+    recordPaidCredits(runtime, quote.totalCredits, quote.feePerCallUsd, Date.now());
+  } else if (activeSession) {
+    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
+    await saveSessionToKv(env, activeSession);
+  }
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-expose-headers":
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Credits-Remaining",
+    "cache-control": "no-store",
+    "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
+    "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
+    "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
+    "x-holosol-plane": isDevTrial ? "dev-trial" : activeSession ? "session" : facilitatedUrl ? "x402" : "internal",
+  };
+  if (isDevTrial) {
+    headers["x-holosol-trial-remaining"] = String(trialRemaining);
+    headers["x-holosol-trial-limit"] = String(FREE_TRIAL_LIMIT);
+  }
+  if (activeSession) {
+    headers["x-holosol-credits-remaining"] = String(activeSession.credits);
+  }
+
+  return new Response(
+    JSON.stringify(
+      {
+        ...plan,
+        ...(isDevTrial ? { trialRemaining, trialLimit: FREE_TRIAL_LIMIT } : {}),
+        ...(facilitatedPayer ? { payer: facilitatedPayer } : {}),
+        wares: getRuntimeWaresFor402(runtime, pricing),
+      },
+      null,
+      2
+    ),
+    { status: 200, headers }
+  );
 }

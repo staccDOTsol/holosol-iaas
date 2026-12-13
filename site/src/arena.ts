@@ -1,0 +1,1429 @@
+import type { DynamicPricingSnapshot } from "./pricing";
+import { TREASURY_USDC_ATA, redactSecrets } from "./x402";
+
+export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
+export const GAME_SCHEMA_VERSION = "holosol.game.v1";
+export const ARENA_CACHE_TTL_MS = 15_000;
+export const WARES_CACHE_TTL_MS = 30_000;
+export const SIBLING_FETCH_TIMEOUT_MS = 3_500;
+export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
+
+export interface SiblingOriginConfig {
+  product: string;
+  name: string;
+  origin: string;
+  fallbackOrigin?: string;
+  gamesUrl: string;
+  mcpUrl: string;
+  chains: string[];
+}
+
+export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
+  {
+    product: "ftl",
+    name: "FTL 37-DEX Solana LP Alpha",
+    origin: "https://ftl.holosol.xyz",
+    gamesUrl: "https://ftl.holosol.xyz/api/x402/games",
+    mcpUrl: "https://ftl.holosol.xyz/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "torosol",
+    name: "toroSOL Sanctum LST & Orca CLMM",
+    origin: "https://torosol.fun",
+    gamesUrl: "https://torosol.fun/api/x402/games",
+    mcpUrl: "https://torosol.fun/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "starswar",
+    name: "Stars War FOMO3D & toroSOL Pot",
+    origin: "https://starswar.fun",
+    fallbackOrigin: "https://starswar.holosol.xyz",
+    gamesUrl: "https://starswar.fun/api/x402/games",
+    mcpUrl: "https://starswar.fun/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "lping",
+    name: "LP Gobbler 37-DEX Yield Extractor",
+    origin: "https://lping.fun",
+    gamesUrl: "https://lping.fun/api/x402/games",
+    mcpUrl: "https://lping.fun/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "surebets",
+    name: "Surebets Mathematical Arbitrage",
+    origin: "https://surebets.fun",
+    gamesUrl: "https://surebets.fun/api/x402/games",
+    mcpUrl: "https://surebets.fun/mcp",
+    chains: ["solana", "base"],
+  },
+  {
+    product: "staccgoldmine",
+    name: "Stacc Goldmine On-Chain Pot",
+    origin: "https://staccgoldmine.fun",
+    gamesUrl: "https://staccgoldmine.fun/api/x402/games",
+    mcpUrl: "https://staccgoldmine.fun/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "noflowers",
+    name: "NOFLOWERS Yield, Carry & EVM",
+    origin: "https://noflowers.fyi",
+    gamesUrl: "https://noflowers.fyi/api/x402/games",
+    mcpUrl: "https://noflowers.fyi/mcp",
+    chains: ["solana", "elysium", "base"],
+  },
+  {
+    product: "aichat",
+    name: "aichat.fyi / Qwencoin PoW & L402",
+    origin: "https://aichat.fyi",
+    gamesUrl: "https://aichat.fyi/api/x402/games",
+    mcpUrl: "https://aichat.fyi/mcp",
+    chains: ["bitcoin", "solana"],
+  },
+];
+
+export interface ArenaGameEntry {
+  gameId: string;
+  product: string;
+  name: string;
+  origin: string;
+  category: "capital-game" | "infra-edge";
+  chains: string[];
+  endpoint: string;
+  method: "POST" | "GET";
+  playableNow: boolean;
+  expectedValueBps: number | null;
+  netAprPct: number | null;
+  winRatePct: number | null;
+  maxLossBps: number;
+  maxCapacityUsd: number | null;
+  priceUsd: number | null;
+  priceUsdcMicro: number | null;
+  slotOrBlock: number | null;
+  formula: string;
+  verifyCurl: string;
+  proof: Record<string, unknown>;
+  activeGameState: Record<string, unknown>;
+  equilibrium: Record<string, unknown>;
+}
+
+export interface ArenaOriginStatus {
+  product: string;
+  name: string;
+  origin: string;
+  gamesUrl: string;
+  mcpUrl: string;
+  status: "live" | "pending" | "unreachable";
+  httpStatus: number | null;
+  rttMs: number;
+  gamesCount: number;
+  playableCount: number;
+  slotOrBlock: number | null;
+  error?: string;
+}
+
+export interface ArenaComboEntry {
+  comboId: string;
+  name: string;
+  constituentProducts: string[];
+  playableNow: boolean;
+  constituentStatus: "all-live" | "partial" | "pending";
+  combinedEvBps: number | null;
+  compositeEvBps: number | null;
+  combinedNetAprPct: number | null;
+  formula: string;
+  summary: string;
+  steps: Array<{
+    step: number;
+    product: string;
+    action: string;
+    endpoint: string;
+  }>;
+  verifyCurls: string[];
+}
+
+export interface FleetBaseAsset {
+  symbol: string;
+  mint: string;
+  chain: string;
+  nativeProduct: string;
+  floorAprPct: number | null;
+  dailyCarryBps: number;
+  swapBps: number;
+  source: "fleet-default" | "live-feed" | "caller-custom";
+}
+
+export interface YzPairScore {
+  pairId: string;
+  gameId: string;
+  gameProduct: string;
+  baseAsset: string;
+  baseAssetMint: string;
+  playableNow: boolean;
+  gameEvBps: number;
+  assetCarryBps: number;
+  routeFrictionBps: number;
+  compositeEvBps: number;
+  formula: string;
+  endpoint: string;
+}
+
+export interface ArenaSnapshot {
+  schema: string;
+  updatedAt: string;
+  cacheTtlSec: number;
+  productsChecked: number;
+  productsLive: number;
+  totalVerifiableGames: number;
+  playableGamesCount: number;
+  readOnlyOrPausedCount: number;
+  claimEndpoint: string;
+  allocateEndpoint: string;
+  waresEndpoint: string;
+  origins: ArenaOriginStatus[];
+  playableGames: ArenaGameEntry[];
+  readOnlyOrPausedGames: ArenaGameEntry[];
+  games: ArenaGameEntry[];
+  baseAssets: FleetBaseAsset[];
+  yzMatrix: YzPairScore[];
+  combos: ArenaComboEntry[];
+}
+
+export interface CompactWareGame {
+  gameId: string;
+  product: string;
+  evBps: number | null;
+  netAprPct: number | null;
+  endpoint: string;
+  verify: string;
+}
+
+export interface CompactWareCombo {
+  id: string;
+  playable: boolean;
+  evBps: number | null;
+  products: string[];
+}
+
+export interface CompactActiveGameState {
+  gameId: string;
+  product: string;
+  chains?: string[];
+  playableNow: boolean;
+  evBps: number | null;
+  netAprPct: number | null;
+  measuredAt?: string;
+  activeGameState: Record<string, unknown>;
+  equilibrium: Record<string, unknown>;
+  x402Endpoint: string;
+  verifyCurl: string;
+}
+
+export interface ParlaySpotlightGame extends CompactActiveGameState {
+  selectedReason: string;
+  windowSec: number;
+  windowId: number;
+}
+
+export interface TwoSlotParlay {
+  context: string;
+  relevant: CompactActiveGameState | null;
+  spotlight: ParlaySpotlightGame | null;
+}
+
+export interface DynamicWaresPayload {
+  updatedAt: string;
+  arena: string;
+  claim: string;
+  proxy: string;
+  fetch: string;
+  mcp: string[];
+  topLiveGames: CompactWareGame[];
+  activeGames: CompactActiveGameState[];
+  parlay: TwoSlotParlay;
+  combos: CompactWareCombo[];
+  liveProof: {
+    productsLive: number;
+    totalVerifiableGames: number;
+    chains: number;
+    ftlDexVenues: number;
+    ftlIncumbentSavedUsdPerMo: number;
+    chi1SnapshotReady: boolean;
+    liveUsdPer1k: number;
+    treasuryAta: string;
+  };
+  topEvHeader: string;
+}
+
+export interface CustomBaseAssetInput {
+  symbol: string;
+  mint?: string;
+  chain?: string;
+  floorAprPct?: number;
+  swapBps?: number;
+}
+
+export interface ArenaAllocationInput {
+  capitalUsd?: number;
+  riskProfile?: "conservative" | "kelly" | "aggressive";
+  chains?: string[];
+  baseAssets?: CustomBaseAssetInput[];
+}
+
+export interface ArenaAllocationLeg {
+  gameId: string;
+  product: string;
+  name: string;
+  category: "capital-game" | "infra-edge";
+  chains: string[];
+  weightPct: number;
+  allocatedUsd: number;
+  expectedValueBps: number | null;
+  netAprPct: number | null;
+  maxLossBps: number;
+  kellyRawFraction: number;
+  executionLeg: {
+    method: "POST" | "GET";
+    endpoint: string;
+    payload: Record<string, unknown>;
+    x402ClaimUrl: string;
+    verifyCurl: string;
+  };
+}
+
+export interface ArenaAllocationPlan {
+  schema: string;
+  generatedAt: string;
+  capitalUsd: number;
+  riskProfile: "conservative" | "kelly" | "aggressive";
+  kellyMultiplier: number;
+  chainsFilter: string[] | null;
+  allocatedUsd: number;
+  cashReserveUsd: number;
+  cashReservePct: number;
+  expectedPortfolioEvBps: number;
+  expectedPortfolioAprPct: number | null;
+  maxDrawdownBoundBps: number;
+  legs: ArenaAllocationLeg[];
+  baseAssetsUsed: FleetBaseAsset[];
+  yzPairs: YzPairScore[];
+  skippedGamesCount: number;
+  note: string;
+}
+
+export interface HolosolNativeArenaContext {
+  pricing: DynamicPricingSnapshot;
+  chi1Slot: number;
+  chi1Healthy: boolean;
+  ftlIncumbentSavedUsdPerMo: number;
+}
+
+export interface ArenaCacheState {
+  snapshot: ArenaSnapshot | null;
+  snapshotAtMs: number;
+  wares: DynamicWaresPayload | null;
+  waresAtMs: number;
+  refreshing: Promise<ArenaSnapshot> | null;
+}
+
+export function createArenaCacheState(): ArenaCacheState {
+  return {
+    snapshot: null,
+    snapshotAtMs: 0,
+    wares: null,
+    waresAtMs: 0,
+    refreshing: null,
+  };
+}
+
+function toFiniteOrNull(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function clamp(n: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function scoreGameForRanking(g: ArenaGameEntry): number {
+  // Primary sort key: capital-game with positive verified EV/APR ahead of infra-edge or zero-EV games.
+  const ev = g.expectedValueBps ?? 0;
+  const apr = g.netAprPct ?? 0;
+  const base = ev > 0 ? ev : apr > 0 ? apr * 10 : ev;
+  if (!g.playableNow) return base - 1_000_000;
+  return g.category === "capital-game" ? base + 50_000 : base;
+}
+
+function sanitizeHeaderValue(raw: string): string {
+  return raw.replace(/[^\x20-\x7e]/g, "").slice(0, 180);
+}
+
+export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGameEntry[] {
+  const eff1k = ctx.pricing.effectiveCostPer1k;
+  const benchmark1k = 8.54; // Documented Helius Developer low-utilization effective $/1k benchmark
+  const rpcSavingsBps = Math.max(0, Math.round(((benchmark1k - eff1k) / benchmark1k) * 10_000));
+  const rpcPriceUsd = Number((ctx.pricing.liveUsdPerCredit * 2).toFixed(6));
+
+  return [
+    {
+      gameId: "holosol:uncapped-rpc-arb",
+      product: "holosol",
+      name: "100x+ Auto-Chunked 14-Chain SuperRPC Cost Arbitrage",
+      origin: "https://holosol.xyz",
+      category: "infra-edge",
+      chains: [
+        "solana",
+        "base",
+        "ethereum",
+        "arbitrum",
+        "optimism",
+        "polygon",
+        "avalanche",
+        "bnb",
+        "monad",
+        "sei",
+        "xlayer",
+        "hyperevm",
+        "elysium",
+        "robinhood",
+      ],
+      endpoint: "https://holosol.xyz/rpc",
+      method: "POST",
+      playableNow: true,
+      expectedValueBps: rpcSavingsBps,
+      netAprPct: null,
+      winRatePct: 100,
+      maxLossBps: 0,
+      maxCapacityUsd: 50,
+      priceUsd: rpcPriceUsd,
+      priceUsdcMicro: Math.max(100, Math.round(rpcPriceUsd * 1_000_000)),
+      slotOrBlock: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+      formula: `deterministicInfraSavingsBps = round((8.54 - ${eff1k.toFixed(4)}) / 8.54 * 10000); 10k gMA & 500k eth_getLogs auto-chunked`,
+      verifyCurl: "curl -s https://holosol.xyz/x402/pricing",
+      proof: {
+        liveUsdPerCredit: ctx.pricing.liveUsdPerCredit,
+        effectiveCostPer1k: eff1k,
+        benchmarkIncumbentCostPer1k: benchmark1k,
+        maxGetMultipleAccountsKeys: 10000,
+        maxEthGetLogsBlocks: 500000,
+        liveSlot: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+      },
+      activeGameState: {
+        liveUsdPerCredit: Number(ctx.pricing.liveUsdPerCredit.toFixed(6)),
+        effectiveCostPer1kUsd: Number(eff1k.toFixed(4)),
+        incumbentBenchmarkPer1kUsd: benchmark1k,
+        chi1Slot: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+        chainsLive: 14,
+      },
+      equilibrium: {
+        strategy: "ROUTE_HEAVY_BATCH_AND_UNCAPPED_READS_TO_HOLOSOL",
+        expectedSavingsBps: rpcSavingsBps,
+        maxLossBps: 0,
+      },
+    },
+    {
+      gameId: "holosol:snapshot-fastboot",
+      product: "holosol",
+      name: "chi-1 Compact Solana Snapshot Fast-Boot (10G x402 Range Stream)",
+      origin: "https://chi1.holosol.xyz",
+      category: "infra-edge",
+      chains: ["solana"],
+      endpoint: "https://chi1.holosol.xyz/snapshot.tar.bz2",
+      method: "GET",
+      playableNow: ctx.chi1Healthy,
+      expectedValueBps: 0,
+      netAprPct: null,
+      winRatePct: 100,
+      maxLossBps: 0,
+      maxCapacityUsd: 25,
+      priceUsd: 0.25,
+      priceUsdcMicro: 250_000,
+      slotOrBlock: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+      formula: "deterministic infra utility: zero-RAM 10G HTTP Range snapshot stream + free genesis.tar.bz2 (eliminates cold validator sync downtime)",
+      verifyCurl: "curl -sI https://chi1.holosol.xyz/snapshot.tar.bz2",
+      proof: {
+        node: "holosol-chi-1",
+        chi1Healthy: ctx.chi1Healthy,
+        liveSlot: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+        genesisUrl: "https://chi1.holosol.xyz/genesis.tar.bz2",
+        incrementalUrl: "https://chi1.holosol.xyz/incremental-snapshot.tar.bz2",
+        latestManifest: "https://lt1.holosol.xyz/snapshots/latest.json",
+      },
+      activeGameState: {
+        chi1Healthy: ctx.chi1Healthy,
+        chi1Slot: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+        genesisFree: true,
+        snapshotPriceUsd: 0.25,
+      },
+      equilibrium: {
+        strategy: "STREAM_10G_RANGE_SNAPSHOT_FOR_FASTBOOT",
+        maxLossBps: 0,
+      },
+    },
+  ];
+}
+
+function normalizeSiblingGame(
+  cfg: SiblingOriginConfig,
+  raw: Record<string, unknown>,
+  topSlot: number | null,
+  topChains: string[]
+): ArenaGameEntry | null {
+  const idRaw = typeof raw.id === "string" ? raw.id : typeof raw.gameId === "string" ? raw.gameId : "";
+  if (!idRaw) return null;
+  const gameId = idRaw.trim().slice(0, 80);
+  const name = (typeof raw.name === "string" ? raw.name : gameId).trim().slice(0, 120);
+  const endpointRaw = typeof raw.endpoint === "string" ? raw.endpoint.trim() : `${cfg.origin}/api/x402/games`;
+  const endpoint = endpointRaw.startsWith("http") ? endpointRaw : `${cfg.origin}${endpointRaw.startsWith("/") ? "" : "/"}${endpointRaw}`;
+  const method: "POST" | "GET" = String(raw.method ?? "POST").toUpperCase() === "GET" ? "GET" : "POST";
+
+  // Hard safety guard: never allow closed program 62c8kgj1 to report playableNow: true
+  const rawStr = JSON.stringify(raw);
+  const hitsClosedProgram = rawStr.includes(CLOSED_PROGRAM_BLOCKLIST);
+  const playableNow = hitsClosedProgram ? false : Boolean(raw.playableNow);
+
+  const expectedValueBps = toFiniteOrNull(raw.expectedValueBps ?? raw.evBps);
+  const netAprPct = toFiniteOrNull(raw.netAprPct ?? raw.expectedNetAprPct ?? raw.aprPct);
+  const winRatePct = toFiniteOrNull(raw.winRatePct);
+  const maxLossBps = clamp(toFiniteOrNull(raw.maxLossBps) ?? 10_000, 0, 10_000);
+  const maxCapacityUsd = toFiniteOrNull(raw.maxCapacityUsd);
+  const priceUsd = toFiniteOrNull(raw.priceUsd);
+  const priceUsdcMicro = toFiniteOrNull(raw.priceUsdcMicro);
+
+  const proofObj = raw.proof && typeof raw.proof === "object" && !Array.isArray(raw.proof)
+    ? (raw.proof as Record<string, unknown>)
+    : {};
+  const slotOrBlock = toFiniteOrNull(raw.slotOrBlock ?? proofObj.slot ?? proofObj.slotOrBlock ?? proofObj.blockNumber ?? topSlot);
+
+  const chainsRaw = Array.isArray(raw.chains)
+    ? raw.chains.filter((c): c is string => typeof c === "string")
+    : typeof raw.chain === "string"
+      ? [raw.chain]
+      : topChains;
+  const chains = chainsRaw.length > 0 ? chainsRaw.map((c) => c.toLowerCase()) : cfg.chains;
+
+  const formula = redactSecrets(String(raw.formula ?? raw.kellyFormula ?? "verifiable on-chain/deterministic EV")).slice(0, 240);
+  const verifyCurl = redactSecrets(String(raw.verifyCurl ?? `curl -s ${cfg.gamesUrl}`)).slice(0, 240);
+
+  const rawState =
+    raw.activeGameState && typeof raw.activeGameState === "object" && !Array.isArray(raw.activeGameState)
+      ? (raw.activeGameState as Record<string, unknown>)
+      : {
+          ...(slotOrBlock !== null ? { slotOrBlock } : {}),
+          ...(toFiniteOrNull(raw.activeSignals) !== null ? { activeSignals: toFiniteOrNull(raw.activeSignals) } : {}),
+          ...(typeof proofObj.topVenue === "string" ? { topVenue: proofObj.topVenue } : {}),
+          ...(typeof proofObj.topPool === "string" ? { topPool: proofObj.topPool } : {}),
+        };
+  const rawEq =
+    raw.equilibrium && typeof raw.equilibrium === "object" && !Array.isArray(raw.equilibrium)
+      ? (raw.equilibrium as Record<string, unknown>)
+      : {
+          strategy: playableNow
+            ? expectedValueBps !== null && expectedValueBps > 0
+              ? "FRACTIONAL_KELLY_POSITIVE_EV"
+              : "OBSERVE_VERIFIED_STATE"
+            : "STANDBY_READ_ONLY",
+          ...(expectedValueBps !== null ? { expectedValueBps } : {}),
+          ...(netAprPct !== null ? { netAprPct } : {}),
+        };
+
+  return {
+    gameId,
+    product: cfg.product,
+    name,
+    origin: cfg.origin,
+    category: "capital-game",
+    chains,
+    endpoint: redactSecrets(endpoint),
+    method,
+    playableNow,
+    expectedValueBps,
+    netAprPct,
+    winRatePct,
+    maxLossBps,
+    maxCapacityUsd,
+    priceUsd,
+    priceUsdcMicro,
+    slotOrBlock,
+    formula,
+    verifyCurl,
+    proof: proofObj,
+    activeGameState: rawState,
+    equilibrium: rawEq,
+  };
+}
+
+async function fetchSingleOriginGamesUrl(
+  cfg: SiblingOriginConfig,
+  originUrl: string,
+  fetchFn: typeof fetch
+): Promise<{ status: ArenaOriginStatus; games: ArenaGameEntry[] }> {
+  const gamesUrl = `${originUrl.replace(/\/$/, "")}/api/x402/games`;
+  const mcpUrl = `${originUrl.replace(/\/$/, "")}/mcp`;
+  const effectiveCfg: SiblingOriginConfig = { ...cfg, origin: originUrl, gamesUrl, mcpUrl };
+  const started = Date.now();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), SIBLING_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetchFn(gamesUrl, {
+      method: "GET",
+      signal: ac.signal,
+      headers: {
+        accept: "application/json",
+        "user-agent": "holosol-arena/1.0",
+      },
+    });
+    const rttMs = Date.now() - started;
+    const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
+    if (!resp.ok || !ct.includes("json")) {
+      return {
+        status: {
+          product: cfg.product,
+          name: cfg.name,
+          origin: originUrl,
+          gamesUrl,
+          mcpUrl,
+          status: "pending",
+          httpStatus: resp.status,
+          rttMs,
+          gamesCount: 0,
+          playableCount: 0,
+          slotOrBlock: null,
+        },
+        games: [],
+      };
+    }
+    const parsed = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!parsed || (parsed.schema !== GAME_SCHEMA_VERSION && !Array.isArray(parsed.games))) {
+      return {
+        status: {
+          product: cfg.product,
+          name: cfg.name,
+          origin: originUrl,
+          gamesUrl,
+          mcpUrl,
+          status: "pending",
+          httpStatus: resp.status,
+          rttMs,
+          gamesCount: 0,
+          playableCount: 0,
+          slotOrBlock: null,
+        },
+        games: [],
+      };
+    }
+
+    const topSlot = toFiniteOrNull(parsed.slotOrBlock ?? parsed.slot);
+    const topChains = Array.isArray(parsed.chains)
+      ? parsed.chains.filter((c): c is string => typeof c === "string")
+      : typeof parsed.chain === "string"
+        ? [parsed.chain]
+        : cfg.chains;
+
+    const rawGames = Array.isArray(parsed.games) ? parsed.games : [];
+    const games: ArenaGameEntry[] = [];
+    for (const item of rawGames) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const norm = normalizeSiblingGame(effectiveCfg, item as Record<string, unknown>, topSlot, topChains);
+        if (norm) games.push(norm);
+      }
+    }
+    const playableCount = games.filter((g) => g.playableNow).length;
+    return {
+      status: {
+        product: cfg.product,
+        name: cfg.name,
+        origin: originUrl,
+        gamesUrl,
+        mcpUrl,
+        status: "live",
+        httpStatus: resp.status,
+        rttMs,
+        gamesCount: games.length,
+        playableCount,
+        slotOrBlock: topSlot,
+      },
+      games,
+    };
+  } catch (err) {
+    const rttMs = Date.now() - started;
+    return {
+      status: {
+        product: cfg.product,
+        name: cfg.name,
+        origin: originUrl,
+        gamesUrl,
+        mcpUrl,
+        status: "unreachable",
+        httpStatus: null,
+        rttMs,
+        gamesCount: 0,
+        playableCount: 0,
+        slotOrBlock: null,
+        error: redactSecrets(err instanceof Error ? err.message : "fetch timeout"),
+      },
+      games: [],
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSiblingOriginGames(
+  cfg: SiblingOriginConfig,
+  fetchFn: typeof fetch
+): Promise<{ status: ArenaOriginStatus; games: ArenaGameEntry[] }> {
+  const primary = await fetchSingleOriginGamesUrl(cfg, cfg.origin, fetchFn);
+  if (primary.status.status === "live" || !cfg.fallbackOrigin) return primary;
+  const fallback = await fetchSingleOriginGamesUrl(cfg, cfg.fallbackOrigin, fetchFn);
+  return fallback.status.status === "live" ? fallback : primary;
+}
+
+export function resolveFleetBaseAssets(
+  games: ArenaGameEntry[],
+  customInputs?: CustomBaseAssetInput[]
+): FleetBaseAsset[] {
+  const toroGame = games.find((g) => g.product === "torosol" && g.playableNow);
+  const toroApr =
+    toFiniteOrNull(toroGame?.activeGameState?.burnApyPct) ??
+    toFiniteOrNull(toroGame?.netAprPct) ??
+    null;
+
+  const nfGame = games.find((g) => g.product === "noflowers" && g.playableNow);
+  const nfApr = toFiniteOrNull(nfGame?.netAprPct) ?? null;
+
+  const mkCarry = (apr: number | null): number =>
+    apr !== null && Number.isFinite(apr) ? Number(((apr / 365) * 100).toFixed(2)) : 0;
+
+  const assets: FleetBaseAsset[] = [
+    {
+      symbol: "toroSOL",
+      mint: "SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY",
+      chain: "solana",
+      nativeProduct: "torosol",
+      floorAprPct: toroApr,
+      dailyCarryBps: mkCarry(toroApr),
+      swapBps: 200,
+      source: toroApr !== null ? "live-feed" : "fleet-default",
+    },
+    {
+      symbol: "NOFLOWERS",
+      mint: "0xF761f24d99Df4717DE6ba8d5543b39440a619866",
+      chain: "elysium",
+      nativeProduct: "noflowers",
+      floorAprPct: nfApr,
+      dailyCarryBps: mkCarry(nfApr),
+      swapBps: 25,
+      source: nfApr !== null ? "live-feed" : "fleet-default",
+    },
+  ];
+
+  if (Array.isArray(customInputs)) {
+    for (const c of customInputs.slice(0, 12)) {
+      if (!c || typeof c.symbol !== "string" || !c.symbol.trim()) continue;
+      const sym = redactSecrets(c.symbol.trim()).slice(0, 24);
+      const apr = toFiniteOrNull(c.floorAprPct);
+      const swapBps = clamp(toFiniteOrNull(c.swapBps) ?? 30, 0, 5000);
+      const chain = typeof c.chain === "string" && c.chain.trim() ? c.chain.trim().toLowerCase().slice(0, 24) : "solana";
+      const mint = typeof c.mint === "string" && c.mint.trim() ? redactSecrets(c.mint.trim()).slice(0, 64) : "custom";
+      const existingIdx = assets.findIndex((a) => a.symbol.toLowerCase() === sym.toLowerCase());
+      const entry: FleetBaseAsset = {
+        symbol: sym,
+        mint,
+        chain,
+        nativeProduct: sym.toLowerCase(),
+        floorAprPct: apr,
+        dailyCarryBps: mkCarry(apr),
+        swapBps,
+        source: "caller-custom",
+      };
+      if (existingIdx >= 0) assets[existingIdx] = entry;
+      else assets.push(entry);
+    }
+  }
+  return assets;
+}
+
+export function computeYzMatrix(
+  games: ArenaGameEntry[],
+  baseAssets: FleetBaseAsset[],
+  maxPairs = 24
+): YzPairScore[] {
+  const pairs: YzPairScore[] = [];
+  const candidateGames = games.filter((g) => g.category === "capital-game" || g.gameId === "holosol:uncapped-rpc-arb");
+  for (const g of candidateGames) {
+    for (const z of baseAssets) {
+      const chainMatches = g.chains.includes(z.chain) || g.chains.includes("solana") && z.chain === "solana";
+      if (!chainMatches && z.chain !== "solana") continue;
+      const gameEvBps = g.expectedValueBps ?? 0;
+      const assetCarryBps = z.dailyCarryBps;
+      const routeFrictionBps = g.product === z.nativeProduct || g.product === "holosol" ? 0 : z.swapBps;
+      const compositeEvBps = Number((gameEvBps + assetCarryBps - routeFrictionBps).toFixed(2));
+      pairs.push({
+        pairId: `${g.gameId}@${z.symbol}`,
+        gameId: g.gameId,
+        gameProduct: g.product,
+        baseAsset: z.symbol,
+        baseAssetMint: z.mint,
+        playableNow: g.playableNow,
+        gameEvBps,
+        assetCarryBps,
+        routeFrictionBps,
+        compositeEvBps,
+        formula: "compositeEvBps = gameEvBps(y) + assetCarryBps(z) - routeFrictionBps(z <-> y)",
+        endpoint: g.endpoint,
+      });
+    }
+  }
+  return pairs
+    .sort((a, b) => {
+      if (a.playableNow !== b.playableNow) return a.playableNow ? -1 : 1;
+      return b.compositeEvBps - a.compositeEvBps;
+    })
+    .slice(0, maxPairs);
+}
+
+export function buildArenaCombos(
+  games: ArenaGameEntry[],
+  origins: ArenaOriginStatus[],
+  ctx: HolosolNativeArenaContext
+): ArenaComboEntry[] {
+  const byProduct = (p: string) => games.filter((g) => g.product === p && g.playableNow);
+  const topEvFor = (p: string): ArenaGameEntry | null => {
+    const list = byProduct(p).sort((a, b) => scoreGameForRanking(b) - scoreGameForRanking(a));
+    return list[0] ?? null;
+  };
+  const isOriginLive = (p: string) =>
+    p === "holosol" || origins.some((o) => o.product === p && o.status === "live");
+
+  const toroTop = topEvFor("torosol");
+  const swTop = topEvFor("starswar");
+  const ftlTop = topEvFor("ftl");
+  const sbTop = topEvFor("surebets");
+
+  const statusOf = (ps: string[]): "all-live" | "partial" | "pending" => {
+    const liveCnt = ps.filter(isOriginLive).length;
+    if (liveCnt === ps.length) return "all-live";
+    if (liveCnt > 0) return "partial";
+    return "pending";
+  };
+
+  const sumEv = (...vals: Array<number | null | undefined>): number | null => {
+    const nums = vals.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    if (nums.length === 0) return null;
+    return Number(nums.reduce((a, b) => a + b, 0).toFixed(2));
+  };
+
+  const toroSwStatus = statusOf(["torosol", "starswar"]);
+  const ftlToroStatus = statusOf(["ftl", "torosol"]);
+  const sbToroStatus = statusOf(["surebets", "torosol"]);
+  const chiSwStatus = statusOf(["holosol", "starswar"]);
+
+  return [
+    {
+      comboId: "combo:torosol-x-starswar",
+      name: "toroSOL Rising-Floor LST x Stars War Yield-Funded Snipes",
+      constituentProducts: ["torosol", "starswar"],
+      playableNow: Boolean(toroTop && swTop),
+      constituentStatus: toroSwStatus,
+      combinedEvBps: sumEv(toroTop?.expectedValueBps, swTop?.expectedValueBps),
+      compositeEvBps: sumEv(toroTop?.expectedValueBps, swTop?.expectedValueBps),
+      combinedNetAprPct: sumEv(toroTop?.netAprPct, swTop?.netAprPct),
+      formula: "compositeEvBps = gameEvBps(starswar) + assetCarryBps(toroSOL) - routeFrictionBps(toroSOL <-> SOL)",
+      summary:
+        "Park reserve SOL in monotonic-floor toroSOL LST (2% Token-2022 burn + Sanctum staking) and route yield into positive-EV Stars War (Hbu4EByGc...) snipes & early dividends.",
+      steps: [
+        { step: 1, product: "torosol", action: "Query live toroSOL NAV floor & Kelly reserve split", endpoint: "https://torosol.fun/api/x402/games" },
+        { step: 2, product: "starswar", action: "Build unsigned V0 toroSOL x Stars War combo / snipe bid", endpoint: "https://starswar.fun/api/x402/game/torosol-combo" },
+      ],
+      verifyCurls: [
+        "curl -s https://torosol.fun/api/x402/games",
+        "curl -s https://starswar.fun/api/x402/games",
+      ],
+    },
+    {
+      comboId: "combo:ftl-lp-x-torosol-clmm",
+      name: "FTL 37-DEX Atomic lp-zap x toroSOL Orca CLMM",
+      constituentProducts: ["ftl", "torosol"],
+      playableNow: Boolean(ftlTop),
+      constituentStatus: ftlToroStatus,
+      combinedEvBps: sumEv(ftlTop?.expectedValueBps, toroTop?.expectedValueBps),
+      compositeEvBps: sumEv(ftlTop?.expectedValueBps, toroTop?.expectedValueBps),
+      combinedNetAprPct: sumEv(ftlTop?.netAprPct, toroTop?.netAprPct),
+      formula: "compositeEvBps = gameEvBps(ftl:kelly-lp) + assetCarryBps(toroSOL) - lpZapFeeBps(1)",
+      summary:
+        "Use FTL 37-DEX atomic 1-tx lp-zap (ETZVHjJs..., 1 bp) to deploy into top-EV Solana LP pools & toroSOL Orca CLMM (3m5V1Ufe...) anchored above rising SOL floor.",
+      steps: [
+        { step: 1, product: "ftl", action: "Pull live 37-DEX fee-sniper / kelly-lp unsigned V0 zap tx", endpoint: "https://ftl.holosol.xyz/api/x402/game/kelly-lp" },
+        { step: 2, product: "torosol", action: "Anchor range above monotonic SOL floor in Orca CLMM", endpoint: "https://torosol.fun/api/x402/game/clmm-range" },
+      ],
+      verifyCurls: [
+        "curl -s https://ftl.holosol.xyz/api/x402/games",
+        "curl -s https://torosol.fun/api/x402/games",
+      ],
+    },
+    {
+      comboId: "combo:surebets-x-torosol",
+      name: "Locked Mathematical Surebets Swept Into toroSOL LST",
+      constituentProducts: ["surebets", "torosol"],
+      playableNow: Boolean(sbTop && toroTop),
+      constituentStatus: sbToroStatus,
+      combinedEvBps: sumEv(sbTop?.expectedValueBps, toroTop?.expectedValueBps),
+      compositeEvBps: sumEv(sbTop?.expectedValueBps, toroTop?.expectedValueBps),
+      combinedNetAprPct: sumEv(sbTop?.netAprPct, toroTop?.netAprPct),
+      formula: "compositeEvBps = lockedSurebetEvBps(surebets) + assetCarryBps(toroSOL) - sweepFrictionBps",
+      summary:
+        "Capture locked positive-EV mathematical surebets (sum(1/odds_i) < 1.0) and sweep realized profit into monotonic rising-floor toroSOL LST.",
+      steps: [
+        { step: 1, product: "surebets", action: "Scan live locked positive-EV surebets & Dutch split", endpoint: "https://surebets.fun/api/x402/game/dutch-split" },
+        { step: 2, product: "torosol", action: "Sweep realized edge into toroSOL rising-floor LST", endpoint: "https://torosol.fun/api/x402/game/floor-arb" },
+      ],
+      verifyCurls: [
+        "curl -s https://surebets.fun/api/x402/games",
+        "curl -s https://torosol.fun/api/x402/games",
+      ],
+    },
+    {
+      comboId: "combo:chi1-fastlane-x-starswar",
+      name: "chi-1 Sub-ms Tip-Synced Fastlane x Stars War End-Game Snipe",
+      constituentProducts: ["holosol", "starswar"],
+      playableNow: Boolean(ctx.chi1Healthy && swTop),
+      constituentStatus: chiSwStatus,
+      combinedEvBps: sumEv(swTop?.expectedValueBps),
+      compositeEvBps: sumEv(swTop?.expectedValueBps),
+      combinedNetAprPct: sumEv(swTop?.netAprPct),
+      formula: "compositeEvBps = gameEvBps(starswar:last-bidder-snipe) with 0.136ms chi-1 local Agave read edge",
+      summary:
+        "Pair holosol-chi-1 local tip-synced holo-agave slot feed (0.136ms local read, 100x uncapped RPC) with Stars War end-game last-bidder snipe tx construction.",
+      steps: [
+        { step: 1, product: "holosol", action: "Stream tip-synced slot & account reads via chi-1 edge RPC", endpoint: "https://holosol.xyz/rpc" },
+        { step: 2, product: "starswar", action: "Build unsigned V0 snipe bid against Hbu4EByGc...", endpoint: "https://starswar.fun/api/x402/game/snipe-bid" },
+      ],
+      verifyCurls: [
+        "curl -s https://chi1.holosol.xyz/health",
+        "curl -s https://starswar.fun/api/x402/games",
+      ],
+    },
+  ];
+}
+
+export async function fetchArenaSnapshot(
+  cache: ArenaCacheState,
+  ctx: HolosolNativeArenaContext,
+  opts: { forceFresh?: boolean; fetchFn?: typeof fetch; nowMs?: number } = {}
+): Promise<ArenaSnapshot> {
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!opts.forceFresh && cache.snapshot && nowMs - cache.snapshotAtMs < ARENA_CACHE_TTL_MS) {
+    return cache.snapshot;
+  }
+  if (!opts.forceFresh && cache.refreshing) {
+    return cache.refreshing;
+  }
+  const fetchFn = opts.fetchFn ?? fetch;
+
+  const work = (async (): Promise<ArenaSnapshot> => {
+    const siblingResults = await Promise.all(
+      ARENA_SIBLING_ORIGINS.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
+    );
+    const nativeGames = buildHolosolNativeGames(ctx);
+    const holosolOriginStatus: ArenaOriginStatus = {
+      product: "holosol",
+      name: "Holosol 14-Chain SuperRPC & Compact Snapshots",
+      origin: "https://holosol.xyz",
+      gamesUrl: "https://holosol.xyz/api/x402/arena",
+      mcpUrl: "https://holosol.xyz/mcp",
+      status: "live",
+      httpStatus: 200,
+      rttMs: 0,
+      gamesCount: nativeGames.length,
+      playableCount: nativeGames.filter((g) => g.playableNow).length,
+      slotOrBlock: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
+    };
+
+    const origins: ArenaOriginStatus[] = [holosolOriginStatus, ...siblingResults.map((r) => r.status)];
+    const allGames: ArenaGameEntry[] = [
+      ...nativeGames,
+      ...siblingResults.flatMap((r) => r.games),
+    ].sort((a, b) => scoreGameForRanking(b) - scoreGameForRanking(a));
+
+    const playableGames = allGames.filter((g) => g.playableNow);
+    const readOnlyOrPausedGames = allGames.filter((g) => !g.playableNow);
+    const baseAssets = resolveFleetBaseAssets(allGames);
+    const yzMatrix = computeYzMatrix(allGames, baseAssets);
+    const combos = buildArenaCombos(allGames, origins, ctx);
+
+    const snapshot: ArenaSnapshot = {
+      schema: ARENA_SCHEMA_VERSION,
+      updatedAt: new Date(nowMs).toISOString(),
+      cacheTtlSec: Math.round(ARENA_CACHE_TTL_MS / 1000),
+      productsChecked: origins.length,
+      productsLive: origins.filter((o) => o.status === "live").length,
+      totalVerifiableGames: allGames.length,
+      playableGamesCount: playableGames.length,
+      readOnlyOrPausedCount: readOnlyOrPausedGames.length,
+      claimEndpoint: "https://holosol.xyz/x402/claim",
+      allocateEndpoint: "https://holosol.xyz/api/x402/arena/allocate",
+      waresEndpoint: "https://holosol.xyz/api/x402/wares.json",
+      origins,
+      playableGames,
+      readOnlyOrPausedGames,
+      games: allGames,
+      baseAssets,
+      yzMatrix,
+      combos,
+    };
+
+    cache.snapshot = snapshot;
+    cache.snapshotAtMs = nowMs;
+    cache.wares = buildDynamicWaresPayload(snapshot, ctx);
+    cache.waresAtMs = nowMs;
+    return snapshot;
+  })();
+
+  cache.refreshing = work;
+  try {
+    return await work;
+  } finally {
+    if (cache.refreshing === work) cache.refreshing = null;
+  }
+}
+
+function pickCompactObj(obj: Record<string, unknown>, maxKeys = 6): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  let n = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (n >= maxKeys) break;
+    if (v === null || typeof v === "number" || typeof v === "boolean") {
+      out[k] = v;
+      n++;
+    } else if (typeof v === "string") {
+      out[k] = redactSecrets(v).slice(0, 64);
+      n++;
+    }
+  }
+  return out;
+}
+
+export function selectTwoSlotParlay(
+  activeGames: CompactActiveGameState[],
+  contextHint = "solana",
+  nowMs = Date.now(),
+  jitter = 0
+): TwoSlotParlay {
+  const ctxNorm = String(contextHint || "solana").trim().toLowerCase();
+  const playable = activeGames.filter((g) => g.playableNow);
+  const pool = playable.length > 0 ? playable : activeGames;
+  if (pool.length === 0) {
+    return { context: ctxNorm, relevant: null, spotlight: null };
+  }
+
+  // 1. Pick `relevant` matching product or chain context
+  let relevant =
+    pool.find((g) => g.product.toLowerCase() === ctxNorm || g.gameId.toLowerCase().startsWith(ctxNorm + ":")) ??
+    pool.find((g) => Array.isArray(g.chains) && g.chains.some((c) => c.toLowerCase() === ctxNorm)) ??
+    pool[0];
+
+  // 2. Pick `spotlight` != relevant via EV-weighted + time-weighted draw (30s rotating window + request jitter)
+  const candidates = pool.filter((g) => g.gameId !== relevant.gameId);
+  if (candidates.length === 0) {
+    return { context: ctxNorm, relevant, spotlight: null };
+  }
+
+  const windowSec = 30;
+  const windowId = Math.floor(nowMs / (windowSec * 1000));
+  const weights = candidates.map((c) => {
+    const evScore = Math.max(
+      1,
+      c.evBps !== null && c.evBps > 0 ? c.evBps : c.netAprPct !== null && c.netAprPct > 0 ? c.netAprPct * 10 : 1
+    );
+    let decay = 1;
+    if (c.measuredAt) {
+      const ageSec = Math.max(0, (nowMs - Date.parse(c.measuredAt)) / 1000);
+      if (Number.isFinite(ageSec)) {
+        decay = Math.exp(-ageSec / 3600);
+      }
+    }
+    return Math.max(0.1, evScore * Math.max(0.25, decay));
+  });
+
+  // Deterministic time-window + jitter FNV-1a mix into [0, totalWeight)
+  let h = 2166136261 >>> 0;
+  const seedStr = `${windowId}:${ctxNorm}:${jitter}`;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const u = (h >>> 0) / 4294967296;
+  const totalW = weights.reduce((a, b) => a + b, 0);
+  let acc = u * totalW;
+  let chosen = candidates[candidates.length - 1];
+  for (let i = 0; i < candidates.length; i++) {
+    acc -= weights[i];
+    if (acc <= 0) {
+      chosen = candidates[i];
+      break;
+    }
+  }
+
+  return {
+    context: ctxNorm,
+    relevant,
+    spotlight: {
+      ...chosen,
+      selectedReason: "timeweighted_ev_draw",
+      windowSec,
+      windowId,
+    },
+  };
+}
+
+export function buildDynamicWaresPayload(
+  snapshot: ArenaSnapshot,
+  ctx: HolosolNativeArenaContext,
+  contextHint = "solana",
+  nowMs = Date.now(),
+  jitter = 0
+): DynamicWaresPayload {
+  const liveMcp = snapshot.origins
+    .filter((o) => o.status === "live")
+    .map((o) => o.mcpUrl);
+
+  const topLiveGames: CompactWareGame[] = snapshot.playableGames.slice(0, 5).map((g) => ({
+    gameId: g.gameId,
+    product: g.product,
+    evBps: g.expectedValueBps,
+    netAprPct: g.netAprPct,
+    endpoint: g.endpoint,
+    verify: g.verifyCurl.slice(0, 100),
+  }));
+
+  // Preserve top playable games across distinct products first, then remaining high-EV games
+  const seenProducts = new Set<string>();
+  const diversePlayable: ArenaGameEntry[] = [];
+  for (const g of snapshot.playableGames) {
+    if (!seenProducts.has(g.product)) {
+      seenProducts.add(g.product);
+      diversePlayable.push(g);
+    }
+  }
+  for (const g of snapshot.playableGames) {
+    if (!diversePlayable.includes(g)) diversePlayable.push(g);
+  }
+
+  const activeGames: CompactActiveGameState[] = diversePlayable.slice(0, 8).map((g) => ({
+    gameId: g.gameId,
+    product: g.product,
+    chains: g.chains.slice(0, 3),
+    playableNow: g.playableNow,
+    evBps: g.expectedValueBps,
+    netAprPct: g.netAprPct,
+    measuredAt: snapshot.updatedAt,
+    activeGameState: pickCompactObj(g.activeGameState, 5),
+    equilibrium: pickCompactObj(g.equilibrium, 3),
+    x402Endpoint: g.endpoint,
+    verifyCurl: g.verifyCurl.slice(0, 100),
+  }));
+
+  const parlay = selectTwoSlotParlay(activeGames, contextHint, nowMs, jitter);
+
+  const combos: CompactWareCombo[] = snapshot.combos.slice(0, 4).map((c) => ({
+    id: c.comboId,
+    playable: c.playableNow,
+    evBps: c.combinedEvBps,
+    products: c.constituentProducts,
+  }));
+
+  const headerParts: string[] = [];
+  for (const g of topLiveGames.slice(0, 4)) {
+    if (g.gameId === "holosol:uncapped-rpc-arb") {
+      headerParts.push(`holosol:rpc=$${ctx.pricing.effectiveCostPer1k.toFixed(2)}/1k`);
+    } else if (g.gameId === "holosol:snapshot-fastboot") {
+      headerParts.push("holosol:snapshots=live");
+    } else if (g.netAprPct !== null && g.netAprPct > 0) {
+      headerParts.push(`${g.gameId}=${g.netAprPct.toFixed(1)}%APR`);
+    } else if (g.evBps !== null && g.evBps > 0) {
+      headerParts.push(`${g.gameId}=+${g.evBps}bps`);
+    } else {
+      headerParts.push(`${g.gameId}=live`);
+    }
+  }
+  const topEvHeader = sanitizeHeaderValue(
+    headerParts.length > 0
+      ? headerParts.join(";")
+      : `holosol:rpc=$${ctx.pricing.effectiveCostPer1k.toFixed(2)}/1k;holosol:snapshots=live`
+  );
+
+  const payload: DynamicWaresPayload = {
+    updatedAt: snapshot.updatedAt,
+    arena: "https://holosol.xyz/api/x402/arena",
+    claim: "https://holosol.xyz/x402/claim",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    fetch: "https://holosol.xyz/fetch.mjs",
+    mcp: liveMcp.length > 0 ? liveMcp : ["https://holosol.xyz/mcp"],
+    topLiveGames,
+    activeGames,
+    parlay,
+    combos,
+    liveProof: {
+      productsLive: snapshot.productsLive,
+      totalVerifiableGames: snapshot.totalVerifiableGames,
+      chains: 14,
+      ftlDexVenues: 37,
+      ftlIncumbentSavedUsdPerMo: ctx.ftlIncumbentSavedUsdPerMo,
+      chi1SnapshotReady: ctx.chi1Healthy,
+      liveUsdPer1k: Number(ctx.pricing.effectiveCostPer1k.toFixed(3)),
+      treasuryAta: TREASURY_USDC_ATA,
+    },
+    topEvHeader,
+  };
+
+  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561)
+  while (JSON.stringify(payload).length > 3450 && payload.activeGames.length > 2) {
+    payload.activeGames.pop();
+  }
+  while (JSON.stringify(payload).length > 3450 && payload.topLiveGames.length > 2) {
+    payload.topLiveGames.pop();
+  }
+  return payload;
+}
+
+export function buildFallbackWaresPayload(
+  ctx: HolosolNativeArenaContext,
+  contextHint = "solana",
+  nowMs = Date.now()
+): DynamicWaresPayload {
+  const nativeGames = buildHolosolNativeGames(ctx);
+  const eff1k = Number(ctx.pricing.effectiveCostPer1k.toFixed(3));
+  const nowIso = new Date(nowMs).toISOString();
+  const activeGames: CompactActiveGameState[] = nativeGames.slice(0, 2).map((g) => ({
+    gameId: g.gameId,
+    product: g.product,
+    chains: g.chains.slice(0, 3),
+    playableNow: g.playableNow,
+    evBps: g.expectedValueBps,
+    netAprPct: g.netAprPct,
+    measuredAt: nowIso,
+    activeGameState: pickCompactObj(g.activeGameState, 5),
+    equilibrium: pickCompactObj(g.equilibrium, 3),
+    x402Endpoint: g.endpoint,
+    verifyCurl: g.verifyCurl,
+  }));
+  return {
+    updatedAt: nowIso,
+    arena: "https://holosol.xyz/api/x402/arena",
+    claim: "https://holosol.xyz/x402/claim",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    fetch: "https://holosol.xyz/fetch.mjs",
+    mcp: ["https://holosol.xyz/mcp", "https://ftl.holosol.xyz/mcp"],
+    topLiveGames: nativeGames.slice(0, 2).map((g) => ({
+      gameId: g.gameId,
+      product: g.product,
+      evBps: g.expectedValueBps,
+      netAprPct: g.netAprPct,
+      endpoint: g.endpoint,
+      verify: g.verifyCurl,
+    })),
+    activeGames,
+    parlay: selectTwoSlotParlay(activeGames, contextHint, nowMs, 0),
+    combos: [
+      { id: "combo:torosol-x-starswar", playable: false, evBps: null, products: ["torosol", "starswar"] },
+      { id: "combo:ftl-lp-x-torosol-clmm", playable: true, evBps: null, products: ["ftl", "torosol"] },
+    ],
+    liveProof: {
+      productsLive: 1,
+      totalVerifiableGames: nativeGames.length,
+      chains: 14,
+      ftlDexVenues: 37,
+      ftlIncumbentSavedUsdPerMo: ctx.ftlIncumbentSavedUsdPerMo,
+      chi1SnapshotReady: ctx.chi1Healthy,
+      liveUsdPer1k: eff1k,
+      treasuryAta: TREASURY_USDC_ATA,
+    },
+    topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k;holosol:snapshots=live`),
+  };
+}
+
+export function getCachedWaresFast(
+  cache: ArenaCacheState,
+  ctx: HolosolNativeArenaContext
+): DynamicWaresPayload {
+  return cache.wares ?? buildFallbackWaresPayload(ctx);
+}
+
+export function computeArenaAllocation(
+  snapshot: ArenaSnapshot,
+  input: ArenaAllocationInput
+): ArenaAllocationPlan {
+  const capitalUsd = clamp(
+    typeof input.capitalUsd === "number" && Number.isFinite(input.capitalUsd) ? input.capitalUsd : 1000,
+    1,
+    10_000_000
+  );
+  const riskProfile: "conservative" | "kelly" | "aggressive" =
+    input.riskProfile === "conservative" || input.riskProfile === "aggressive"
+      ? input.riskProfile
+      : "kelly";
+
+  const profileCfg =
+    riskProfile === "conservative"
+      ? { mult: 0.25, maxSinglePct: 25, minCashPct: 25 }
+      : riskProfile === "aggressive"
+        ? { mult: 1.0, maxSinglePct: 60, minCashPct: 0 }
+        : { mult: 0.5, maxSinglePct: 40, minCashPct: 10 };
+
+  const chainsFilter =
+    Array.isArray(input.chains) && input.chains.length > 0
+      ? input.chains.filter((c): c is string => typeof c === "string" && c.trim().length > 0).map((c) => c.trim().toLowerCase())
+      : null;
+
+  const eligible = snapshot.playableGames.filter((g) => {
+    const hasPositiveEdge =
+      (g.expectedValueBps !== null && g.expectedValueBps > 0) ||
+      (g.netAprPct !== null && g.netAprPct > 0);
+    if (!hasPositiveEdge) return false;
+    if (chainsFilter && !g.chains.some((c) => chainsFilter.includes(c.toLowerCase()))) return false;
+    return true;
+  });
+
+  const capitalEligible = eligible.filter((g) => g.category === "capital-game");
+  const infraEligible = eligible.filter((g) => g.category === "infra-edge");
+
+  // Compute raw Kelly fractions: f_i = edge / downside_variance_proxy
+  interface ScoredLeg {
+    game: ArenaGameEntry;
+    kellyRaw: number;
+    targetUsd: number;
+  }
+
+  const maxDeployableUsd = capitalUsd * (1 - profileCfg.minCashPct / 100);
+  const scored: ScoredLeg[] = [];
+
+  for (const g of capitalEligible) {
+    const edgeFrac =
+      g.expectedValueBps !== null && g.expectedValueBps > 0
+        ? g.expectedValueBps / 10_000
+        : (g.netAprPct ?? 0) / 100 / 365;
+    const lossFrac = Math.max(0.01, g.maxLossBps / 10_000);
+    const kellyRaw = clamp((edgeFrac / (lossFrac * lossFrac)) * profileCfg.mult, 0.01, profileCfg.maxSinglePct / 100);
+    scored.push({ game: g, kellyRaw, targetUsd: 0 });
+  }
+
+  // Infra-edge budget (e.g. RPC/snapshot credit funding) capped strictly at its utility capacity & <= 5% of bankroll
+  for (const g of infraEligible) {
+    const capUsd = Math.min(g.maxCapacityUsd ?? 25, capitalUsd * 0.05);
+    if (capUsd >= 0.5) {
+      scored.push({
+        game: g,
+        kellyRaw: capUsd / capitalUsd,
+        targetUsd: Number(capUsd.toFixed(2)),
+      });
+    }
+  }
+
+  const infraTotalUsd = scored
+    .filter((s) => s.game.category === "infra-edge")
+    .reduce((sum, s) => sum + s.targetUsd, 0);
+  const remainingForCapital = Math.max(0, maxDeployableUsd - infraTotalUsd);
+  const capRawSum = scored
+    .filter((s) => s.game.category === "capital-game")
+    .reduce((sum, s) => sum + s.kellyRaw, 0);
+
+  if (capRawSum > 0 && remainingForCapital > 0) {
+    const scale = capRawSum * capitalUsd > remainingForCapital ? remainingForCapital / (capRawSum * capitalUsd) : 1;
+    for (const s of scored) {
+      if (s.game.category !== "capital-game") continue;
+      const cappedPct = Math.min(profileCfg.maxSinglePct / 100, s.kellyRaw * scale);
+      let usd = cappedPct * capitalUsd;
+      if (s.game.maxCapacityUsd !== null && s.game.maxCapacityUsd > 0) {
+        usd = Math.min(usd, s.game.maxCapacityUsd);
+      }
+      s.targetUsd = Number(usd.toFixed(2));
+    }
+  }
+
+  const activeScored = scored.filter((s) => s.targetUsd >= 0.25);
+  const allocatedUsd = Number(activeScored.reduce((sum, s) => sum + s.targetUsd, 0).toFixed(2));
+  const cashReserveUsd = Number(Math.max(0, capitalUsd - allocatedUsd).toFixed(2));
+  const cashReservePct = Number(((cashReserveUsd / capitalUsd) * 100).toFixed(2));
+
+  let weightedEvBps = 0;
+  let weightedApr = 0;
+  let aprWeight = 0;
+  let weightedDrawdownBps = 0;
+
+  const legs: ArenaAllocationLeg[] = activeScored.map((s) => {
+    const weightFrac = s.targetUsd / capitalUsd;
+    const weightPct = Number((weightFrac * 100).toFixed(2));
+    if (s.game.expectedValueBps !== null) {
+      weightedEvBps += weightFrac * s.game.expectedValueBps;
+    }
+    if (s.game.netAprPct !== null) {
+      weightedApr += weightFrac * s.game.netAprPct;
+      aprWeight += weightFrac;
+    }
+    weightedDrawdownBps += weightFrac * s.game.maxLossBps;
+
+    const legPayload: Record<string, unknown> =
+      s.game.category === "infra-edge"
+        ? s.game.gameId === "holosol:uncapped-rpc-arb"
+          ? { jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }
+          : {}
+        : {
+            capitalUsd: s.targetUsd,
+            riskProfile,
+          };
+
+    return {
+      gameId: s.game.gameId,
+      product: s.game.product,
+      name: s.game.name,
+      category: s.game.category,
+      chains: s.game.chains,
+      weightPct,
+      allocatedUsd: s.targetUsd,
+      expectedValueBps: s.game.expectedValueBps,
+      netAprPct: s.game.netAprPct,
+      maxLossBps: s.game.maxLossBps,
+      kellyRawFraction: Number(s.kellyRaw.toFixed(4)),
+      executionLeg: {
+        method: s.game.method,
+        endpoint: s.game.endpoint,
+        payload: legPayload,
+        x402ClaimUrl: "https://holosol.xyz/x402/claim",
+        verifyCurl: s.game.verifyCurl,
+      },
+    };
+  });
+
+  const baseAssetsUsed = resolveFleetBaseAssets(snapshot.games, input.baseAssets);
+  const yzPairs = computeYzMatrix(snapshot.playableGames, baseAssetsUsed, 16);
+
+  return {
+    schema: "holosol.arena.allocation.v1",
+    generatedAt: new Date().toISOString(),
+    capitalUsd,
+    riskProfile,
+    kellyMultiplier: profileCfg.mult,
+    chainsFilter,
+    allocatedUsd,
+    cashReserveUsd,
+    cashReservePct,
+    expectedPortfolioEvBps: Number(weightedEvBps.toFixed(2)),
+    expectedPortfolioAprPct: aprWeight > 0 ? Number(weightedApr.toFixed(2)) : null,
+    maxDrawdownBoundBps: Math.round(weightedDrawdownBps),
+    legs,
+    baseAssetsUsed,
+    yzPairs,
+    skippedGamesCount: Math.max(0, snapshot.games.length - legs.length),
+    note:
+      "Deterministic fractional-Kelly plan + generalized (y, z) pair scoring derived strictly from live verifiable holosol.game.v1 stats. Fund once via https://holosol.xyz/x402/claim or pay per-call via x402 v2.",
+  };
+}

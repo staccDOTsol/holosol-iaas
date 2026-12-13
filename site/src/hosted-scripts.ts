@@ -241,8 +241,8 @@ if (cfg.help) {
   console.log(\`Holosol x402 Local RPC Bridge (zero dependencies, Node 20+)
 Usage:
   curl -fsSL https://holosol.xyz/proxy.mjs | node
-  curl -fsSL https://holosol.xyz/proxy.mjs | node -- --session hs_...
-  curl -fsSL https://holosol.xyz/proxy.mjs | node -- --claim-chain solana --claim-tx <txSig>
+  curl -fsSL https://holosol.xyz/proxy.mjs | node - --session hs_...
+  curl -fsSL https://holosol.xyz/proxy.mjs | node - --claim-chain solana --claim-tx <txSig>
 
 Endpoints:
   Solana JSON-RPC : http://\${cfg.host}:\${cfg.solPort}/

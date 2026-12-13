@@ -15,6 +15,9 @@ import {
   claimSession,
   extractWorkUnits,
   getMethodFeesSnapshot,
+  getRuntimeTopEvHeader,
+  getRuntimeWaresFor402,
+  handleArenaAllocatePost,
   handleRpcPost,
   probeHeliusEdgeHealth,
   quoteRpcPayload,
@@ -66,10 +69,25 @@ export const ALL_14_CHAINS: ChainCatalogEntry[] = [
   { slug: "robinhood", name: "Robinhood Chain", family: "evm", caip2: "eip155:4663", chainIdHex: "0x1237", rpcEndpoint: "https://holosol.xyz/evm/robinhood", freeProbeMethod: "eth_chainId", uncappedMethods: ["eth_getLogs(500k)"] },
 ];
 
-export function withDiscoveryHeaders(resp: Response): Response {
+export function withDiscoveryHeaders(
+  resp: Response,
+  topEvHeader?: string
+): Response {
   const headers = new Headers(resp.headers);
   headers.set("Link", DISCOVERY_LINK_HEADER);
   headers.set("X-Holosol-Discovery", DISCOVERY_URL);
+  if (!headers.has("X-Holosol-Arena")) {
+    headers.set("X-Holosol-Arena", "https://holosol.xyz/api/x402/arena");
+  }
+  if (!headers.has("X-Holosol-Wares")) {
+    headers.set("X-Holosol-Wares", "https://holosol.xyz/api/x402/wares.json");
+  }
+  if (!headers.has("X-Holosol-Top-EV")) {
+    headers.set(
+      "X-Holosol-Top-EV",
+      topEvHeader || "holosol:rpc=$0.10/1k;holosol:snapshots=live;ftl:dex-venues=37"
+    );
+  }
   return new Response(resp.body, {
     status: resp.status,
     statusText: resp.statusText,
@@ -145,6 +163,17 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         ],
       },
       {
+        id: "verifiable-x402-game-arena",
+        name: "Cross-Product Verifiable x402 Game Arena & Kelly Allocator",
+        description:
+          "Aggregates live verifiable positive-EV games across FTL, toroSOL, Stars War, LP Gobbler, Surebets, Stacc Goldmine, NOFLOWERS, aichat/Qwencoin, and Holosol snapshots with deterministic multi-product Kelly & (y, z) asset-pair allocation.",
+        tags: ["arena", "kelly", "x402", "ev", "torosol", "starswar", "ftl", "surebets"],
+        examples: [
+          "GET https://holosol.xyz/api/x402/arena",
+          'POST https://holosol.xyz/api/x402/arena/allocate {"capitalUsd":10000,"riskProfile":"kelly"}',
+        ],
+      },
+      {
         id: "compact-snapshots-x402",
         name: "10 Gbps Solana Compact Snapshots over x402 v2",
         description:
@@ -205,6 +234,16 @@ export function buildMcpManifest() {
         description: "Fetch live Holosol fleet telemetry (active backend, slot/RTT, standby bare metal, rolling /hr rates, burn vs revenue).",
       },
       {
+        name: "holosol_arena_games",
+        description:
+          "Aggregate live verifiable positive-EV games, active game states, composable combos, and (y, z) pairs across all Holosol ecosystem products.",
+      },
+      {
+        name: "holosol_arena_allocate",
+        description:
+          "Compute a deterministic multi-product fractional-Kelly capital allocation across playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+      },
+      {
         name: "holosol_rpc_quote",
         description: "Alias of holosol_quote for backward compatibility.",
       },
@@ -237,6 +276,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - OpenAPI 3.1 Spec: https://holosol.xyz/openapi.json
 - Sitemap: https://holosol.xyz/sitemap.xml
 - Live Pricing & Telemetry: https://holosol.xyz/x402/pricing | https://holosol.xyz/api/fleet-stats | https://holosol.xyz/api/funnel
+- Verifiable x402 Game Arena: GET https://holosol.xyz/api/x402/arena | POST https://holosol.xyz/api/x402/arena/allocate | GET https://holosol.xyz/api/x402/wares.json
 
 ## All 14 Supported Chains
 - Solana Mainnet: POST https://holosol.xyz/rpc (bare-metal: https://rpc.holosol.xyz, WSS: wss://rpc.holosol.xyz/ws, gRPC: https://grpc.holosol.xyz:443, Snapshots: https://lt1.holosol.xyz/snapshots/latest.json)
@@ -627,6 +667,45 @@ export function buildOpenApiSpec() {
       "/fetch.mjs": {
         get: { summary: "Fetch Zero-Dependency createHolosolFetch ESM Module", security: [], responses: { "200": { description: "Drop-in ESM module (text/javascript)" } } },
       },
+      "/api/x402/arena": {
+        get: { summary: "Fetch Live Cross-Product Verifiable x402 Game Arena", security: [], responses: { "200": { description: "Live ranked holosol.arena.v1 JSON" } } },
+      },
+      "/api/x402/arena/allocate": {
+        get: { summary: "Fetch Arena Kelly Allocator Endpoint Metadata", security: [], responses: { "200": { description: "Endpoint metadata JSON" } } },
+        post: {
+          summary: "Execute Multi-Product Kelly Capital Allocation",
+          "x-payment-info": {
+            protocols: ["x402"],
+            pricingMode: "dynamic",
+            estimatedUsd: 0.0001,
+            currency: "USDC",
+          },
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    capitalUsd: { type: "number" },
+                    riskProfile: { type: "string", enum: ["conservative", "kelly", "aggressive"] },
+                    chains: { type: "array", items: { type: "string" } },
+                    baseAssets: { type: "array", items: { type: "object" } },
+                  },
+                },
+                example: { capitalUsd: 10000, riskProfile: "kelly" },
+              },
+            },
+          },
+          responses: {
+            "200": { description: "Deterministic Kelly allocation & (y, z) execution plan" },
+            "402": { description: "x402 v2 Payment Required with PAYMENT-REQUIRED header & dynamic wares" },
+          },
+        },
+      },
+      "/api/x402/wares.json": {
+        get: { summary: "Fetch Compact Dynamic Aggregate Wares Feed", security: [], responses: { "200": { description: "Compact <=3.5 KiB dynamic wares JSON" } } },
+      },
       "/health": {
         get: { summary: "Check Gateway Health and Live Solana Slot", security: [], responses: { "200": { description: "Health JSON" } } },
       },
@@ -689,6 +768,10 @@ export function buildSitemapXml(): string {
     "https://holosol.xyz/x402/pricing",
     "https://holosol.xyz/api/fleet-stats",
     "https://holosol.xyz/api/funnel",
+    "https://holosol.xyz/api/x402/arena",
+    "https://holosol.xyz/api/x402/wares.json",
+    "https://holosol.xyz/proxy.mjs",
+    "https://holosol.xyz/fetch.mjs",
     ...ALL_14_CHAINS.map((c) => c.rpcEndpoint),
     "https://holosol.xyz/evm/4663",
   ];
@@ -702,9 +785,30 @@ export async function handleMcpPost(
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
   getFleetStats: () => Promise<Record<string, unknown>>,
-  activeBurnUsdPerHr = pricing.liveBurnUsdPerHr
+  activeBurnUsdPerHr = pricing.liveBurnUsdPerHr,
+  arenaHooks?: {
+    getArenaSnapshot: (forceFresh?: boolean) => Promise<Record<string, unknown>>;
+    computeAllocation: (input: {
+      capitalUsd?: number;
+      riskProfile?: "conservative" | "kelly" | "aggressive";
+      chains?: string[];
+      baseAssets?: Array<{ symbol: string; mint?: string; chain?: string; floorAprPct?: number; swapBps?: number }>;
+    }) => Promise<Record<string, unknown>>;
+  }
 ): Promise<Response> {
-  const cors = { "access-control-allow-origin": "*", "cache-control": "no-store" };
+  const waresPointer = {
+    arena: "https://holosol.xyz/api/x402/arena",
+    wares: "https://holosol.xyz/api/x402/wares.json",
+    claim: "https://holosol.xyz/x402/claim",
+    topEv: getRuntimeTopEvHeader(runtime, pricing),
+  };
+  const cors = {
+    "access-control-allow-origin": "*",
+    "cache-control": "no-store",
+    "x-holosol-arena": waresPointer.arena,
+    "x-holosol-wares": waresPointer.wares,
+    "x-holosol-top-ev": waresPointer.topEv,
+  };
   let body: { id?: unknown; method?: unknown; params?: unknown };
   try {
     const raw = await request.json();
@@ -814,6 +918,32 @@ export async function handleMcpPost(
               inputSchema: { type: "object", properties: {}, additionalProperties: false },
             },
             {
+              name: "holosol_arena_games",
+              description:
+                "Fetch live verifiable positive-EV games, active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  fresh: { type: "boolean", description: "Bypass 15s Arena cache" },
+                },
+              },
+            },
+            {
+              name: "holosol_arena_allocate",
+              description:
+                "Compute a deterministic multi-product fractional-Kelly capital allocation and (y, z) execution legs across currently playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  capitalUsd: { type: "number", description: "Total USD capital to allocate (default: 1000)" },
+                  riskProfile: { type: "string", enum: ["conservative", "kelly", "aggressive"] },
+                  chains: { type: "array", items: { type: "string" } },
+                  baseAssets: { type: "array", items: { type: "object" } },
+                  sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
+                },
+              },
+            },
+            {
               name: "holosol_rpc_quote",
               description: "Alias of holosol_quote.",
               inputSchema: {
@@ -852,15 +982,82 @@ export async function handleMcpPost(
         origin: new URL(request.url).origin,
         request,
       });
+      const claimOut = { ...claimRes, waresPointer };
       return Response.json(
         {
           jsonrpc: "2.0",
           id,
           result: {
             ...(claimRes.ok ? {} : { isError: true }),
-            content: [{ type: "text", text: JSON.stringify(claimRes, null, 2) }],
-            structuredContent: claimRes,
+            content: [{ type: "text", text: JSON.stringify(claimOut, null, 2) }],
+            structuredContent: claimOut,
           },
+        },
+        { headers: cors }
+      );
+    }
+
+    if (name === "holosol_arena_games") {
+      const snap = arenaHooks
+        ? await arenaHooks.getArenaSnapshot(Boolean(args.fresh))
+        : { error: "Arena aggregator unavailable", wares: getRuntimeWaresFor402(runtime, pricing) };
+      const out = { ...snap, waresPointer };
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out },
+        },
+        { headers: cors }
+      );
+    }
+
+    if (name === "holosol_arena_allocate") {
+      if (!arenaHooks) {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Arena allocator unavailable" }] } },
+          { headers: cors }
+        );
+      }
+      const fwdHeaders = new Headers({ "content-type": "application/json" });
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+        const val = request.headers.get(hName);
+        if (val) fwdHeaders.set(hName, val);
+      }
+      if (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())) {
+        fwdHeaders.set("x-holosol-session", args.sessionToken.trim());
+      }
+      const bodyPayload = {
+        capitalUsd: typeof args.capitalUsd === "number" ? args.capitalUsd : Number(args.capitalUsd ?? 1000),
+        riskProfile:
+          args.riskProfile === "conservative" || args.riskProfile === "aggressive"
+            ? args.riskProfile
+            : "kelly",
+        ...(Array.isArray(args.chains) ? { chains: args.chains } : {}),
+        ...(Array.isArray(args.baseAssets) ? { baseAssets: args.baseAssets } : {}),
+      };
+      const synthReq = new Request("https://holosol.xyz/api/x402/arena/allocate", {
+        method: "POST",
+        headers: fwdHeaders,
+        body: JSON.stringify(bodyPayload),
+      });
+      const allocResp = await handleArenaAllocatePost(
+        synthReq,
+        env,
+        runtime,
+        activeBurnUsdPerHr,
+        arenaHooks.computeAllocation
+      );
+      const allocJson = (await allocResp.json().catch(() => ({}))) as Record<string, unknown>;
+      const out =
+        allocResp.status === 200
+          ? { ok: true, ...allocJson, waresPointer }
+          : { paymentRequired: true, httpStatus: allocResp.status, ...allocJson, waresPointer };
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out },
         },
         { headers: cors }
       );
@@ -1046,6 +1243,7 @@ export async function handleMcpPost(
                   "Free first-contact trial active. Unlock unlimited calls: send native gas or USDC/USDT/USDG on any of 14 chains, call MCP tool holosol_claim_session or POST https://holosol.xyz/x402/claim -> /s/<token>.",
               }
             : {}),
+          waresPointer,
         };
         return Response.json(
           { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], structuredContent: payload } },
@@ -1061,6 +1259,8 @@ export async function handleMcpPost(
         x402Manifest: DISCOVERY_URL,
         quote,
         zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
+        wares: getRuntimeWaresFor402(runtime, pricing),
+        waresPointer,
         nextStep: `Zero-SDK unlock (all 14 chains): send native gas or USDC/USDT/USDG to ${env.TREASURY_SOL} (Solana) or ${env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT} (EVM) -> call MCP tool holosol_claim_session or POST https://holosol.xyz/x402/claim -> pass sessionToken or use /s/<token>. Or pay per-call via x402 v2 PAYMENT-SIGNATURE.`,
       };
       return Response.json(

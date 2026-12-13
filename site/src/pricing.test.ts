@@ -1552,15 +1552,22 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(pngBytes.byteLength).toBeGreaterThan(5000);
       expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
 
-      // #381: Rolling 15m external funnel survives lt-1 log truncate AND pmf.external.challenges402PerHr === funnel.external.challenged402PerHr
+      // #381/#563: Rolling 15m external funnel NEVER spikes on cold-start or upstream restart/drop!
       const rtTrunc = createEdgeRuntime();
       const t0 = Date.now();
-      const s1 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 50, challenged_402: 140, no_retry_after_402: 30 }, t0);
-      expect(s1.challenged_402).toBe(140);
-      // Simulate lt-1 log truncate dropping upstream counter 140 -> 1
-      const s2 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 2, challenged_402: 1, no_retry_after_402: 1 }, t0 + 10_000);
-      expect(s2.challenged_402).toBe(141);
-      expect(s2.discovered).toBe(52);
+      // Cold isolate first observation sets baseline ONLY (0 spike!)
+      const s1 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 50, challenged_402: 2738, no_retry_after_402: 30 }, t0);
+      expect(s1.challenged_402).toBe(0);
+      // Real incremental growth (+12) enters 15m window
+      const s2 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 55, challenged_402: 2750, no_retry_after_402: 34 }, t0 + 10_000);
+      expect(s2.challenged_402).toBe(12);
+      expect(s2.discovered).toBe(5);
+      // Simulate holo-gw restart dropping cumulative counter 2750 -> 40 -> resets baseline cleanly (0 spike, keeps 12!)
+      const s3 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 2, challenged_402: 40, no_retry_after_402: 1 }, t0 + 20_000);
+      expect(s3.challenged_402).toBe(12);
+      // Post-restart growth (+5) accumulates cleanly (12 + 5 = 17)
+      const s4 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 4, challenged_402: 45, no_retry_after_402: 2 }, t0 + 30_000);
+      expect(s4.challenged_402).toBe(17);
 
       // Verify PMF card & Funnel Strip rate invariant on /api/fleet-stats
       const rFsInv = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats?fresh=1"), TEST_ENV);
@@ -2498,5 +2505,237 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("#538/#543/#549/#554/#560/#561/#565 Arena aggregator, <=3.5KiB wares.json, 2-slot parlay, (y, z) Kelly allocator, MCP tools & zero dead fomox402", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("ftl.holosol.xyz/api/x402/games")) {
+        return new Response(
+          JSON.stringify({
+            schema: "holosol.game.v1",
+            product: "ftl",
+            origin: "https://ftl.holosol.xyz",
+            chain: "solana",
+            slotOrBlock: 481053000,
+            games: [
+              {
+                id: "ftl:fee-sniper",
+                name: "37-DEX Fee Sniper",
+                endpoint: "https://ftl.holosol.xyz/api/x402/game/fee-sniper",
+                method: "POST",
+                playableNow: true,
+                expectedValueBps: 18,
+                maxLossBps: 2500,
+                activeGameState: { slot: 481053000, topVenue: "pumpswap" },
+                equilibrium: { strategy: "SNIPE_HIGH_FEE_POOL" },
+                verifyCurl: "curl -s https://ftl.holosol.xyz/api/x402/games",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.includes("torosol.fun/api/x402/games")) {
+        return new Response(
+          JSON.stringify({
+            schema: "holosol.game.v1",
+            product: "torosol",
+            origin: "https://torosol.fun",
+            chain: "solana",
+            slotOrBlock: 481053001,
+            games: [
+              {
+                id: "torosol:floor-arb",
+                name: "toroSOL Floor Arb",
+                endpoint: "https://torosol.fun/api/x402/game/floor-arb",
+                method: "POST",
+                playableNow: true,
+                expectedValueBps: 24,
+                netAprPct: 12.5,
+                maxLossBps: 100,
+                activeGameState: { navFloorSol: 1.042, burnApyPct: 9.2 },
+                equilibrium: { strategy: "MINT_OR_BUY_BELOW_NAV_FLOOR" },
+                verifyCurl: "curl -s https://torosol.fun/api/x402/games",
+              },
+              {
+                id: "torosol:legacy-closed",
+                name: "Legacy Closed Program",
+                endpoint: "https://torosol.fun/api/x402/game/legacy",
+                method: "POST",
+                playableNow: true,
+                expectedValueBps: 999,
+                proof: { program: "62c8kgj1DeadClosedProgram" },
+                verifyCurl: "curl -s https://torosol.fun/api/x402/games",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (url.includes("staccgoldmine.fun/api/x402/games")) {
+        // Simulate SPA HTML 200 fallback -> must NOT crash or inject fake games
+        return new Response("<!doctype html><html><body>SPA</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      return new Response(JSON.stringify({ error: "not found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      // 1. GET /api/x402/arena aggregates live siblings, blocks closed 62c8kgj1, emits zero fomox402/vercel
+      const rArena = await worker.fetch(new Request("https://holosol.xyz/api/x402/arena?fresh=1"), TEST_ENV);
+      expect(rArena.status).toBe(200);
+      expect(rArena.headers.get("access-control-allow-origin")).toBe("*");
+      expect(rArena.headers.get("x-holosol-arena")).toBe("https://holosol.xyz/api/x402/arena");
+      expect(rArena.headers.get("x-holosol-wares")).toBe("https://holosol.xyz/api/x402/wares.json");
+      expect(rArena.headers.get("x-holosol-top-ev")).toBeTruthy();
+      const arenaText = await rArena.text();
+      expect(arenaText.toLowerCase()).not.toContain("fomox402");
+      expect(arenaText).not.toContain("GezJEsAB");
+      expect(arenaText.toLowerCase()).not.toContain("vercel.app");
+      const arena = JSON.parse(arenaText) as {
+        schema: string;
+        productsLive: number;
+        playableGames: Array<{ gameId: string }>;
+        readOnlyOrPausedGames: Array<{ gameId: string; playableNow: boolean }>;
+        combos: Array<{ comboId: string; compositeEvBps: number | null }>;
+        baseAssets: Array<{ symbol: string }>;
+        yzMatrix: Array<{ pairId: string; compositeEvBps: number }>;
+      };
+      expect(arena.schema).toBe("holosol.arena.v1");
+      expect(arena.productsLive).toBe(3); // holosol + ftl + torosol
+      expect(arena.playableGames.some((g) => g.gameId === "torosol:floor-arb")).toBe(true);
+      expect(arena.playableGames.some((g) => g.gameId === "ftl:fee-sniper")).toBe(true);
+      // Closed program 62c8kgj1 MUST be forced to playableNow: false
+      expect(arena.playableGames.some((g) => g.gameId === "torosol:legacy-closed")).toBe(false);
+      expect(arena.readOnlyOrPausedGames.some((g) => g.gameId === "torosol:legacy-closed" && g.playableNow === false)).toBe(true);
+      expect(arena.combos.length).toBe(4);
+      expect(arena.baseAssets.some((b) => b.symbol === "toroSOL")).toBe(true);
+      expect(arena.yzMatrix.length).toBeGreaterThan(0);
+
+      // 2. GET /api/x402/wares.json <= 3.5 KiB with 2-slot parlay & activeGames
+      const rWares = await worker.fetch(new Request("https://holosol.xyz/api/x402/wares.json?context=torosol"), TEST_ENV);
+      expect(rWares.status).toBe(200);
+      const waresTxt = await rWares.text();
+      expect(waresTxt.length).toBeLessThanOrEqual(3584);
+      const wares = JSON.parse(waresTxt) as {
+        activeGames: Array<{ gameId: string; activeGameState: unknown; equilibrium: unknown }>;
+        parlay: { relevant: { gameId: string }; spotlight: { gameId: string; selectedReason: string; windowSec: number } };
+      };
+      expect(wares.activeGames.length).toBeGreaterThanOrEqual(2);
+      expect(wares.parlay.relevant.gameId).toBe("torosol:floor-arb");
+      expect(wares.parlay.spotlight.gameId).not.toBe(wares.parlay.relevant.gameId);
+      expect(wares.parlay.spotlight.selectedReason).toBe("timeweighted_ev_draw");
+      expect(wares.parlay.spotlight.windowSec).toBe(30);
+
+      // 3. POST /api/x402/arena/allocate strict 402 guardrails (empty {}, Force-402, x402scan UA) + 2-slot parlay in 402 body
+      for (const req of [
+        new Request("https://holosol.xyz/api/x402/arena/allocate", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }),
+        new Request("https://holosol.xyz/api/x402/arena/allocate", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-holosol-force-402": "1" },
+          body: JSON.stringify({ capitalUsd: 10000, riskProfile: "kelly" }),
+        }),
+        new Request("https://holosol.xyz/api/x402/arena/allocate", {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "x402scan/1.0" },
+          body: JSON.stringify({ capitalUsd: 10000, riskProfile: "kelly" }),
+        }),
+      ]) {
+        const r402 = await worker.fetch(req, TEST_ENV);
+        expect(r402.status).toBe(402);
+        const prHdr = r402.headers.get("payment-required") ?? "";
+        expect(prHdr.length).toBeGreaterThan(200);
+        expect(prHdr.length).toBeLessThanOrEqual(12288);
+        const j402 = (await r402.json()) as {
+          wares: { parlay: { relevant: { gameId: string }; spotlight: { gameId: string } } };
+        };
+        expect(j402.wares.parlay.relevant.gameId).toBeTruthy();
+        expect(j402.wares.parlay.spotlight.gameId).not.toBe(j402.wares.parlay.relevant.gameId);
+      }
+
+      // 4. Valid POST /api/x402/arena/allocate grants first-contact trial & computes Kelly + custom (y, z) pairs
+      const rAlloc = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/arena/allocate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.238",
+            "user-agent": "agent-allocator/1.0",
+          },
+          body: JSON.stringify({
+            capitalUsd: 10000,
+            riskProfile: "kelly",
+            baseAssets: [{ symbol: "toroSOL", floorAprPct: 9.2, swapBps: 200 }],
+          }),
+        }),
+        TEST_ENV
+      );
+      expect(rAlloc.status).toBe(200);
+      const jAlloc = (await rAlloc.json()) as {
+        allocatedUsd: number;
+        cashReserveUsd: number;
+        legs: Array<{ gameId: string; allocatedUsd: number }>;
+        yzPairs: Array<{ pairId: string; compositeEvBps: number }>;
+      };
+      expect(jAlloc.allocatedUsd).toBeGreaterThan(0);
+      expect(jAlloc.allocatedUsd + jAlloc.cashReserveUsd).toBeCloseTo(10000, 1);
+      expect(jAlloc.legs.some((l) => l.gameId === "torosol:floor-arb")).toBe(true);
+      expect(jAlloc.yzPairs.length).toBeGreaterThan(0);
+
+      // 5. MCP tools holosol_arena_games & holosol_arena_allocate work with waresPointer
+      const rMcpGames = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.239", "user-agent": "claude-mcp/1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 88, method: "tools/call", params: { name: "holosol_arena_games", arguments: {} } }),
+        }),
+        TEST_ENV
+      );
+      expect(rMcpGames.status).toBe(200);
+      const jMcpG = (await rMcpGames.json()) as { result: { structuredContent: { schema: string; waresPointer: { arena: string } } } };
+      expect(jMcpG.result.structuredContent.schema).toBe("holosol.arena.v1");
+      expect(jMcpG.result.structuredContent.waresPointer.arena).toBe("https://holosol.xyz/api/x402/arena");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#563 internal fleet/audit UAs classify as stacc so TRUE EXTERNAL PMF stays 100% pure", () => {
+    for (const ua of [
+      "starswar-x402/1.0",
+      "holosol-discoverability/1.0",
+      "kash-verify/1",
+      "holosol-x402/2",
+      "ftl-firehose/1.0",
+      "torosol-bot/1.0",
+      "surebets-worker/1.0",
+      "noflowers-bot/1.0",
+      "lpgobbler-sync/1.0",
+      "goldmine-audit/1.0",
+    ]) {
+      const cls = classifyCaller(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "user-agent": ua, "cf-connecting-ip": "203.0.113.55" },
+        }),
+        TEST_ENV
+      );
+      expect(cls.bucket).toBe("stacc");
+    }
+    const ext = classifyCaller(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "203.0.113.56" },
+      }),
+      TEST_ENV
+    );
+    expect(ext.bucket).toBe("external");
   });
 });
