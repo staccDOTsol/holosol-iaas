@@ -1302,7 +1302,8 @@ export function buildDynamicWaresPayload(
 ): DynamicWaresPayload {
   const liveMcp = snapshot.origins
     .filter((o) => o.status === "live")
-    .map((o) => o.mcpUrl);
+    .map((o) => o.mcpUrl)
+    .slice(0, 4);
 
   const playerPool =
     snapshot.capitalPlayableGames.length > 0

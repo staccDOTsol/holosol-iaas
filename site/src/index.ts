@@ -1886,10 +1886,11 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .pill-cyan:hover { border-color:var(--cyan); background:#0d2030; }
   .hero-out { display:none; margin-top:8px; background:#06090f; border:1px solid #1e4b5a; border-radius:8px; padding:8px 10px; font-size:11px; color:#d8e6ff; white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; }
   .hero-out.open { display:block; }
-  .sync-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-top:8px; background:#07111a; border:1px solid #1c3d52; border-radius:9px; padding:7px 10px; font-size:11px; }
-  .sync-l, .sync-r { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; }
-  .social-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:6px; background:#090d16; border:1px solid #1b2438; border-radius:9px; padding:6px 10px; font-size:10.5px; }
-  .play-chip { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; background:#0e1726; border:1px solid #22324d; color:#d8e6ff; text-decoration:none; white-space:nowrap; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+  .sync-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-top:8px; background:#07111a; border:1px solid #1c3d52; border-radius:9px; padding:7px 10px; font-size:11px; max-width:100%; overflow:hidden; }
+  .sync-l, .sync-r { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; max-width:100%; }
+  .sync-bar .pill { max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+  .social-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:6px; background:#090d16; border:1px solid #1b2438; border-radius:9px; padding:6px 10px; font-size:10.5px; max-width:100%; overflow:hidden; }
+  .play-chip { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; background:#0e1726; border:1px solid #22324d; color:#d8e6ff; text-decoration:none; white-space:nowrap; max-width:calc(100vw - 44px); overflow:hidden; text-overflow:ellipsis; min-width:0; }
   .play-chip.hot { border-color:#f97316; background:#231308; color:#fdba74; font-weight:800; }
   .btn-wallet { background:linear-gradient(90deg,#52ffa8,#22d3ee); color:#04120b; border:0; border-radius:7px; padding:9px 14px; font:900 12.5px inherit; cursor:pointer; white-space:nowrap; }
   .btn-wallet:active { transform:scale(0.98); }
@@ -2087,7 +2088,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   </section>
   <section class="social-bar" id="social-tape-bar" aria-label="Live Other-Players Play Tape">
     <span class="mut" style="font-weight:800;">LIVE PLAYS:</span>
-    <span id="social-plays" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;">
+    <span id="social-plays" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;min-width:0;max-width:100%;">
       <a class="play-chip hot" href="https://starswar.holosol.xyz" target="_blank" rel="noopener">OUTSIDE #1 SLOT OPEN -&gt; CLAIM</a>
       <a class="play-chip" href="/pulse">SYNCING LIVE FLEET PLAYS...</a>
     </span>
