@@ -787,6 +787,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain('name="twitter:image" content="https://holosol.xyz/og.png?v=2"');
     expect(html).not.toContain("1,499.6");
     expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
+    expect(html).toContain("holosol-chi-1");
     expect(html).not.toContain("holosol-eu-1");
     } finally {
       globalThis.fetch = origFetch;

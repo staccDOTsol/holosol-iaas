@@ -201,7 +201,7 @@ export const STACC_WALLET_PREFIXES = [
   "Fy61NWq",
 ];
 
-export const CHERRY_FLEET_IPS = new Set(["84.32.208.76", "84.32.151.122"]);
+export const CHERRY_FLEET_IPS = new Set(["84.32.208.76", "84.32.151.122", "185.8.107.229"]);
 
 export type CallerBucket = "stacc" | "external";
 

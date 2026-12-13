@@ -82,7 +82,7 @@ const FTL_STATUS_URL = "https://ftl.holosol.xyz/api/status";
 const FTL_FLY_PERF_8X_USD_MO = 247;
 const FTL_HELIUS_BIZ_STREAM_USD_MO = 499;
 const FTL_EGRESS_USD_PER_GB = 0.08;
-const DEFAULT_CHERRY_CREDIT_EUR = 220.80;
+const DEFAULT_CHERRY_CREDIT_EUR = 220.47;
 
 interface FtlProofSnapshot {
   live: boolean;
@@ -245,7 +245,15 @@ const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
     url: "https://lt1.holosol.xyz",
     hourlyBurnEur: 0.2652,
     mode: "active",
-    spec: "G1-16-64gb-400nv-ded · 64GB compact-file",
+    spec: "G1-16-64gb-400nv-ded · 64GB RPC+FTL",
+  },
+  {
+    name: "holosol-chi-1",
+    region: "US-Chicago",
+    url: "https://chi1.holosol.xyz",
+    hourlyBurnEur: 0.3264,
+    mode: "active",
+    spec: "Ryzen 7700X · 64GB · 2TB NVMe Agave",
   },
   {
     name: "holosol-fra-1",
@@ -404,6 +412,10 @@ interface NodeMetricsPayload {
   uniqueExternalCallers?: number;
   external_funnel?: UpstreamExternalFunnel;
   externalFunnel?: UpstreamExternalFunnel;
+  disk_free_gib?: number;
+  disk_total_free_gib?: number;
+  disk_used_pct?: number;
+  disk_emergency?: boolean;
   fleet_recent?: RawFleetEvent[];
   fleetRecent?: RawFleetEvent[];
   recent_fleet_events?: RawFleetEvent[];
@@ -522,6 +534,9 @@ interface FleetNodeView {
   fleetReqs: number;
   fleetOk: number;
   fleetRps: number;
+  diskFreeGib?: number | null;
+  diskUsedPct?: number | null;
+  diskEmergency?: boolean;
   runwayDays: number | null;
 }
 
@@ -943,6 +958,13 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       fleetReqs: nodeFleetReqs,
       fleetOk: nodeFleetOk,
       fleetRps: Number(nodeFleetRps.toFixed(2)),
+      diskFreeGib:
+        m && (m.disk_total_free_gib !== undefined || m.disk_free_gib !== undefined)
+          ? Number(asNum(m.disk_total_free_gib ?? m.disk_free_gib).toFixed(1))
+          : null,
+      diskUsedPct:
+        m && m.disk_used_pct !== undefined ? Number(asNum(m.disk_used_pct).toFixed(1)) : null,
+      diskEmergency: Boolean(m?.disk_emergency),
       runwayDays,
     };
   });
@@ -1171,7 +1193,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
   const payload: FleetStatsPayload = {
     updatedAt: new Date(nowMs).toISOString(),
-    activeBackend: activeNodesHealthyExtra > 0 ? "cherry-lt1+helius-edge" : "helius-edge",
+    activeBackend: activeNodesHealthyExtra > 1 ? "cherry-lt1+chi1+helius-edge" : activeNodesHealthyExtra > 0 ? "cherry-lt1+helius-edge" : "helius-edge",
     nodesTotal: nodes.length,
     nodesActive: activeNodesTotal,
     nodesHealthy: activeNodesHealthy,
@@ -1513,6 +1535,10 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       }
       const runway = n.runwayDays !== null ? ` · ${n.runwayDays}d runway` : "";
       const fleetTag = n.fleetReqs > 0 ? `<span>Fleet <b class="hi">${n.fleetRps.toFixed(1)} RPS</b></span>` : "";
+      const diskTag =
+        n.diskFreeGib !== null && n.diskFreeGib !== undefined && n.diskFreeGib > 0
+          ? `<span>Disk <b class="${n.diskEmergency ? "warn-t" : "hi"}">${Math.round(n.diskFreeGib)}G free</b></span>`
+          : "";
       return `<div class="node-card">
         <div class="node-top">
           <b>${escHtml(n.name)} <span class="mut">${escHtml(n.region)}</span></b>
@@ -1523,7 +1549,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
           <span>RTT <b>${n.rttMs > 0 ? n.rttMs + "ms" : "syncing"}</b></span>
           <span>Reqs <b>${n.httpRequests.toLocaleString()}</b></span>
           <span>402s <b>${n.x402Challenges.toLocaleString()}</b></span>
-          ${fleetTag}
+          ${fleetTag}${diskTag}
           <span>Rev <b class="hi">$${n.settledUsd.toFixed(4)}</b></span>
           <span>Burn <b class="warn-t">$${n.hourlyBurnUsd.toFixed(3)}/hr</b>${runway}</span>
         </div>
@@ -1638,7 +1664,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   th, td { padding:5px 4px; border-bottom:1px solid #161d2b; text-align:left; }
   th { color:var(--mut); font-size:10px; text-transform:uppercase; }
   .num { text-align:right; white-space:nowrap; }
-  .fleet-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-top:10px; }
+  .fleet-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin-top:10px; }
   @media (max-width:960px) { .fleet-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
   @media (max-width:540px) { .fleet-grid { grid-template-columns:1fr; } }
   .funnel-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 12px; margin-top:8px; }
@@ -1770,7 +1796,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
 
   <section class="pmf-bar-card sec-cov">
     <div class="pmf-head">
-      <span><b>EXTERNAL PMF COVERAGE</b> (holosol-lt-1 €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Edge Upstream · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
+      <span><b>EXTERNAL PMF COVERAGE</b> (lt-1 + chi-1 €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Edge Upstream · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
       <span id="pmf-detail" class="hi">$${pmf.external.revUsdPerHr.toFixed(4)} / $${pmf.liveBurnUsdPerHr.toFixed(3)} per hr (${pmf.external.coveragePct.toFixed(1)}%)</span>
     </div>
     <div class="track"><div id="pmf-fill" class="fill" style="width:${Math.max(pmf.external.coveragePct, 1)}%"></div></div>
@@ -2181,7 +2207,8 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
           var cls = n.status === "LIVE" ? "" : (n.status === "DEGRADED" ? "bad" : "warn");
           var rw = n.runwayDays != null ? " · " + n.runwayDays + "d" : "";
           var flt = Number(n.fleetReqs || 0) > 0 ? '<span>Fleet <b class="hi">' + Number(n.fleetRps || 0).toFixed(1) + ' RPS</b></span>' : '';
-          return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'syncing') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : 'syncing') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span>' + flt + '<span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
+          var dsk = (n.diskFreeGib != null && Number(n.diskFreeGib) > 0) ? '<span>Disk <b class="' + (n.diskEmergency ? 'warn-t' : 'hi') + '">' + Math.round(Number(n.diskFreeGib)) + 'G free</b></span>' : '';
+          return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'syncing') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : 'syncing') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span>' + flt + dsk + '<span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
         }).join("");
       }
     } catch (e) {
