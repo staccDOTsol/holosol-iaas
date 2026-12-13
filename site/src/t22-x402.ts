@@ -101,6 +101,23 @@ export const ONCHAIN_SBFV3_REGISTRY = {
     rayGaugesGauge: "5KTyVWiK4uT5HXqZdg9Cr2vxERi6AFTjXvHjiYrc8YXH",
     maxtierSolana: "FKmWqyTjigXye2escSanximyM8N6pm4SPdQCeNi6n9EH",
   },
+  genesisPdas: {
+    toroProtocolConfig: "BGVjJcqdaGMJVZ1x8Ry4JqoF6bW2TQhtaJobZqKVVR1g",
+    blenderVault: "8d7DX9Cm5597g2u1cbmSCn9CMESouSUnMfFr1PTyDSYu",
+    blenderVenueMarket: "EYbeGUy84zdLysjmPqYQrF8JRiaQFQoD1jpMQ2wwLP8u",
+    blenderVenueBank: "5qYfrXj5eEt4iHshQ8BBdfKhzQxKNmuHxLkv1tQgpdhj",
+    blenderBinaryMarket: "HN3AyB868bhP88weq8r9E5aq615pdr2xwzWgMjRkjxmV",
+    rayGaugesReactorConfig: "9regUVRgfHNG9EyxK976HbmxdgUj9NWKk4A252uZHe9n",
+    rayGaugesGlobalConfig: "DdQg2S1iNq6rPaFoq93LVEhRk1HJZZCoNQ4tANg45BsC",
+    kashWrapYesVault: "5di4sxx846gh9ynEBLEcQ2wtypnpeYg8hdLJ6d2GppDK",
+    kashTrancheKsetVault: "Dki1jVBDbReStqjhWLuW5q96vd3dQW5K4Asq9rqandU7",
+    kashTrancheVault: "22b4LqczL2Y4FsJVQtnscYTUx9YDGF87tEMter5PoKFx",
+    kashLendingPool: "EgG2y9b5H1iBp3JSCdhftnzmuw9UFnYXeGMmnDWBjzvb",
+    kashLongtailCarryVault: "Kh63SzP3k37wpz6xCJ49gPLvsq2KL97zzdMwFiMCKp6",
+    realWorldGachaConfig: "BvgJyDCXFWs18mRBEBDv9KD2CBsP7Uhh4Wda1UxcB7LE",
+    dlpVault: "Gj7LzU3EVFssn6tJjPp2DPRth121kGDPbkAXNexbAi9x",
+    doublemintGenesisMint: X402_GENESIS_MINT,
+  },
 } as const;
 
 export const TOKEN_METADATA_DISC = new Uint8Array([112, 132, 90, 90, 11, 88, 157, 87]);

@@ -3219,7 +3219,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       canonicalWrapProgram: string;
       evmAtomicSettleBase: string;
       t22VerifyEndpoint: string;
-      onchainRegistry: { holoEscrowProgram: string; programs: Record<string, string> };
+      onchainRegistry: { holoEscrowProgram: string; programs: Record<string, string>; genesisPdas: Record<string, string> };
       evmWave2Registry: {
         totalNewWave2Contracts: number;
         totalVerifiedLiveContracts: number;
@@ -3240,6 +3240,10 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     expect(jWk.onchainRegistry.programs.kashLongtail).toBe("826BVFL3MTKJgc81BbLhdQYBYYgDRzTBXJCTnoBpUX4H");
     expect(jWk.onchainRegistry.programs.maxtierSolana).toBe("FKmWqyTjigXye2escSanximyM8N6pm4SPdQCeNi6n9EH");
     expect(Object.keys(jWk.onchainRegistry.programs).length).toBe(22);
+    expect(Object.keys(jWk.onchainRegistry.genesisPdas).length).toBe(15);
+    expect(jWk.onchainRegistry.genesisPdas.toroProtocolConfig).toBe("BGVjJcqdaGMJVZ1x8Ry4JqoF6bW2TQhtaJobZqKVVR1g");
+    expect(jWk.onchainRegistry.genesisPdas.kashWrapYesVault).toBe("5di4sxx846gh9ynEBLEcQ2wtypnpeYg8hdLJ6d2GppDK");
+    expect(jWk.onchainRegistry.genesisPdas.dlpVault).toBe("Gj7LzU3EVFssn6tJjPp2DPRth121kGDPbkAXNexbAi9x");
     expect(jWk.evmWave2Registry.totalNewWave2Contracts).toBe(16);
     expect(jWk.evmWave2Registry.totalVerifiedLiveContracts).toBe(20);
     expect(Object.keys(jWk.evmWave2Registry.chains.base.contracts).length).toBe(5);
