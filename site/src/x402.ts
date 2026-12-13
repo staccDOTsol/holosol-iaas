@@ -121,12 +121,12 @@ export const UNCAPPED_METHODS_DISCOVERY = {
 
 export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   ethereum: "https://ethereum-rpc.publicnode.com",
-  base: "https://1rpc.io/base",
+  base: "https://base-rpc.publicnode.com",
   arbitrum: "https://arb1.arbitrum.io/rpc",
-  optimism: "https://1rpc.io/op",
-  polygon: "https://1rpc.io/matic",
-  avalanche: "https://1rpc.io/avax/c",
-  bnb: "https://1rpc.io/bnb",
+  optimism: "https://optimism-rpc.publicnode.com",
+  polygon: "https://polygon-bor-rpc.publicnode.com",
+  avalanche: "https://avalanche-c-chain-rpc.publicnode.com",
+  bnb: "https://bsc-rpc.publicnode.com",
   monad: "https://rpc3.monad.xyz",
   sei: "https://evm-rpc.sei-apis.com",
   xlayer: "https://xlayer.drpc.org",
@@ -137,13 +137,13 @@ export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
 };
 
 export const EVM_FALLBACK_UPSTREAMS: Record<string, string[]> = {
-  ethereum: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.drpc.org"],
-  base: ["https://1rpc.io/base", "https://base.drpc.org", "https://base-rpc.publicnode.com", "https://mainnet.base.org"],
-  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://arbitrum-one-rpc.publicnode.com", "https://1rpc.io/arb"],
-  optimism: ["https://1rpc.io/op", "https://optimism.drpc.org", "https://mainnet.optimism.io", "https://optimism-rpc.publicnode.com"],
-  polygon: ["https://1rpc.io/matic", "https://polygon.drpc.org", "https://polygon-bor-rpc.publicnode.com"],
-  avalanche: ["https://1rpc.io/avax/c", "https://api.avax.network/ext/bc/C/rpc", "https://avalanche.drpc.org", "https://avalanche-c-chain-rpc.publicnode.com"],
-  bnb: ["https://1rpc.io/bnb", "https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
+  ethereum: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"],
+  base: ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org"],
+  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum-one-rpc.publicnode.com", "https://arbitrum.drpc.org"],
+  optimism: ["https://optimism-rpc.publicnode.com", "https://optimism.drpc.org", "https://mainnet.optimism.io"],
+  polygon: ["https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org"],
+  avalanche: ["https://avalanche-c-chain-rpc.publicnode.com", "https://api.avax.network/ext/bc/C/rpc", "https://avalanche.drpc.org"],
+  bnb: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org", "https://bsc-dataseed1.defibit.io"],
   monad: ["https://rpc3.monad.xyz", "https://rpc.monad.xyz", "https://rpc1.monad.xyz", "https://monad-mainnet.drpc.org"],
   sei: ["https://evm-rpc.sei-apis.com", "https://sei-evm-rpc.publicnode.com", "https://sei.drpc.org"],
   xlayer: ["https://xlayer.drpc.org", "https://xlayerrpc.okx.com", "https://rpc.xlayer.tech"],
@@ -4444,8 +4444,9 @@ function isRpcBodyTransientFailure(bodyTxt: string): boolean {
     if (
       parsedCheck?.error &&
       (parsedCheck.error.code === -32005 ||
+        parsedCheck.error.code === -32001 ||
         parsedCheck.error.code === 429 ||
-        /unhealthy|behind|unavailable|timeout|rate limit|too many requests|limit exceeded|unauthorized|cannot fulfill/i.test(
+        /unhealthy|behind|unavailable|timeout|usage limit|upgrade here|quota|rate.?limit|too many requests|limit exceeded|unauthorized|forbidden|blocked|cannot fulfill/i.test(
           String(parsedCheck.error.message ?? "")
         ))
     ) {

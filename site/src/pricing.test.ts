@@ -2861,8 +2861,11 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       seenUrls.push(u);
-      if (u.includes("1rpc.io/base")) {
-        return new Response("rate limited", { status: 429 });
+      if (u.includes("base-rpc.publicnode.com")) {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", error: { code: -32001, message: "You've reached the usage limit" }, id: null }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x42b322c" }), {
         status: 200,
@@ -2884,12 +2887,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         TEST_ENV,
         rt,
         undefined,
-        { url: "https://1rpc.io/base", planeLabel: "evm-base" }
+        { url: "https://base-rpc.publicnode.com", planeLabel: "evm-base" }
       );
       expect(resp.status).toBe(200);
       const j = (await resp.json()) as { result: string };
       expect(j.result).toBe("0x42b322c");
-      expect(seenUrls[0]).toBe("https://1rpc.io/base");
+      expect(seenUrls[0]).toBe("https://base-rpc.publicnode.com");
       expect(seenUrls[1]).toBe("https://base.drpc.org");
     } finally {
       globalThis.fetch = origFetch;
