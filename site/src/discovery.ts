@@ -297,19 +297,19 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 > Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with Zero-SDK Plain URLs (/x402/claim -> /s/<token>), 5 free read calls/10m, real-time dynamic break-even pricing, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.
 
 ## Zero-SDK Plain URL (Unmodified web3.js / viem / ethers / solana-cli / cast / MetaMask)
-1. **5 Free Read Calls / 10m**: Call https://holosol.xyz/rpc or https://holosol.xyz/evm/{chain} with getSlot, getBlockHeight, getLatestBlockhash, getBalance, getAccountInfo, eth_blockNumber, eth_gasPrice, eth_getBalance, or eth_call -> instant HTTP 200 (X-Holosol-Trial-Remaining: 4..0), then HTTP 402 on call #6.
-2. **Claim Universal Plain URL (All 14 Chains: Native Gas OR USDC / USDT / USDG / NOFLOWERS)**:
-   - Solana Treasury: EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv (SOL | USDC ATA GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK | USDT ATA 8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn | USDG ATA Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC)
-   - 13-Chain EVM Treasury: 0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1 (native ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS or USDC/USDT/USDG/NOFLOWERS)
+1. **5 Free Read Calls / 10m (Opt-In)**: Call https://holosol.xyz/rpc or https://holosol.xyz/evm/{chain} with header \`X-Holosol-Trial: 1\` and getSlot, getBlockHeight, getLatestBlockhash, getBalance, getAccountInfo, eth_blockNumber, eth_gasPrice, eth_getBalance, or eth_call -> instant HTTP 200 (X-Holosol-Trial-Remaining: 4..0), then HTTP 402 on call #6. Bare unpaid POSTs deterministically return fast HTTP 402 + PAYMENT-REQUIRED.
+2. **Claim Universal Plain URL (All 14 Chains: Native Gas OR USDC / USDbC / USDC.e / USDT / USDG / toroSOL / NOFLOWERS)**:
+   - Solana Treasury: EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv (SOL | USDC ATA GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK | USDT ATA 8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn | USDG ATA Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC | toroSOL Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt)
+   - 13-Chain EVM Treasury: 0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1 (native ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS or USDC/USDbC/USDC.e/USDT/USDG/NOFLOWERS)
    - POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"<sig>"} (or {"chain":"base","txHash":"0x..."})
    - Returns universal drop-in URLs: https://holosol.xyz/s/<token> (Solana) & https://holosol.xyz/s/<token>/evm/<chain> (all 13 EVM chains). Zero x402 SDK needed.
-3. **Instant Zero-Dep Local Proxy (Node 20+, no npm install)**: \`curl -fsSL https://holosol.xyz/proxy.mjs | node\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/:chain\` (13 EVMs).
-4. **Hosted Drop-In Fetch Module (ESM, zero deps)**: \`import { createHolosolFetch, claimHolosolSession } from "https://holosol.xyz/fetch.mjs"\` (or clone \`https://github.com/staccDOTsol/holosol-adapters\`).
+3. **Instant Zero-Dep Local Proxy (Node 20+, no npm install)**: \`curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/:chain\` (13 EVMs).
+4. **Hosted Drop-In Fetch Module (ESM, zero deps)**: \`curl -fsSL https://holosol.xyz/fetch.mjs -o holosol-fetch.mjs\` then \`import { createHolosolFetch, claimHolosolSession } from "./holosol-fetch.mjs"\` (or clone \`https://github.com/staccDOTsol/holosol-adapters\`).
 5. **Or Pay Per-Call via x402 v2**: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED -> sign tx -> retry with PAYMENT-SIGNATURE -> HTTP 200 + PAYMENT-RESPONSE.
 
 ## Discovery Manifests (Free HTTP 200)
-- x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402)
-- Live 4-Vector SSE Pulse Stream: https://holosol.xyz/pulse (SSE: https://holosol.xyz/pulse/sse · upstream: https://holosol-pulse.jarettrsdunn.workers.dev)
+- x402 Payment Manifest & HX402 Metadata: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402 · HX402 Genesis Mint: CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D · T22 Verify: https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D)
+- Live 4-Vector SSE Pulse Stream: https://holosol.xyz/pulse (SSE: https://holosol.xyz/pulse/sse)
 - Zero-SDK Claim Info / Mint: GET/POST https://holosol.xyz/x402/claim
 - Full Agent Guide: https://holosol.xyz/llms-full.txt
 - A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
@@ -466,6 +466,10 @@ export function buildOpenApiSpec() {
   }
   return {
     openapi: "3.1.0",
+    externalDocs: {
+      description: "Live 4-Vector SSE Pulse Stream & HX402 Genesis Mint (CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D)",
+      url: "https://holosol.xyz/pulse",
+    },
     info: {
       title: "Holosol x402 v2 Multi-Chain 100x+ Auto-Chunked RPC API",
       version: "2.0.0",

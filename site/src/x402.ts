@@ -3704,8 +3704,10 @@ export function build402Response(
     affinityChainSlug
   );
   // Keep PAYMENT-REQUIRED HTTP header strictly under 8 KiB (nginx/Apache/undici default header cap)
-  // while preserving full agentGuide + dynamicPricing + wares in the 402 JSON body.
-  const compactAccepts = pr.accepts.map((a) => {
+  // and 100% signable by official @x402/svm & @x402/evm v2.34+ schemes (holosol-native voucher rail stays in JSON body).
+  const compactAccepts = pr.accepts
+    .filter((a) => !(a.scheme === "batch-settlement" && a.extra?.facilitator === "holosol-native"))
+    .map((a) => {
     const ex = a.extra ?? {};
     const leanExtra: Record<string, unknown> = {};
     for (const k of ["feePayer", "facilitator", "decimals", "name", "version", "assetTransferMethod", "receiverAuthorizer", "escrowProgram"]) {

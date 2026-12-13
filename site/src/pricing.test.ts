@@ -544,7 +544,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       };
     }>(rSol.headers.get(HEADER_PAYMENT_REQUIRED)!);
 
-    expect(prSol.accepts.length).toBe(14);
+    expect(prSol.accepts.length).toBe(13);
     // #837: Base (eip155:8453) MUST come BEFORE Ethereum L1 (eip155:1) so default @x402/evm picks Base USDC
     const idxBase = prSol.accepts.findIndex((a) => a.network === "eip155:8453");
     const idxEth = prSol.accepts.findIndex((a) => a.network === "eip155:1");
@@ -3830,6 +3830,29 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(card.securitySchemes).toBeTruthy();
       expect(card.pulseUrl).toBe("https://holosol.xyz/pulse");
       expect(card.hx402Mint).toBe("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
+
+      // 7. #861 HX402 Metaplex/Jupiter metadata on /.well-known/x402.json + /hx402-logo.png + /hx402.json
+      const rWk = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), envFull);
+      expect(rWk.status).toBe(200);
+      const wk = (await rWk.json()) as { name: string; symbol: string; description: string; image: string; external_url: string };
+      expect(wk.name).toBe("Holosol x402 Genesis");
+      expect(wk.symbol).toBe("HX402");
+      expect(wk.image).toBe("https://holosol.xyz/hx402-logo.png");
+      expect(wk.external_url).toBe("https://holosol.xyz");
+      const rLogo = await worker.fetch(new Request("https://holosol.xyz/hx402-logo.png"), envFull);
+      expect(rLogo.status).toBe(200);
+      expect(rLogo.headers.get("content-type")).toBe("image/png");
+      expect((await rLogo.arrayBuffer()).byteLength).toBe(41809);
+      const rHx = await worker.fetch(new Request("https://holosol.xyz/hx402.json"), envFull);
+      expect(rHx.status).toBe(200);
+      expect(((await rHx.json()) as { symbol: string }).symbol).toBe("HX402");
+
+      // 8. #872 Solana Actions & Blinks v2.2 transparent proxy (/actions.json, /.well-known/actions.json, /api/actions/*)
+      const rAct = await worker.fetch(new Request("https://holosol.xyz/actions.json"), envFull);
+      expect(rAct.status).toBe(200);
+      expect(rAct.headers.get("x-action-version")).toBe("2.2");
+      expect(rAct.headers.get("x-blockchain-ids")).toBe(SOLANA_MAINNET_CAIP2);
+      expect(seenUrls.some((s) => s.url === "https://holosol-blinks.jarettrsdunn.workers.dev/actions.json")).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

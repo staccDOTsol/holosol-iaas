@@ -1,4 +1,5 @@
 import { getOgPngBytes } from "./og-image";
+import { getHx402LogoBytes } from "./hx402-logo";
 import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
 import { BRIDGE_SUPPORTED_CHAINS, computeCrossChainBridgeQuote } from "./bridge";
 import {
@@ -1537,6 +1538,12 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     robinhood: `${edgeOrigin}/evm/robinhood`,
   };
   return {
+    name: "Holosol x402 Genesis",
+    symbol: "HX402",
+    description:
+      "Holosol x402 v2 on-chain payment specification genesis mint for sovereign 14-chain SuperRPC.",
+    image: `${edgeOrigin}/hx402-logo.png`,
+    external_url: edgeOrigin,
     version: 1,
     resources: [`${edgeOrigin}/rpc`, ...Object.values(evmEndpoints)],
     x402Version: 2,
@@ -2829,6 +2836,8 @@ function scheduleWaresRefresh(env: Env, waitUntil?: (p: Promise<unknown>) => voi
   waitUntil(getLiveArenaSnapshot(env, false).catch(() => {}));
 }
 
+const BLINKS_UPSTREAM_ORIGIN = "https://holosol-blinks.jarettrsdunn.workers.dev";
+
 async function routeRequest(
   request: Request,
   env: Env,
@@ -2838,6 +2847,63 @@ async function routeRequest(
   const activeBurn = getActiveBurnUsdPerHr(env);
   const waitUntilFn = ctx && typeof ctx.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : undefined;
   scheduleWaresRefresh(env, waitUntilFn);
+
+  // #872 Transparent Solana Actions & Blinks v2.2 reverse proxy (GET/POST/HEAD/OPTIONS verbatim)
+  if (
+    url.pathname === "/actions.json" ||
+    url.pathname === "/.well-known/actions.json" ||
+    url.pathname === "/api/actions" ||
+    url.pathname.startsWith("/api/actions/")
+  ) {
+    const targetUrl = `${BLINKS_UPSTREAM_ORIGIN}${url.pathname}${url.search}`;
+    const fwdHeaders = new Headers();
+    for (const hName of [
+      "accept",
+      "content-type",
+      "user-agent",
+      "origin",
+      "authorization",
+      "x-accept-action-version",
+      "x-accept-blockchain-ids",
+      "access-control-request-method",
+      "access-control-request-headers",
+    ]) {
+      const val = request.headers.get(hName);
+      if (val) fwdHeaders.set(hName, val);
+    }
+    const cfIp = request.headers.get("cf-connecting-ip");
+    if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
+    const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS";
+    try {
+      const up = await fetch(targetUrl, {
+        method: request.method,
+        headers: fwdHeaders,
+        body: hasBody ? request.body : undefined,
+        redirect: "manual",
+      });
+      const outHdrs = new Headers(up.headers);
+      if (!outHdrs.has("access-control-allow-origin")) outHdrs.set("access-control-allow-origin", "*");
+      if (!outHdrs.has("x-action-version")) outHdrs.set("x-action-version", "2.2");
+      if (!outHdrs.has("x-blockchain-ids")) outHdrs.set("x-blockchain-ids", "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+      return new Response(request.method === "HEAD" ? null : up.body, {
+        status: up.status,
+        statusText: up.statusText,
+        headers: outHdrs,
+      });
+    } catch {
+      return Response.json(
+        { error: "Holosol Blinks upstream unavailable", upstream: BLINKS_UPSTREAM_ORIGIN },
+        {
+          status: 502,
+          headers: {
+            "access-control-allow-origin": "*",
+            "x-action-version": "2.2",
+            "x-blockchain-ids": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+          },
+        }
+      );
+    }
+  }
 
   if (request.method === "OPTIONS") {
     return new Response(null, {
@@ -3767,6 +3833,44 @@ async function routeRequest(
         "content-length": String(bytes.byteLength),
         "access-control-allow-origin": "*",
         "cache-control": "public, max-age=3600",
+      },
+    });
+  }
+
+  if (url.pathname === "/hx402-logo.png" || url.pathname === "/logo.png" || url.pathname === "/icon.png") {
+    const bytes = getHx402LogoBytes();
+    return new Response(request.method === "HEAD" ? null : bytes, {
+      headers: {
+        "content-type": "image/png",
+        "content-length": String(bytes.byteLength),
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=3600",
+      },
+    });
+  }
+
+  if (url.pathname === "/hx402.json") {
+    const hx402Meta = {
+      name: "Holosol x402 Genesis",
+      symbol: "HX402",
+      description:
+        "Holosol x402 v2 on-chain payment specification genesis mint for sovereign 14-chain SuperRPC.",
+      image: "https://holosol.xyz/hx402-logo.png",
+      external_url: "https://holosol.xyz",
+      mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
+      extensions: {
+        website: "https://holosol.xyz",
+        twitter: "https://x.com/STACCart",
+        x402: "https://holosol.xyz/.well-known/x402.json",
+        pulse: "https://holosol.xyz/pulse",
+        t22Verify: "https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
+      },
+    };
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(hx402Meta, null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
       },
     });
   }
