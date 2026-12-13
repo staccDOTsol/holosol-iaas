@@ -754,8 +754,26 @@ export function buildAgentGuide(
       pricing: `${base}/x402/pricing`,
       rpcEndpoint: `${base}/rpc`,
       rpcPostRoot: `${base}/`,
+      wsEndpoint: "wss://rpc.holosol.xyz/ws",
+      wsBareIpPort: 8900,
+      grpcEndpoint: "https://grpc.holosol.xyz:443",
+      grpcBareIpPort: 10000,
       fleetStats: `${base}/api/fleet-stats`,
       streamInfo: `${base}/api/stream-info`,
+    },
+    streaming: {
+      yellowstoneGrpc: {
+        endpoint: "https://grpc.holosol.xyz:443",
+        bareIpPort: 10000,
+        service: "geyser.Geyser",
+        backend: "Helius LaserStream Yellowstone gRPC via x402",
+        status: "LIVE",
+      },
+      solanaWebSockets: {
+        endpoint: "wss://rpc.holosol.xyz/ws",
+        bareIpPort: 8900,
+        status: "LIVE",
+      },
     },
     dynamicPricingFormula:
       "usdPerCredit = clamp(floorUsdPerCredit, (burnUsdPerHr * targetMargin) / max(ewmaCreditsPerHr, minTargetCreditsPerHr), ceilingUsdPerCredit)",

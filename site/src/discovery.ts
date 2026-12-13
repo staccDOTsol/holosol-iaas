@@ -117,8 +117,10 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (POST https://holosol.xyz/mcp)
 - OpenAPI 3.1 Spec: https://holosol.xyz/openapi.json
 
-## RPC Endpoints
-- Solana Mainnet JSON-RPC (POST): https://holosol.xyz/rpc (and POST https://holosol.xyz/)
+## RPC & Streaming Endpoints
+- Solana Mainnet JSON-RPC (POST): https://holosol.xyz/rpc (and POST https://holosol.xyz/, https://rpc.holosol.xyz/)
+- Solana Live WebSockets (WSS): wss://rpc.holosol.xyz/ws (bare-IP port :8900)
+- Live Yellowstone / LaserStream gRPC (HTTP/2): https://grpc.holosol.xyz:443 (bare-IP port :10000, geyser.Geyser/*)
 - EVM JSON-RPC (POST): https://holosol.xyz/evm/{base|ethereum|arbitrum|hyperevm|elysium}
 - Free Probes (0 cr, HTTP 200): getHealth, getVersion, eth_chainId
 
@@ -147,7 +149,11 @@ export function buildOpenApiSpec() {
       description:
         "Zero-signup Solana + 5-chain EVM JSON-RPC gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods.",
     },
-    servers: [{ url: "https://holosol.xyz" }],
+    servers: [
+      { url: "https://holosol.xyz", description: "Cloudflare Edge x402 v2 Gateway" },
+      { url: "https://rpc.holosol.xyz", description: "Cherry SE-Stockholm x402 v2 RPC & WSS (:8899 / :8900 / :8545)" },
+      { url: "https://grpc.holosol.xyz:443", description: "Live Yellowstone / LaserStream HTTP/2 gRPC (:443 / :10000)" },
+    ],
     paths: {
       "/rpc": {
         post: {

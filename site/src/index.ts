@@ -560,6 +560,21 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       elysium: `${edgeOrigin}/evm/elysium`,
     },
     bareMetalRpcOrigin: `${bareMetalOrigin}/`,
+    wsEndpoint: "wss://rpc.holosol.xyz/ws",
+    grpcEndpoint: "https://grpc.holosol.xyz:443",
+    streaming: {
+      yellowstoneGrpc: {
+        endpoint: "https://grpc.holosol.xyz:443",
+        bareIpPort: 10000,
+        service: "geyser.Geyser",
+        status: "LIVE",
+      },
+      solanaWebSockets: {
+        endpoint: "wss://rpc.holosol.xyz/ws",
+        bareIpPort: 8900,
+        status: "LIVE",
+      },
+    },
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
     streamInfoEndpoint: `${edgeOrigin}/api/stream-info`,
@@ -790,7 +805,9 @@ function renderHtml(
     <span>Live Per-Method Fees &amp; Uncapped Auto-Chunking</span>
     <span>No 100-key / 256-sig / 1k-log caps</span>
   </div>
-  <div class="uncap-strip">
+    <div class="uncap-strip">
+    <span class="u-chip">gRPC: grpc.holosol.xyz:443 / :10000 (Yellowstone LIVE)</span>
+    <span class="u-chip">WSS: wss://rpc.holosol.xyz / :8900 (LIVE)</span>
     <span class="u-chip">getMultipleAccounts: 10k keys</span>
     <span class="u-chip">getSignatureStatuses: 10k sigs</span>
     <span class="u-chip">getSignaturesForAddress: 10k history</span>
