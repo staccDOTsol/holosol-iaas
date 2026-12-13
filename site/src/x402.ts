@@ -149,8 +149,8 @@ export const EVM_FALLBACK_UPSTREAMS: Record<string, string[]> = {
   xlayer: ["https://xlayer.drpc.org", "https://xlayerrpc.okx.com", "https://rpc.xlayer.tech"],
   hyperevm: ["https://hyperliquid.drpc.org", "https://rpc.hyperlend.finance", "https://rpc.hyperliquid.xyz/evm"],
   elysium: ["https://rpc.montramarkets.xyz"],
-  robinhood: ["https://rpc.mainnet.chain.robinhood.com"],
-  "4663": ["https://rpc.mainnet.chain.robinhood.com"],
+  robinhood: ["https://rpc.mainnet.chain.robinhood.com", "https://robinhood-rpc.publicnode.com"],
+  "4663": ["https://rpc.mainnet.chain.robinhood.com", "https://robinhood-rpc.publicnode.com"],
 };
 
 export const EVM_CHAIN_IDS_HEX: Record<string, string> = {

@@ -85,6 +85,14 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     mcpUrl: "https://aichat.fyi/mcp",
     chains: ["bitcoin", "solana"],
   },
+  {
+    product: "wave0",
+    name: "Wave 0 Live Immutable EVM & Solana Games",
+    origin: "https://wave0-games.jarettrsdunn.workers.dev",
+    gamesUrl: "https://wave0-games.jarettrsdunn.workers.dev/api/x402/games",
+    mcpUrl: "https://wave0-games.jarettrsdunn.workers.dev/mcp",
+    chains: ["hyperevm", "ethereum", "base", "bnb", "robinhood", "solana"],
+  },
 ];
 
 export interface ArenaGameEntry {
@@ -727,6 +735,26 @@ export function resolveFleetBaseAssets(
       swapBps: 25,
       source: nfApr !== null ? "live-feed" : "fleet-default",
     },
+    {
+      symbol: "StacHYPE",
+      mint: "0x9fd839d497f46c27fb9d0e519e02c0c099ea3cb5",
+      chain: "hyperevm",
+      nativeProduct: "wave0",
+      floorAprPct: null,
+      dailyCarryBps: 0,
+      swapBps: 1380,
+      source: games.some((g) => g.product === "wave0") ? "live-feed" : "fleet-default",
+    },
+    {
+      symbol: "StacETH",
+      mint: "0x7f1d4a4ac6578969199e5d7c7d2d6c4c2289b6f9",
+      chain: "base",
+      nativeProduct: "wave0",
+      floorAprPct: null,
+      dailyCarryBps: 0,
+      swapBps: 0,
+      source: games.some((g) => g.product === "wave0") ? "live-feed" : "fleet-default",
+    },
   ];
 
   if (Array.isArray(customInputs)) {
@@ -758,13 +786,16 @@ export function resolveFleetBaseAssets(
 export function computeYzMatrix(
   games: ArenaGameEntry[],
   baseAssets: FleetBaseAsset[],
-  maxPairs = 24
+  maxPairs = 32
 ): YzPairScore[] {
   const pairs: YzPairScore[] = [];
   const candidateGames = games.filter((g) => g.category === "capital-game" || g.gameId === "holosol:uncapped-rpc-arb");
   for (const g of candidateGames) {
     for (const z of baseAssets) {
-      const chainMatches = g.chains.includes(z.chain) || g.chains.includes("solana") && z.chain === "solana";
+      const chainMatches =
+        g.chains.includes(z.chain) ||
+        (g.chains.includes("solana") && z.chain === "solana") ||
+        (g.product === "wave0" && (z.symbol === "StacHYPE" || z.symbol === "StacETH"));
       if (!chainMatches && z.chain !== "solana") continue;
       const gameEvBps = g.expectedValueBps ?? 0;
       const assetCarryBps = z.dailyCarryBps;
