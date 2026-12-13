@@ -590,6 +590,7 @@ export interface TreasuryOnchainSnapshot {
   lastTxSig: string | null;
   lastBlockTime: number | null;
   healthy: boolean;
+  stale?: boolean;
 }
 
 interface EdgeMetricsState {
@@ -1403,10 +1404,44 @@ export async function persistTelemetryToKv(
   }
 }
 
+const TREASURY_LKG_KV_KEY = "treasury:onchain:lkg:v1";
+
+async function loadTreasuryLkgFromKv(env: GatewayEnv): Promise<TreasuryOnchainSnapshot | null> {
+  if (!env.HOLOSOL_TELEMETRY_KV) return null;
+  try {
+    const raw = await env.HOLOSOL_TELEMETRY_KV.get(TREASURY_LKG_KV_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<TreasuryOnchainSnapshot>;
+    if (
+      parsed &&
+      typeof parsed.usdcMicroBalance === "number" &&
+      Number.isFinite(parsed.usdcMicroBalance) &&
+      typeof parsed.confirmedTxCount === "number"
+    ) {
+      return {
+        checkedAtMs: Number(parsed.checkedAtMs) || 0,
+        ata: typeof parsed.ata === "string" ? parsed.ata : TREASURY_USDC_ATA,
+        usdcMicroBalance: parsed.usdcMicroBalance,
+        usdcUsdBalance: Number(parsed.usdcUsdBalance) || Number((parsed.usdcMicroBalance / 1_000_000).toFixed(6)),
+        confirmedTxCount: parsed.confirmedTxCount,
+        txCountLast1h: Number(parsed.txCountLast1h) || 0,
+        txCountLast24h: Number(parsed.txCountLast24h) || 0,
+        lastTxSig: typeof parsed.lastTxSig === "string" ? parsed.lastTxSig : null,
+        lastBlockTime: typeof parsed.lastBlockTime === "number" ? parsed.lastBlockTime : null,
+        healthy: true,
+        stale: true,
+      };
+    }
+  } catch {
+    // ignore KV read errors
+  }
+  return null;
+}
+
 /**
  * Ground-truth on-chain treasury settlement probe (60s TTL cache, resolved value ONLY):
- * queries Eimgziy's live mainnet USDC ATA (`GpbdS3gc...`) balance and confirmed tx count
- * so deploys/colo switches NEVER show 0 when real USDC settled on-chain.
+ * queries Eimgziy's live mainnet USDC ATA (`GpbdS3gc...`) balance and confirmed tx count,
+ * persisting last-known-good (LKG) snapshot in KV so transient RPC blips NEVER flash $0.0000 / 0 TX.
  */
 export async function probeTreasuryOnchainSettlements(
   env: GatewayEnv,
@@ -1414,105 +1449,130 @@ export async function probeTreasuryOnchainSettlements(
   nowMs = Date.now()
 ): Promise<TreasuryOnchainSnapshot> {
   const cached = runtime.metrics.treasuryOnchainCache;
-  if (cached && nowMs - cached.checkedAtMs < TREASURY_ONCHAIN_TTL_MS) {
+  if (cached && !cached.stale && nowMs - cached.checkedAtMs < TREASURY_ONCHAIN_TTL_MS) {
     return cached;
   }
-  const rpcUrl = env.HELIUS_RPC_URL?.trim();
-  if (!rpcUrl) {
-    return (
-      cached ?? {
-        checkedAtMs: nowMs,
-        ata: TREASURY_USDC_ATA,
-        usdcMicroBalance: 0,
-        usdcUsdBalance: 0,
-        confirmedTxCount: 0,
-        txCountLast1h: 0,
-        txCountLast24h: 0,
-        lastTxSig: null,
-        lastBlockTime: null,
-        healthy: false,
-      }
-    );
-  }
 
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 2500);
-  try {
-    const [balResp, sigsResp] = await Promise.all([
-      fetch(rpcUrl, {
-        method: "POST",
-        signal: ac.signal,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "getTokenAccountBalance",
-          params: [TREASURY_USDC_ATA, { commitment: "confirmed" }],
-        }),
-      }),
-      fetch(rpcUrl, {
-        method: "POST",
-        signal: ac.signal,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "getSignaturesForAddress",
-          params: [TREASURY_USDC_ATA, { limit: 20, commitment: "confirmed" }],
-        }),
-      }),
-    ]);
-
-    const balJson = balResp.ok
-      ? ((await balResp.json()) as { result?: { value?: { amount?: string; uiAmount?: number } } })
-      : null;
-    const sigsJson = sigsResp.ok
-      ? ((await sigsResp.json()) as {
-          result?: Array<{ signature?: string; err?: unknown; blockTime?: number | null }>;
-        })
-      : null;
-
-    const usdcMicroBalance = Number(balJson?.result?.value?.amount ?? 0) || 0;
-    const usdcUsdBalance = Number((usdcMicroBalance / 1_000_000).toFixed(6));
-    const okSigs = Array.isArray(sigsJson?.result)
-      ? sigsJson.result.filter((s) => s && s.err === null && typeof s.signature === "string")
-      : [];
-    const nowSec = Math.floor(nowMs / 1000);
-    // Exclude initial ATA creation tx if balance > 0 and sigs include creation (or count all confirmed non-err ATA txs)
-    const txCountLast1h = okSigs.filter((s) => typeof s.blockTime === "number" && nowSec - s.blockTime <= 3600).length;
-    const txCountLast24h = okSigs.filter((s) => typeof s.blockTime === "number" && nowSec - s.blockTime <= 86400).length;
-    const snap: TreasuryOnchainSnapshot = {
+  const returnLkgOrEmpty = async (): Promise<TreasuryOnchainSnapshot> => {
+    if (cached && (cached.healthy || cached.usdcMicroBalance > 0 || cached.confirmedTxCount > 0)) {
+      const staleSnap: TreasuryOnchainSnapshot = { ...cached, checkedAtMs: nowMs, stale: true };
+      runtime.metrics.treasuryOnchainCache = staleSnap;
+      return staleSnap;
+    }
+    const kvLkg = await loadTreasuryLkgFromKv(env);
+    if (kvLkg) {
+      const staleSnap: TreasuryOnchainSnapshot = { ...kvLkg, checkedAtMs: nowMs, stale: true };
+      runtime.metrics.treasuryOnchainCache = staleSnap;
+      return staleSnap;
+    }
+    return {
       checkedAtMs: nowMs,
       ata: TREASURY_USDC_ATA,
-      usdcMicroBalance,
-      usdcUsdBalance,
-      confirmedTxCount: okSigs.length,
-      txCountLast1h,
-      txCountLast24h,
-      lastTxSig: okSigs[0]?.signature ?? null,
-      lastBlockTime: typeof okSigs[0]?.blockTime === "number" ? okSigs[0].blockTime : null,
-      healthy: balResp.ok && sigsResp.ok,
+      usdcMicroBalance: 0,
+      usdcUsdBalance: 0,
+      confirmedTxCount: 0,
+      txCountLast1h: 0,
+      txCountLast24h: 0,
+      lastTxSig: null,
+      lastBlockTime: null,
+      healthy: false,
+      stale: true,
     };
-    runtime.metrics.treasuryOnchainCache = snap;
-    return snap;
-  } catch {
-    return (
-      cached ?? {
+  };
+
+  const candidates: Array<{ url: string; headers: Record<string, string> }> = [];
+  const rpcUrl = env.HELIUS_RPC_URL?.trim();
+  if (rpcUrl) {
+    candidates.push({ url: rpcUrl, headers: { "content-type": "application/json" } });
+  }
+  if (env.HOLOSOL_FLEET_TOKEN?.trim()) {
+    candidates.push({
+      url: "https://chi1.holosol.xyz/",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${env.HOLOSOL_FLEET_TOKEN.trim()}`,
+      },
+    });
+  }
+  if (candidates.length === 0) {
+    return returnLkgOrEmpty();
+  }
+
+  for (const cand of candidates) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 2500);
+    try {
+      const [balResp, sigsResp] = await Promise.all([
+        fetch(cand.url, {
+          method: "POST",
+          signal: ac.signal,
+          headers: cand.headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "getTokenAccountBalance",
+            params: [TREASURY_USDC_ATA, { commitment: "confirmed" }],
+          }),
+        }),
+        fetch(cand.url, {
+          method: "POST",
+          signal: ac.signal,
+          headers: cand.headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "getSignaturesForAddress",
+            params: [TREASURY_USDC_ATA, { limit: 20, commitment: "confirmed" }],
+          }),
+        }),
+      ]);
+
+      if (!balResp.ok || !sigsResp.ok) {
+        continue;
+      }
+      const balJson = (await balResp.json()) as { result?: { value?: { amount?: string; uiAmount?: number } }; error?: unknown };
+      const sigsJson = (await sigsResp.json()) as {
+        result?: Array<{ signature?: string; err?: unknown; blockTime?: number | null }>;
+        error?: unknown;
+      };
+      if (balJson?.error || sigsJson?.error || !balJson?.result?.value || !Array.isArray(sigsJson?.result)) {
+        continue;
+      }
+
+      const usdcMicroBalance = Number(balJson.result.value.amount ?? 0) || 0;
+      const usdcUsdBalance = Number((usdcMicroBalance / 1_000_000).toFixed(6));
+      const okSigs = sigsJson.result.filter((s) => s && s.err === null && typeof s.signature === "string");
+      const nowSec = Math.floor(nowMs / 1000);
+      const txCountLast1h = okSigs.filter((s) => typeof s.blockTime === "number" && nowSec - s.blockTime <= 3600).length;
+      const txCountLast24h = okSigs.filter((s) => typeof s.blockTime === "number" && nowSec - s.blockTime <= 86400).length;
+      const snap: TreasuryOnchainSnapshot = {
         checkedAtMs: nowMs,
         ata: TREASURY_USDC_ATA,
-        usdcMicroBalance: 0,
-        usdcUsdBalance: 0,
-        confirmedTxCount: 0,
-        txCountLast1h: 0,
-        txCountLast24h: 0,
-        lastTxSig: null,
-        lastBlockTime: null,
-        healthy: false,
+        usdcMicroBalance,
+        usdcUsdBalance,
+        confirmedTxCount: okSigs.length,
+        txCountLast1h,
+        txCountLast24h,
+        lastTxSig: okSigs[0]?.signature ?? null,
+        lastBlockTime: typeof okSigs[0]?.blockTime === "number" ? okSigs[0].blockTime : null,
+        healthy: true,
+        stale: false,
+      };
+      runtime.metrics.treasuryOnchainCache = snap;
+      if (env.HOLOSOL_TELEMETRY_KV) {
+        await env.HOLOSOL_TELEMETRY_KV.put(TREASURY_LKG_KV_KEY, JSON.stringify(snap), {
+          expirationTtl: 604_800,
+        }).catch(() => {});
       }
-    );
-  } finally {
-    clearTimeout(timer);
+      return snap;
+    } catch {
+      // try next candidate
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  return returnLkgOrEmpty();
 }
 
 export function redactSecrets(input: string, secretUrl?: string): string {

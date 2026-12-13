@@ -2804,4 +2804,53 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
   });
+
+  test("#592 probeTreasuryOnchainSettlements persists LKG to KV and preserves balance with stale:true on transient RPC blip", async () => {
+    const kvStore = new Map<string, string>();
+    const kv = {
+      async get(k: string) {
+        return kvStore.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        kvStore.set(k, v);
+      },
+    };
+    const envKv = { ...TEST_ENV, HELIUS_RPC_URL: "https://helius.mock/?api-key=secret", HOLOSOL_TELEMETRY_KV: kv };
+    const origFetch = globalThis.fetch;
+    let failRpc = false;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (failRpc) return new Response("rate limited", { status: 429 });
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (body.method === "getTokenAccountBalance") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { amount: "4800", uiAmount: 0.0048 } } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 2, result: [{ signature: "5SigLive111", err: null, blockTime: Math.floor(Date.now() / 1000) - 60 }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const rt1 = createEdgeRuntime();
+      const t0 = Date.now();
+      const okSnap = await probeTreasuryOnchainSettlements(envKv, rt1, t0);
+      expect(okSnap.healthy).toBe(true);
+      expect(okSnap.stale).toBe(false);
+      expect(okSnap.usdcUsdBalance).toBe(0.0048);
+      expect(okSnap.confirmedTxCount).toBe(1);
+
+      // Now simulate transient 429 on a cold isolate (fresh EdgeRuntime!) -> MUST preserve $0.0048 from KV with stale:true
+      failRpc = true;
+      const rtCold = createEdgeRuntime();
+      const lkgSnap = await probeTreasuryOnchainSettlements(envKv, rtCold, t0 + 120_000);
+      expect(lkgSnap.usdcUsdBalance).toBe(0.0048);
+      expect(lkgSnap.confirmedTxCount).toBe(1);
+      expect(lkgSnap.stale).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
