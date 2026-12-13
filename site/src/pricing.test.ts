@@ -791,6 +791,16 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
     expect(html).toContain("holosol-chi-1");
     expect(html).not.toContain("holosol-eu-1");
+    // #747 UI/UX supe-up invariants: instant dopamine hero, 0ms Arena spotlight, Bridge/T22 actions, zero em/en dashes, zero dead loaders
+    expect(html).toContain("14/14 SOVEREIGN");
+    expect(html).toContain("22 sBPFv3 + 20 EVM LIVE");
+    expect(html).toContain("BRIDGE QUOTE (SOL &lt;-&gt; BASE)");
+    expect(html).toContain("T22 x402 VERIFY (HKiSnPXa)");
+    expect(html).toContain("RUN KELLY ($1k)");
+    expect(html).toContain("COPY 1-LINE PLAY");
+    expect(html).not.toContain("Fetching live holosol.game.v1 feeds...");
+    expect(html).not.toContain(">loading...<");
+    expect(html).not.toMatch(/[\u2014\u2013]/);
     } finally {
       globalThis.fetch = origFetch;
     }
