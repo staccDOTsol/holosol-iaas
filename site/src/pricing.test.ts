@@ -2053,4 +2053,101 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
   });
+
+  test("#410 & #415 fix-backs: MCP null/400, prototype keys 404, PUT/DELETE 405, bad BigInt voucher 402, BNB permit2 & Monad floor & zero Mogami", async () => {
+    // 1. #410: POST /mcp with JSON null -> 400 -32600 (never 500); unknown method -> 200 -32601
+    const rMcpNull = await worker.fetch(
+      new Request("https://holosol.xyz/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: "null" }),
+      TEST_ENV
+    );
+    expect(rMcpNull.status).toBe(400);
+
+    const rMcpUnknown = await worker.fetch(
+      new Request("https://holosol.xyz/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "resources/list" }),
+      }),
+      TEST_ENV
+    );
+    expect(rMcpUnknown.status).toBe(200);
+    const jMcpUnk = (await rMcpUnknown.json()) as { error?: { code?: number } };
+    expect(jMcpUnk.error?.code).toBe(-32601);
+
+    // 2. #410: Prototype-key & trailing-path bypasses -> 404
+    for (const p of ["/evm/constructor", "/evm/__proto__", "/evm/base/extra"]) {
+      const rProto = await worker.fetch(
+        new Request(`https://holosol.xyz${p}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }),
+        }),
+        TEST_ENV
+      );
+      expect(rProto.status).toBe(404);
+    }
+
+    // 3. #410: PUT/DELETE on GET-only routes -> 405 Method Not Allowed
+    for (const [m, p] of [["PUT", "/health"], ["DELETE", "/"], ["PUT", "/api/fleet-stats"], ["DELETE", "/.well-known/x402.json"]]) {
+      const rMeth = await worker.fetch(new Request(`https://holosol.xyz${p}`, { method: m }), TEST_ENV);
+      expect(rMeth.status).toBe(405);
+      expect(rMeth.headers.get("allow")).toBeTruthy();
+    }
+
+    // 4. #410: Malformed BigInt in voucher -> 402 (never 500) & oversized RPC method -> 400
+    const badVoucher = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepted: { scheme: "batch-settlement", network: SOLANA_MAINNET_CAIP2, amount: "100", asset: USDC_MAINNET_MINT, payTo: TEST_ENV.TREASURY_SOL },
+        payload: { channelPda: "A", payer: "B", payee: TEST_ENV.TREASURY_SOL, asset: USDC_MAINNET_MINT, seq: "not-a-bigint", cumulativeAmount: "1", expiryUnix: "1", signature: "S" },
+      })
+    ).toString("base64");
+    const rBadVoucher = await worker.fetch(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json", [HEADER_PAYMENT_SIGNATURE]: badVoucher },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+      }),
+      TEST_ENV
+    );
+    expect(rBadVoucher.status).toBe(402);
+
+    const rLongMethod = await worker.fetch(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "x".repeat(120), params: [] }),
+      }),
+      TEST_ENV
+    );
+    expect(rLongMethod.status).toBe(400);
+
+    // 5. #415: BNB eip155:56 never picks Ultravioleta & sets permit2; Monad eip155:143 at 100 never picks Dexter; Mogami excluded
+    const pool = createFacilitatorPool();
+    expect(pool.nodes.some((n) => n.name === "Mogami")).toBe(false);
+    for (let i = 0; i < 6; i++) {
+      const accepts = buildMultiChainAccepts({
+        pool,
+        treasurySol: TEST_ENV.TREASURY_SOL,
+        treasuryEvm: "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
+        noflowersCa: TEST_ENV.NOFLOWERS_CA,
+        elysiumRpc: TEST_ENV.ELYSIUM_RPC,
+        escrowProgram: "HoLoEscrow111111111111111111111111111111111",
+        usdcMicroAmount: 100,
+        solLamportsAmount: 700,
+        noflowersWeiAmount: "10000000000000000",
+        credits: 2,
+        usdPerCredit: 0.00005,
+        methodUsageMult: 1,
+        callerTierMult: 1,
+        feePerCallUsd: 0.0001,
+      });
+      const bnb = accepts.find((a) => a.network === "eip155:56")!;
+      expect(String(bnb.extra.facilitator)).not.toContain("ultravioleta");
+      expect(bnb.extra.assetTransferMethod).toBe("permit2");
+      expect(bnb.extra.name).toBe("USD Coin");
+      const monad = accepts.find((a) => a.network === "eip155:143")!;
+      expect(String(monad.extra.facilitator)).not.toContain("dexter");
+    }
+  });
 });

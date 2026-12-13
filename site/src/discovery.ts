@@ -243,7 +243,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 
 ## Real-Time Dynamic Pricing & Payment
 - Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1k standard reads, dynamic break-even curve)
-- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter, Mogami + Holosol native voucher/SOL/NOFLOWERS + 14-chain /x402/claim
+- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter + Holosol native voucher/SOL/NOFLOWERS + 14-chain /x402/claim
 
 ## 100x+ Limits (Auto-Chunked, Paid Per Chunk)
 - getMultipleAccounts (10k gMA vs 100), getSignatureStatuses (10k vs 256), getSignaturesForAddress (10k gSFA vs 1k), getBlocks (5M vs 500k), eth_getLogs (500k vs 10k on all 13 EVM chains), JSON-RPC batches (500 batch)
@@ -391,7 +391,7 @@ export function buildOpenApiSpec() {
         discoveryUrl: DISCOVERY_URL,
         claimEndpoint: "https://holosol.xyz/x402/claim",
         freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
-        facilitators: ["PayAI", "Kobaru", "Ultravioleta", "Dexter", "Mogami", "holosol-native"],
+        facilitators: ["PayAI", "Kobaru", "Ultravioleta", "Dexter", "holosol-native"],
         chains: ALL_14_CHAINS.map((c) => ({ slug: c.slug, caip2: c.caip2, endpoint: c.rpcEndpoint })),
       },
     },
@@ -692,19 +692,29 @@ export async function handleMcpPost(
   getFleetStats: () => Promise<Record<string, unknown>>,
   activeBurnUsdPerHr = pricing.liveBurnUsdPerHr
 ): Promise<Response> {
-  let body: { id?: unknown; method?: string; params?: Record<string, unknown> };
+  const cors = { "access-control-allow-origin": "*", "cache-control": "no-store" };
+  let body: { id?: unknown; method?: unknown; params?: unknown };
   try {
-    body = (await request.json()) as { id?: unknown; method?: string; params?: Record<string, unknown> };
+    const raw = await request.json();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return Response.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: expected JSON object" } },
+        { status: 400, headers: cors }
+      );
+    }
+    body = raw as { id?: unknown; method?: unknown; params?: unknown };
   } catch {
     return Response.json(
       { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
-      { status: 400, headers: { "access-control-allow-origin": "*" } }
+      { status: 400, headers: cors }
     );
   }
 
-  const id = body.id ?? null;
-  const method = String(body.method ?? "");
-  const cors = { "access-control-allow-origin": "*", "cache-control": "no-store" };
+  const id =
+    typeof body.id === "string" || typeof body.id === "number" || body.id === null
+      ? body.id
+      : null;
+  const method = typeof body.method === "string" ? body.method : "";
 
   if (method === "initialize") {
     return Response.json(
@@ -811,8 +821,15 @@ export async function handleMcpPost(
   }
 
   if (method === "tools/call") {
-    const name = String(body.params?.name ?? "");
-    const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+    const paramsObj =
+      body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? (body.params as Record<string, unknown>)
+        : {};
+    const name = typeof paramsObj.name === "string" ? paramsObj.name : "";
+    const args =
+      paramsObj.arguments && typeof paramsObj.arguments === "object" && !Array.isArray(paramsObj.arguments)
+        ? (paramsObj.arguments as Record<string, unknown>)
+        : {};
 
     if (name === "holosol_claim_session") {
       const claimRes = await claimSession(env, runtime, activeBurnUsdPerHr, {
@@ -900,7 +917,7 @@ export async function handleMcpPost(
     }
 
     if (name === "holosol_quote" || name === "holosol_rpc_quote") {
-      const rpcMethod = String(args.method ?? "getSlot");
+      const rpcMethod = typeof args.method === "string" && args.method.length <= 64 ? args.method : "getSlot";
       const rpcParams = Array.isArray(args.params) ? args.params : [];
       const rpcReq: JsonRpcRequest = { jsonrpc: "2.0", id: 1, method: rpcMethod, params: rpcParams };
       const check = extractWorkUnits(rpcReq);
@@ -926,8 +943,8 @@ export async function handleMcpPost(
     }
 
     if (name === "holosol_rpc_call") {
-      const chain = String(args.chain ?? "solana").toLowerCase();
-      const rpcMethod = String(args.method ?? "getVersion");
+      const chain = typeof args.chain === "string" ? args.chain.toLowerCase() : "solana";
+      const rpcMethod = typeof args.method === "string" && args.method.length <= 64 ? args.method : "getVersion";
       const rpcParams = Array.isArray(args.params) ? args.params : [];
       if (rpcMethod === "getVersion") {
         const res = { freeProbe: true, chain: "solana", result: { "solana-core": "2.2.0-holosol-x402" } };
@@ -945,7 +962,7 @@ export async function handleMcpPost(
         );
       }
       if (rpcMethod === "eth_chainId") {
-        const hex = EVM_CHAIN_IDS_HEX[chain] ?? "0x1";
+        const hex = Object.prototype.hasOwnProperty.call(EVM_CHAIN_IDS_HEX, chain) ? EVM_CHAIN_IDS_HEX[chain] : "0x1";
         const res = { freeProbe: true, chain, result: hex };
         return Response.json(
           { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },
@@ -977,13 +994,13 @@ export async function handleMcpPost(
     }
 
     return Response.json(
-      { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } },
-      { status: 404, headers: cors }
+      { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name.slice(0, 64)}` } },
+      { status: 200, headers: cors }
     );
   }
 
   return Response.json(
-    { jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported MCP method: ${method}` } },
-    { status: 404, headers: cors }
+    { jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported MCP method: ${method.slice(0, 64)}` } },
+    { status: 200, headers: cors }
   );
 }

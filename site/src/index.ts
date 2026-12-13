@@ -2304,7 +2304,12 @@ async function routeRequest(
     if (parts.length === 3 && parts[1] === "evm") {
       const token = parts[0];
       const chain = parts[2].toLowerCase();
-      const evmUrl = chain === "elysium" ? env.ELYSIUM_RPC : DEFAULT_EVM_UPSTREAMS[chain];
+      const evmUrl =
+        chain === "elysium"
+          ? env.ELYSIUM_RPC
+          : Object.prototype.hasOwnProperty.call(DEFAULT_EVM_UPSTREAMS, chain)
+            ? DEFAULT_EVM_UPSTREAMS[chain]
+            : undefined;
       if (!evmUrl) {
         return Response.json(
           { error: `unsupported EVM chain '${chain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
@@ -2341,8 +2346,20 @@ async function routeRequest(
   }
 
   if (request.method === "POST" && url.pathname.startsWith("/evm/")) {
-    const chain = url.pathname.slice("/evm/".length).split("/")[0].toLowerCase();
-    const evmUrl = chain === "elysium" ? env.ELYSIUM_RPC : DEFAULT_EVM_UPSTREAMS[chain];
+    const segs = url.pathname.slice("/evm/".length).split("/").filter(Boolean);
+    if (segs.length !== 1) {
+      return Response.json(
+        { error: "Not Found", hint: "Use POST /evm/<chain>" },
+        { status: 404, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+    const chain = segs[0].toLowerCase();
+    const evmUrl =
+      chain === "elysium"
+        ? env.ELYSIUM_RPC
+        : Object.prototype.hasOwnProperty.call(DEFAULT_EVM_UPSTREAMS, chain)
+          ? DEFAULT_EVM_UPSTREAMS[chain]
+          : undefined;
     if (!evmUrl) {
       return Response.json(
         { error: `unsupported EVM chain '${chain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
@@ -2376,6 +2393,48 @@ async function routeRequest(
         "cache-control": "public, max-age=300",
       },
     });
+  }
+
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const isPostOnly =
+      url.pathname === "/rpc" ||
+      url.pathname.startsWith("/evm/") ||
+      url.pathname.startsWith("/s/");
+    const isReadOrPost =
+      url.pathname === "/" ||
+      url.pathname === "/mcp" ||
+      url.pathname === "/x402/claim";
+    const isGetOnly =
+      url.pathname === "/index.html" ||
+      url.pathname === "/health" ||
+      url.pathname === "/llms.txt" ||
+      url.pathname === "/llms-full.txt" ||
+      url.pathname === "/openapi.json" ||
+      url.pathname === "/swagger.json" ||
+      url.pathname === "/robots.txt" ||
+      url.pathname === "/sitemap.xml" ||
+      url.pathname === "/x402/pricing" ||
+      url.pathname === "/api/fleet-stats" ||
+      url.pathname === "/api/funnel" ||
+      url.pathname === "/api/stream-info" ||
+      url.pathname === "/og.png" ||
+      url.pathname === "/og.svg" ||
+      url.pathname.startsWith("/.well-known/");
+    if (isPostOnly || isReadOrPost || isGetOnly) {
+      const allow = isPostOnly
+        ? "POST, OPTIONS"
+        : isReadOrPost
+          ? "GET, HEAD, POST, OPTIONS"
+          : "GET, HEAD, OPTIONS";
+      return Response.json(
+        { error: "Method Not Allowed", allow },
+        { status: 405, headers: { "access-control-allow-origin": "*", allow } }
+      );
+    }
+    return Response.json(
+      { error: "Not Found", discovery: "https://holosol.xyz/.well-known/x402.json" },
+      { status: 404, headers: { "access-control-allow-origin": "*" } }
+    );
   }
 
   if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {
@@ -2705,8 +2764,18 @@ export default {
     env: Env,
     ctx?: { waitUntil?: (p: Promise<unknown>) => void }
   ): Promise<Response> {
-    const resp = await routeRequest(request, env, ctx);
-    return withDiscoveryHeaders(resp);
+    try {
+      const resp = await routeRequest(request, env, ctx);
+      return withDiscoveryHeaders(resp);
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : "internal error", env.HELIUS_RPC_URL);
+      return withDiscoveryHeaders(
+        Response.json(
+          { error: "Internal Gateway Error", detail: safeMsg },
+          { status: 500, headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } }
+        )
+      );
+    }
   },
   async scheduled(_controller: unknown, env: Env, ctx?: { waitUntil?: (p: Promise<unknown>) => void }): Promise<void> {
     const task = (async () => {

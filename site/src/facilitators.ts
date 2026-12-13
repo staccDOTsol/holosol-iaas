@@ -20,7 +20,6 @@ export const DEFAULT_FACILITATOR_URLS = [
   KOBARU_FACILITATOR_URL,
   ULTRAVIOLETA_FACILITATOR_URL,
   DEXTER_FACILITATOR_URL,
-  MOGAMI_FACILITATOR_URL,
 ];
 export const VERIFIED_SOLANA_FACILITATOR_NAMES = new Set(["PayAI", "Kobaru", "Ultravioleta"]);
 
@@ -75,6 +74,7 @@ export interface ChainUsdcRail {
   decimals: number;
   eip3009Name?: string;
   eip3009Version?: string;
+  assetTransferMethod?: string;
   supportsBatchSettlement?: boolean;
 }
 
@@ -140,6 +140,9 @@ export const MULTI_CHAIN_USDC_RAILS: ChainUsdcRail[] = [
     name: "BNB Chain",
     asset: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d",
     decimals: 18,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+    assetTransferMethod: "permit2",
   },
   {
     slug: "monad",
@@ -406,8 +409,9 @@ export async function refreshFacilitatorSupported(
         }
         const data = (await resp.json()) as { kinds?: SupportedKind[] };
         if (Array.isArray(data.kinds)) {
-          node.kinds = data.kinds;
-          const solKind = node.kinds.find(
+          const v2Kinds = data.kinds.filter((k) => k && k.x402Version === 2);
+          node.kinds = v2Kinds;
+          const solKind = v2Kinds.find(
             (k) =>
               k.network === SOLANA_MAINNET_CAIP2 &&
               k.extra &&
@@ -551,7 +555,13 @@ export function buildMultiChainAccepts(opts: {
 
   const evmRails: Array<{ slug: string; entry: MultiChainAcceptEntry }> = [];
   for (const chain of MULTI_CHAIN_USDC_RAILS) {
-    const chainFacs = pickHealthyFacilitators(opts.pool, chain.network, "exact", nowMs);
+    const chainFacs = pickHealthyFacilitators(opts.pool, chain.network, "exact", nowMs).filter((f) => {
+      // #415: Ultravioleta only supports ausd (6 dec) on eip155:56, not 18-dec Binance-Peg USDC
+      if (chain.network === "eip155:56" && f.name === "Ultravioleta") return false;
+      // #415: Dexter enforces a 2200 atomic floor on Monad eip155:143
+      if (chain.network === "eip155:143" && f.name === "Dexter" && opts.usdcMicroAmount < 2200) return false;
+      return true;
+    });
     const backingFac =
       chainFacs.find((f) => f.kinds.some((k) => k.network === chain.network && k.scheme === "exact")) ??
       chainFacs.find((f) => f.kinds.length === 0 && !f.url.includes("mogami"));
@@ -570,6 +580,7 @@ export function buildMultiChainAccepts(opts: {
         extra: {
           ...commonExtra,
           ...(chain.eip3009Name ? { name: chain.eip3009Name, version: chain.eip3009Version } : {}),
+          ...(chain.assetTransferMethod ? { assetTransferMethod: chain.assetTransferMethod } : {}),
           chainName: chain.name,
           facilitator: chainFacUrl,
           symbol: "USDC",

@@ -2392,6 +2392,10 @@ export function recordMethodUsage(
   const prev = runtime.methodUsage.get(method);
   const weight = obs.callWeight ?? 1;
   if (!prev) {
+    if (runtime.methodUsage.size >= 256) {
+      const oldest = runtime.methodUsage.keys().next().value;
+      if (oldest) runtime.methodUsage.delete(oldest);
+    }
     runtime.methodUsage.set(method, {
       callsPerMin: weight,
       ewmaExecMs: obs.execMs ?? 0,
@@ -2451,6 +2455,10 @@ export function recordCallerUsage(
 ): void {
   const prev = runtime.callerUsage.get(callerId);
   if (!prev) {
+    if (runtime.callerUsage.size >= 2000) {
+      const oldest = runtime.callerUsage.keys().next().value;
+      if (oldest) runtime.callerUsage.delete(oldest);
+    }
     runtime.callerUsage.set(callerId, {
       ewmaCreditsPerHr: Math.max(0, credits * 12), // warm start contribution
       ewmaCallsPerMin: 1,
@@ -2874,7 +2882,7 @@ export function build402Response(
   const compactAccepts = pr.accepts.map((a) => {
     const ex = a.extra ?? {};
     const leanExtra: Record<string, unknown> = {};
-    for (const k of ["feePayer", "facilitator", "symbol", "decimals", "name", "version", "escrowProgram", "chainName", "rpcUrl"]) {
+    for (const k of ["feePayer", "facilitator", "symbol", "decimals", "name", "version", "assetTransferMethod", "escrowProgram", "chainName", "rpcUrl"]) {
       if (ex[k] !== undefined) leanExtra[k] = ex[k];
     }
     return {
@@ -3002,6 +3010,12 @@ interface VerifiedSettlement {
   usdSettled: number;
 }
 
+function safeScalarStr(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "bigint" || typeof v === "boolean") return String(v);
+  return "";
+}
+
 async function verifyAndSettlePayment(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -3009,7 +3023,13 @@ async function verifyAndSettlePayment(
   quote: BatchFeeQuote,
   payPayload: PaymentPayloadInput
 ): Promise<{ ok: true; settlement: VerifiedSettlement } | { ok: false; error: string }> {
-  if (payPayload.x402Version !== X402_VERSION || !payPayload.accepted || !payPayload.payload) {
+  if (
+    payPayload.x402Version !== X402_VERSION ||
+    !payPayload.accepted ||
+    typeof payPayload.accepted !== "object" ||
+    !payPayload.payload ||
+    typeof payPayload.payload !== "object"
+  ) {
     return { ok: false, error: "invalid x402 v2 PaymentPayload shape" };
   }
   const { scheme, network, asset, payTo } = payPayload.accepted;
@@ -3017,11 +3037,11 @@ async function verifyAndSettlePayment(
   const payToEvm = (env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT).toLowerCase();
 
   if (scheme === "batch-settlement" && network === SOLANA_MAINNET_CAIP2) {
-    const channelPda = String(p.channelPda ?? "");
-    const payer = String(p.payer ?? "");
-    const payee = String(p.payee ?? "");
-    const vAsset = String(p.asset ?? "");
-    const signature = String(p.signature ?? "");
+    const channelPda = safeScalarStr(p.channelPda);
+    const payer = safeScalarStr(p.payer);
+    const payee = safeScalarStr(p.payee);
+    const vAsset = safeScalarStr(p.asset);
+    const signature = safeScalarStr(p.signature);
     if (!channelPda || !payer || !payee || !vAsset || !signature) {
       return { ok: false, error: "missing voucher fields" };
     }
@@ -3031,9 +3051,16 @@ async function verifyAndSettlePayment(
     if (vAsset !== USDC_MAINNET_MINT && vAsset !== NATIVE_SOL_ASSET) {
       return { ok: false, error: "unsupported voucher asset" };
     }
-    const seq = BigInt(String(p.seq ?? "0"));
-    const cumulative = BigInt(String(p.cumulativeAmount ?? "0"));
-    const expiryUnix = BigInt(String(p.expiryUnix ?? "0"));
+    let seq: bigint;
+    let cumulative: bigint;
+    let expiryUnix: bigint;
+    try {
+      seq = BigInt(safeScalarStr(p.seq) || "0");
+      cumulative = BigInt(safeScalarStr(p.cumulativeAmount) || "0");
+      expiryUnix = BigInt(safeScalarStr(p.expiryUnix) || "0");
+    } catch {
+      return { ok: false, error: "malformed integer fields in voucher" };
+    }
     const prev = runtime.voucherSeqByChannel.get(channelPda);
     if (prev && seq <= prev.seq) {
       return { ok: false, error: "voucher seq must be strictly monotonic" };
@@ -3094,33 +3121,43 @@ async function verifyAndSettlePayment(
   }
 
   if (scheme === "exact" && network === ELYSIUM_CAIP2) {
-    const txHash = String(p.txHash ?? "").trim();
+    const txHash = safeScalarStr(p.txHash).trim();
     if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
       return { ok: false, error: "invalid Elysium txHash" };
     }
     if (runtime.settledTxs.has(txHash.toLowerCase())) {
       return { ok: false, error: "Elysium txHash already settled" };
     }
-    const receiptResp = await fetch(env.ELYSIUM_RPC, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "eth_getTransactionReceipt",
-        params: [txHash],
-      }),
-    });
-    if (!receiptResp.ok) {
-      return { ok: false, error: "failed to verify Elysium receipt" };
-    }
-    const receiptJson = (await receiptResp.json()) as {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 6000);
+    let receiptJson: {
       result?: {
         status?: string;
         from?: string;
         logs?: Array<{ address?: string; topics?: string[]; data?: string }>;
       };
     };
+    try {
+      const receiptResp = await fetch(env.ELYSIUM_RPC, {
+        method: "POST",
+        signal: ac.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "eth_getTransactionReceipt",
+          params: [txHash],
+        }),
+      });
+      if (!receiptResp.ok) {
+        return { ok: false, error: "failed to verify Elysium receipt" };
+      }
+      receiptJson = (await receiptResp.json()) as typeof receiptJson;
+    } catch {
+      return { ok: false, error: "upstream Elysium verification request failed" };
+    } finally {
+      clearTimeout(timer);
+    }
     const r = receiptJson.result;
     if (!r || r.status !== "0x1" || !Array.isArray(r.logs)) {
       return { ok: false, error: "Elysium transaction not confirmed" };
@@ -3167,7 +3204,7 @@ async function verifyAndSettlePayment(
   }
 
   if (scheme === "exact" && network === SOLANA_MAINNET_CAIP2) {
-    const txSig = String(p.signature ?? "").trim();
+    const txSig = safeScalarStr(p.signature).trim();
     if (!txSig || txSig.length < 64) {
       return { ok: false, error: "provide confirmed Solana tx signature in payload.signature" };
     }
@@ -3180,20 +3217,9 @@ async function verifyAndSettlePayment(
     if (payTo && payTo !== env.TREASURY_SOL) {
       return { ok: false, error: "payTo mismatch" };
     }
-    const txResp = await fetch(env.HELIUS_RPC_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getTransaction",
-        params: [txSig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }],
-      }),
-    });
-    if (!txResp.ok) {
-      return { ok: false, error: "upstream verification request failed" };
-    }
-    const txData = (await txResp.json()) as {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 6000);
+    let txData: {
       result?: {
         meta?: {
           err?: unknown;
@@ -3205,6 +3231,27 @@ async function verifyAndSettlePayment(
         transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
       };
     };
+    try {
+      const txResp = await fetch(env.HELIUS_RPC_URL, {
+        method: "POST",
+        signal: ac.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getTransaction",
+          params: [txSig, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }],
+        }),
+      });
+      if (!txResp.ok) {
+        return { ok: false, error: "upstream verification request failed" };
+      }
+      txData = (await txResp.json()) as typeof txData;
+    } catch {
+      return { ok: false, error: "upstream Solana verification request failed" };
+    } finally {
+      clearTimeout(timer);
+    }
     const meta = txData.result?.meta;
     if (!meta || meta.err !== null) {
       return { ok: false, error: "Solana transaction not confirmed or failed" };
@@ -3783,11 +3830,26 @@ export async function handleRpcPost(
       extractApiKey(request, url)
   );
 
+  const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024;
+  const contentLenHdr = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLenHdr) && contentLenHdr > MAX_RPC_BODY_BYTES) {
+    return Response.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request body exceeds 4 MiB limit" } },
+      { status: 413, headers: { "access-control-allow-origin": "*" } }
+    );
+  }
+
   let rawBody: string;
   let parsed: unknown;
   let wasSynthesizedEmptyProbe = false;
   try {
     rawBody = await request.text();
+    if (rawBody.length > MAX_RPC_BODY_BYTES) {
+      return Response.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request body exceeds 4 MiB limit" } },
+        { status: 413, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
     if (!rawBody.trim() && !hasAnyPaymentOrAuth) {
       // Unauthenticated empty probe (e.g. x402scan / Bazaar crawler): return standard HTTP 402 challenge instead of 400
       wasSynthesizedEmptyProbe = true;
@@ -3843,6 +3905,12 @@ export async function handleRpcPost(
   }
 
   for (const r of reqs) {
+    if (typeof r.method !== "string" || r.method.length === 0 || r.method.length > 64 || !/^[\x20-\x7e]+$/.test(r.method)) {
+      return Response.json(
+        { jsonrpc: "2.0", id: r.id ?? null, error: { code: -32600, message: "Invalid JSON-RPC method name" } },
+        { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
     const { validationError } = extractWorkUnits(r);
     if (validationError) {
       return Response.json(
@@ -3903,14 +3971,17 @@ export async function handleRpcPost(
         JSON.stringify({
           jsonrpc: "2.0",
           id: firstId,
-          result: EVM_CHAIN_IDS_HEX[chainSlug] ?? "0x1",
+          result: Object.prototype.hasOwnProperty.call(EVM_CHAIN_IDS_HEX, chainSlug)
+            ? EVM_CHAIN_IDS_HEX[chainSlug]
+            : "0x1",
         }),
         { status: 200, headers: freeHeaders }
       );
     }
   }
 
-  const methodsSummary = Array.from(new Set(reqs.map((r) => r.method))).sort().join(",");
+  const rawMethodsSummary = Array.from(new Set(reqs.map((r) => r.method))).sort().join(",");
+  const methodsSummary = rawMethodsSummary.length > 96 ? `${rawMethodsSummary.slice(0, 93)}...` : rawMethodsSummary;
   const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
 
   // Check cache eligibility for single read-only request
