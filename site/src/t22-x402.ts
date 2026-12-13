@@ -12,6 +12,54 @@ import { selectSolanaReadCandidates } from "./x402";
 export const X402_SETTLEMENT_PROGRAM_ID = "HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V";
 export const CANONICAL_WRAP_PROGRAM_ID = "Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K";
 export const HOLO_ESCROW_PROGRAM_ID = "4GMGc9aorW8GAWhAY3GrskuEX5PWnxwka9XGvYvz8Fvj";
+export const EVM_ATOMIC_SETTLE_BASE = "0x4dc94ded81d22ff52ab229115fd44ca9648263b1";
+
+export const ONCHAIN_EVM_WAVE2_REGISTRY = {
+  schema: "holosol.deployed.evm.waves.v1",
+  totalNewWave2Contracts: 16,
+  totalVerifiedLiveContracts: 20,
+  evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
+  chains: {
+    base: {
+      caip2: "eip155:8453",
+      rpc: "https://holosol.xyz/evm/base",
+      contracts: {
+        AtomicSettle: EVM_ATOMIC_SETTLE_BASE,
+        FourERC20: "0x338e5532185e2b2429b603f435120ab537facd59",
+        GameTheoryToken: "0x0e3bb43aa09972fca2d18cb768d84814fb46294f",
+        PairOracle: "0xedb491ff85fa4342909109df3a0bd18a5cc39733",
+        DlpVault: "0xec06b7b0c1b543efda721fb9a4453693d9121302",
+      },
+    },
+    elysium: {
+      caip2: "eip155:99901",
+      rpc: "https://holosol.xyz/evm/elysium",
+      contracts: {
+        ElysiumSpillman: "0x0bb924396a717843e3ae28c546b55f35d69b9688",
+        UndyingMemeWrap: "0x1b58a30fc947de0a0012f08afdd8c9c8f6bee320",
+        CascadeArbFloorRouter: "0xbc0203d4280e773dd7e8a2212fc1ae83e77edf11",
+        AppreciatingLSTLaunch: "0x3e79b95e12861b7572e186210fd94617b8f0563e",
+        FloorRatchetHook: "0x36b33840903f7a0c1969d1df8677b76435e7b7c6",
+        KingmakerAntiSniperFloor: "0x321c560c2f349eff85bc5aa534019b64cdaf20c0",
+        ElysiumHTLC: "0xe1f04b52009783301c6a42b986fce299d3b07047",
+        SwapAndLockHTLC: "0xca2d6a93af0b6d428ab4ea1034cabebf037c8748",
+        P4IReceiptsPayrollClaimer: "0x54619cca0a11d9726bddcd576eb95d27cb4413b1",
+        QwenFunnelTreasuryRouter: "0x9316e861af6dcb1b0650949c62dd178b3ce64bf9",
+        ModelShortCanaryBond: "0x8673d04f9f792a5f2a76f95a4e73aea183df6be0",
+      },
+    },
+    robinhood: {
+      caip2: "eip155:4663",
+      rpc: "https://holosol.xyz/evm/robinhood",
+      contracts: {
+        AggregatorSiteFeeBuyBurn: "0x5dd9b79f14930a292b1cb410ba5539126a771910",
+        AggregatorGachaFeeHelper: "0x266aef7447d98fb105e77b33ad34297e316e76be",
+        AggregatorNftFeeAdapter: "0xF5Ea38f20a84C5BF2F3643E691F2A3368b474e59",
+        AggregatorPawnFeeAdapter: "0x8a7d22c6a80232412f050fbf4f9d169110b8ebc6",
+      },
+    },
+  },
+} as const;
 
 export const ONCHAIN_SBFV3_REGISTRY = {
   network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",

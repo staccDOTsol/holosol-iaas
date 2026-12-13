@@ -1,6 +1,8 @@
 import type { DynamicPricingSnapshot } from "./pricing";
 import {
   CANONICAL_WRAP_PROGRAM_ID,
+  EVM_ATOMIC_SETTLE_BASE,
+  ONCHAIN_EVM_WAVE2_REGISTRY,
   ONCHAIN_SBFV3_REGISTRY,
   X402_SETTLEMENT_PROGRAM_ID,
 } from "./t22-x402";
@@ -201,7 +203,9 @@ export interface ArenaSnapshot {
   t22VerifyEndpoint: string;
   x402SettlementProgram: string;
   canonicalWrapProgram: string;
+  evmAtomicSettleBase: string;
   onchainRegistry: typeof ONCHAIN_SBFV3_REGISTRY;
+  evmWave2Registry: typeof ONCHAIN_EVM_WAVE2_REGISTRY;
   origins: ArenaOriginStatus[];
   playableGames: ArenaGameEntry[];
   readOnlyOrPausedGames: ArenaGameEntry[];
@@ -275,6 +279,8 @@ export interface DynamicWaresPayload {
     treasuryAta: string;
     x402SettlementProgram: string;
     canonicalWrapProgram: string;
+    evmAtomicSettleBase: string;
+    evmWave2Contracts: number;
   };
   topEvHeader: string;
 }
@@ -1035,7 +1041,9 @@ export async function fetchArenaSnapshot(
     t22VerifyEndpoint: "https://holosol.xyz/api/x402/t22/{mint}",
     x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
     canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+    evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
     onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
+    evmWave2Registry: ONCHAIN_EVM_WAVE2_REGISTRY,
     origins,
     playableGames,
     readOnlyOrPausedGames,
@@ -1241,31 +1249,36 @@ export function buildDynamicWaresPayload(
       treasuryAta: TREASURY_USDC_ATA,
       x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
       canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+      evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
+      evmWave2Contracts: ONCHAIN_EVM_WAVE2_REGISTRY.totalNewWave2Contracts,
     },
     topEvHeader,
   };
 
-  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561) while preserving >= 3 diverse activeGames when possible
-  while (JSON.stringify(payload).length > 3480 && payload.topLiveGames.length > 2) {
+  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561/#743) while preserving >= 2 diverse activeGames when possible
+  while (JSON.stringify(payload).length > 3440 && payload.topLiveGames.length > 2) {
     payload.topLiveGames.pop();
   }
-  while (JSON.stringify(payload).length > 3480 && payload.combos.length > 2) {
+  while (JSON.stringify(payload).length > 3440 && payload.combos.length > 2) {
     payload.combos.pop();
   }
-  while (JSON.stringify(payload).length > 3480 && payload.activeGames.length > 3) {
+  while (JSON.stringify(payload).length > 3440 && payload.activeGames.length > 3) {
     payload.activeGames.pop();
   }
-  while (JSON.stringify(payload).length > 3480 && payload.topLiveGames.length > 1) {
+  while (JSON.stringify(payload).length > 3440 && payload.topLiveGames.length > 1) {
     payload.topLiveGames.pop();
   }
-  while (JSON.stringify(payload).length > 3480 && payload.activeGames.length > 2) {
+  while (JSON.stringify(payload).length > 3440 && payload.activeGames.length > 2) {
     payload.activeGames.pop();
   }
-  while (JSON.stringify(payload).length > 3480 && payload.combos.length > 1) {
+  while (JSON.stringify(payload).length > 3440 && payload.combos.length > 1) {
     payload.combos.pop();
   }
-  while (JSON.stringify(payload).length > 3480 && payload.topLiveGames.length > 0) {
+  while (JSON.stringify(payload).length > 3440 && payload.topLiveGames.length > 0) {
     payload.topLiveGames.pop();
+  }
+  while (JSON.stringify(payload).length > 3500 && payload.activeGames.length > 1) {
+    payload.activeGames.pop();
   }
   return payload;
 }
@@ -1323,6 +1336,8 @@ export function buildFallbackWaresPayload(
       treasuryAta: TREASURY_USDC_ATA,
       x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
       canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+      evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
+      evmWave2Contracts: ONCHAIN_EVM_WAVE2_REGISTRY.totalNewWave2Contracts,
     },
     topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k;holosol:snapshots=live`),
   };

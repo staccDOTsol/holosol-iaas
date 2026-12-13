@@ -42,6 +42,8 @@ import {
 } from "./facilitators";
 import {
   CANONICAL_WRAP_PROGRAM_ID,
+  EVM_ATOMIC_SETTLE_BASE,
+  ONCHAIN_EVM_WAVE2_REGISTRY,
   ONCHAIN_SBFV3_REGISTRY,
   X402_SETTLEMENT_PROGRAM_ID,
   readX402T22Mint,
@@ -1465,7 +1467,9 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     t22VerifyEndpoint: `${edgeOrigin}/api/x402/t22/{mint}`,
     x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
     canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+    evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
     onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
+    evmWave2Registry: ONCHAIN_EVM_WAVE2_REGISTRY,
     discovery: {
       agentCard: `${edgeOrigin}/.well-known/agent-card.json`,
       agentJson: `${edgeOrigin}/.well-known/agent.json`,

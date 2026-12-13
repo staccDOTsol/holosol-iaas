@@ -3191,11 +3191,22 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     const jWk = (await rWk.json()) as {
       x402SettlementProgram: string;
       canonicalWrapProgram: string;
+      evmAtomicSettleBase: string;
       t22VerifyEndpoint: string;
       onchainRegistry: { holoEscrowProgram: string; programs: Record<string, string> };
+      evmWave2Registry: {
+        totalNewWave2Contracts: number;
+        totalVerifiedLiveContracts: number;
+        chains: {
+          base: { contracts: Record<string, string> };
+          elysium: { contracts: Record<string, string> };
+          robinhood: { contracts: Record<string, string> };
+        };
+      };
     };
     expect(jWk.x402SettlementProgram).toBe("HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V");
     expect(jWk.canonicalWrapProgram).toBe("Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K");
+    expect(jWk.evmAtomicSettleBase).toBe("0x4dc94ded81d22ff52ab229115fd44ca9648263b1");
     expect(jWk.t22VerifyEndpoint).toBe("https://holosol.xyz/api/x402/t22/{mint}");
     expect(jWk.onchainRegistry.holoEscrowProgram).toBe("4GMGc9aorW8GAWhAY3GrskuEX5PWnxwka9XGvYvz8Fvj");
     expect(jWk.onchainRegistry.programs.blenderVenue).toBe("34xEGh8xQdeovFrvP4owSYFsSFWRXyPbfeRe23qHWsbT");
@@ -3203,6 +3214,13 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     expect(jWk.onchainRegistry.programs.kashLongtail).toBe("826BVFL3MTKJgc81BbLhdQYBYYgDRzTBXJCTnoBpUX4H");
     expect(jWk.onchainRegistry.programs.maxtierSolana).toBe("FKmWqyTjigXye2escSanximyM8N6pm4SPdQCeNi6n9EH");
     expect(Object.keys(jWk.onchainRegistry.programs).length).toBe(22);
+    expect(jWk.evmWave2Registry.totalNewWave2Contracts).toBe(16);
+    expect(jWk.evmWave2Registry.totalVerifiedLiveContracts).toBe(20);
+    expect(Object.keys(jWk.evmWave2Registry.chains.base.contracts).length).toBe(5);
+    expect(Object.keys(jWk.evmWave2Registry.chains.elysium.contracts).length).toBe(11);
+    expect(Object.keys(jWk.evmWave2Registry.chains.robinhood.contracts).length).toBe(4);
+    expect(jWk.evmWave2Registry.chains.base.contracts.DlpVault).toBe("0xec06b7b0c1b543efda721fb9a4453693d9121302");
+    expect(jWk.evmWave2Registry.chains.elysium.contracts.ElysiumSpillman).toBe("0x0bb924396a717843e3ae28c546b55f35d69b9688");
 
     // 2. Build a wire-exact synthetic Token-2022 mint with inline TokenMetadata TLV (type 19) containing x402:v=2
     const enc = new TextEncoder();
