@@ -47,6 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/staccDOTsol/holosol-iaas/main/scrip
 ## Live Verification: Holosol Pulse & HX402
 
 - **Live Telemetry & Honest PMF**: [`https://holosol.xyz/pulse`](https://holosol.xyz/pulse) (JSON snapshot: `GET https://holosol.xyz/pulse/api/snapshot`, SSE stream: `https://holosol.xyz/pulse/sse`)
+- **Reproducible Speed, Slot-Lead & 100x+ Auto-Chunking Benchmarks**: [`BENCHMARKS.md`](./BENCHMARKS.md) (`10,000`-key `getMultipleAccounts` in `1,586.7 ms` single call, `500,000`-block Base `eth_getLogs` in `2,457.1 ms` returning `358` logs, `50.15 ms` p50 Solana `chi-1`, `+0.20` slot lead vs `api.mainnet-beta.solana.com`; raw JSON receipts and zero-dep runner in [`benchmarks/`](./benchmarks/))
 - **HX402 On-Chain x402 v2 Verification (Token-2022 Genesis Mint)**:
   - Mint: `CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D`
   - Settlement program (`sBPFv3`): `HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V`
