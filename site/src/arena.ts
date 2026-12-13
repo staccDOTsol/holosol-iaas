@@ -1193,6 +1193,12 @@ export function buildDynamicWaresPayload(
   while (JSON.stringify(payload).length > 3480 && payload.activeGames.length > 2) {
     payload.activeGames.pop();
   }
+  while (JSON.stringify(payload).length > 3480 && payload.combos.length > 1) {
+    payload.combos.pop();
+  }
+  while (JSON.stringify(payload).length > 3480 && payload.topLiveGames.length > 0) {
+    payload.topLiveGames.pop();
+  }
   return payload;
 }
 
