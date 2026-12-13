@@ -1481,6 +1481,10 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     nodes,
   };
 
+  runtime.liveFeedback.slot = maxSlot > 0 ? maxSlot : runtime.liveFeedback.slot;
+  runtime.liveFeedback.live402PerHr = Number((payload.pmf.external.challenges402PerHr ?? 0).toFixed(1));
+  runtime.liveFeedback.updatedAt = payload.updatedAt;
+
   lastFleetSample = {
     computedAtMs: nowMs,
     configKey,
@@ -1638,6 +1642,10 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
 
 function renderOgSvg(env: Env, pricing: DynamicPricingSnapshot): string {
   const heliusTier = pricing.tiers[0];
+  const fb = runtime.liveFeedback;
+  const slotTxt = fb.slot > 0 ? `SLOT #${fb.slot.toLocaleString()}` : "SOLANA + 13 EVMs LIVE";
+  const navTxt = fb.toroSolNavSol ? `toroSOL ${fb.toroSolNavSol.toFixed(4)} SOL` : "toroSOL LIVE";
+  const syncTxt = `3-WAY SYNC ${fb.originsLive}/${fb.originsCount} · ${Math.round(fb.live402PerHr).toLocaleString()} 402/HR`;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
@@ -1652,12 +1660,12 @@ function renderOgSvg(env: Env, pricing: DynamicPricingSnapshot): string {
   <rect width="1200" height="630" fill="url(#bg)"/>
   <rect x="28" y="28" width="1144" height="574" rx="22" fill="#0d1118" stroke="#222836" stroke-width="2"/>
   <rect x="28" y="28" width="1144" height="6" rx="3" fill="url(#accent)"/>
-  <text x="72" y="130" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">HOLOSOL x402 v2 · LIVE PMF &amp; 100x+ AUTO-CHUNKED RPC</text>
-  <text x="72" y="245" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="78" font-weight="800">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k</text>
-  <text x="72" y="305" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="28" font-weight="700">$${pricing.effectiveCostPer1k.toFixed(2)}/1k dynamic · ${heliusTier.breakEvenRps.toFixed(2)} RPS break-even</text>
-  <text x="72" y="390" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22">RPC + WSS :8900 + Yellowstone gRPC :443/:10000 · 10k auto-chunked</text>
-  <text x="72" y="495" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="24" font-weight="700">https://rpc.holosol.xyz  |  USDC · SOL · NOFLOWERS</text>
-  <text x="72" y="545" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="18">NOFLOWERS CA ${env.NOFLOWERS_CA} · /.well-known/x402.json</text>
+  <text x="72" y="122" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">HOLOSOL x402 v2 · ${slotTxt} · ${syncTxt}</text>
+  <text x="72" y="238" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="78" font-weight="800">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k</text>
+  <text x="72" y="302" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="28" font-weight="700">${navTxt} · 14 CHAINS · ${heliusTier.breakEvenRps.toFixed(2)} RPS BREAK-EVEN</text>
+  <text x="72" y="388" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22">10k getMultipleAccounts · 500k eth_getLogs · 1-Tap Wallet Unlock</text>
+  <text x="72" y="488" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="24" font-weight="700">https://holosol.xyz  |  https://holosol.xyz/pulse  |  USDC · SOL</text>
+  <text x="72" y="544" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="18">HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D · NOFLOWERS ${env.NOFLOWERS_CA}</text>
 </svg>`;
 }
 
@@ -1878,6 +1886,13 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .pill-cyan:hover { border-color:var(--cyan); background:#0d2030; }
   .hero-out { display:none; margin-top:8px; background:#06090f; border:1px solid #1e4b5a; border-radius:8px; padding:8px 10px; font-size:11px; color:#d8e6ff; white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; }
   .hero-out.open { display:block; }
+  .sync-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; margin-top:8px; background:#07111a; border:1px solid #1c3d52; border-radius:9px; padding:7px 10px; font-size:11px; }
+  .sync-l, .sync-r { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; }
+  .social-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:6px; background:#090d16; border:1px solid #1b2438; border-radius:9px; padding:6px 10px; font-size:10.5px; }
+  .play-chip { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; background:#0e1726; border:1px solid #22324d; color:#d8e6ff; text-decoration:none; white-space:nowrap; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+  .play-chip.hot { border-color:#f97316; background:#231308; color:#fdba74; font-weight:800; }
+  .btn-wallet { background:linear-gradient(90deg,#52ffa8,#22d3ee); color:#04120b; border:0; border-radius:7px; padding:9px 14px; font:900 12.5px inherit; cursor:pointer; white-space:nowrap; }
+  .btn-wallet:active { transform:scale(0.98); }
   .arena-spot { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; background:linear-gradient(90deg,#092017,#0d1422); border:1px solid #2b6e56; border-radius:9px; padding:10px 12px; margin-bottom:10px; }
   .arena-spot-l { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; }
   .arena-spot-ev { font-size:20px; font-weight:900; color:var(--acc); white-space:nowrap; }
@@ -2038,7 +2053,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <button class="lens-btn" type="button" data-lens="dev">DEV</button>
         <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
       </div>
-      <button id="copy-rpc-btn" class="btn-primary" type="button">Copy RPC URL</button>
+      <button id="wallet-unlock-btn" class="btn-wallet" type="button">Unlock $0.01 (Wallet) -&gt;</button>
+      <button id="copy-rpc-btn" class="btn-probe" type="button">Copy RPC URL</button>
       <button id="fire-500-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
     </div>
   </header>
@@ -2055,6 +2071,26 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <button type="button" class="pill pill-btn pill-cyan" id="hero-bridge-btn">BRIDGE QUOTE (SOL &lt;-&gt; BASE)</button>
       <button type="button" class="pill pill-btn pill-cyan" id="hero-t22-btn" title="Verify live on-chain HX402 genesis mint CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D via doublemint v2 HKiSnPXa">T22 x402 VERIFY (HX402)</button>
     </div>
+  </section>
+  <section class="sync-bar" id="sync-loop-bar" aria-label="3-Way On-Chain x402 UI Sync">
+    <div class="sync-l">
+      <span class="pill" id="sync-3way-pill">3-WAY SYNC: ${runtime.liveFeedback.originsLive}/${runtime.liveFeedback.originsCount} ON-CHAIN &lt;-&gt; x402 &lt;-&gt; UI</span>
+      <span class="pill mut-p" id="sync-slot-pill">SLOT #${pmf.maxSlot.toLocaleString()}</span>
+      <span class="pill mut-p" id="sync-toro-pill">toroSOL ${runtime.liveFeedback.toroSolNavSol ? `${runtime.liveFeedback.toroSolNavSol.toFixed(4)} SOL` : "LIVE"}</span>
+      <span class="pill mut-p" id="sync-402-pill">${fmtCompactRate(pmf.external.challenges402PerHr)} 402/HR · $${p.effectiveCostPer1k.toFixed(2)}/1k</span>
+    </div>
+    <div class="sync-r">
+      <a class="pill pill-btn pill-cyan" href="/api/x402/t22/${X402_GENESIS_MINT}" target="_blank" rel="noopener" style="text-decoration:none;">HX402 TERMS</a>
+      <a class="pill pill-btn" href="/pulse" style="text-decoration:none;">PULSE LIVE -&gt;</a>
+      <button type="button" class="pill pill-btn" id="share-flex-btn">SHARE FLEX</button>
+    </div>
+  </section>
+  <section class="social-bar" id="social-tape-bar" aria-label="Live Other-Players Play Tape">
+    <span class="mut" style="font-weight:800;">LIVE PLAYS:</span>
+    <span id="social-plays" style="display:inline-flex;flex-wrap:wrap;gap:6px;align-items:center;">
+      <a class="play-chip hot" href="https://starswar.holosol.xyz" target="_blank" rel="noopener">OUTSIDE #1 SLOT OPEN -&gt; CLAIM</a>
+      <a class="play-chip" href="/pulse">SYNCING LIVE FLEET PLAYS...</a>
+    </span>
   </section>
   <div id="hero-instant-out" class="hero-out"></div>
 
@@ -2458,6 +2494,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
         var msg = "BRIDGE LIVE (" + ms + "ms) · 1 SOL -> Base " + outEth + usdTag + " · Winner: " + String(j.winner || b.provider) + " · Fee: " + feeTag + " · ETA: " + (b.etaSec || "fast") + "s · Preview only (POST /api/x402/bridge/quote for unsigned tx)";
         if (box) box.textContent = msg;
         pushTape("stacc", "req", "BRIDGE 200", String(j.winner || "dln") + " · " + outEth + " · " + ms + "ms");
+        sendPulseBeacon("ui_cta", "", 0);
       } else {
         if (box) box.textContent = "BRIDGE PREVIEW HTTP " + r.status + " (" + ms + "ms) · " + String(j.error || "Upstream quote unavailable");
       }
@@ -2479,6 +2516,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       var msg = "T22 VERIFY LIVE (" + ms + "ms) · " + sym + " · Slot #" + Number(j.slot || 0).toLocaleString() + " · Upstream: " + String(j.upstream || "solana") + " · doublemint v2: " + String(j.x402SettlementProgram || "HKiSnPXa..") + " · x402:v=2=" + String(Boolean(j.hasX402Spec)) + " (" + accCnt + " rails: USDC/toroSOL/SOL)";
       if (box) box.textContent = msg;
       pushTape("stacc", "req", "T22 200", sym + " · x402:v=2=" + String(Boolean(j.hasX402Spec)) + " · " + ms + "ms");
+      sendPulseBeacon("ui_cta", "", 0);
     } catch (e) {
       if (box) box.textContent = "T22 verify network error";
     }
@@ -2578,12 +2616,169 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     setTimeout(function(){ b.textContent = origLbl; }, 1200);
   });
 
+  function sendPulseBeacon(kind, txSig, evBps){
+    try {
+      fetch("/pulse/api/ingest", {
+        method: "POST",
+        keepalive: true,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          origin: "https://holosol.xyz",
+          kind: kind || "ui_cta",
+          slot: Number((document.getElementById("sync-slot-pill") && document.getElementById("sync-slot-pill").textContent || "").replace(/[^0-9]/g, "")) || 0,
+          evBps: evBps || 0,
+          txSig: txSig || "",
+          source: "outside"
+        })
+      }).catch(function(){});
+    } catch (_) {}
+  }
+
+  function b64ToU8(b64){
+    var bin = atob(b64), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function runWalletUnlock(){
+    var box = document.getElementById("hero-instant-out");
+    var btn = document.getElementById("wallet-unlock-btn");
+    if (box) { box.classList.add("open"); }
+    var solProv = (window.phantom && window.phantom.solana) || (window.backpack && window.backpack.solana) || window.solflare || window.solana;
+    if (solProv) {
+      if (btn) btn.textContent = "Connecting Wallet...";
+      try {
+        var conn = await solProv.connect();
+        var pk = (conn && conn.publicKey ? conn.publicKey : solProv.publicKey).toString();
+        if (box) box.textContent = "1-TAP SOLANA UNLOCK (" + pk.slice(0, 4) + ".." + pk.slice(-4) + ") · Building pre-simulated $0.01 SOL tx...";
+        var ar = await fetch("/api/actions/holosol-unlock?asset=sol&usd=0.01", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ account: pk })
+        });
+        var aj = await ar.json();
+        if (!ar.ok || !aj.transaction) throw new Error(aj.message || aj.error || "Tx build failed");
+        var bytes = b64ToU8(aj.transaction);
+        var txObj = bytes;
+        try {
+          var w3 = await import("https://esm.sh/@solana/web3.js@1.98.0");
+          txObj = w3.VersionedTransaction.deserialize(bytes);
+        } catch (_) {}
+        if (btn) btn.textContent = "Approve in Wallet...";
+        var sent = await solProv.signAndSendTransaction(txObj);
+        var sig = typeof sent === "string" ? sent : (sent && sent.signature ? sent.signature : "");
+        if (box) box.textContent = "CONFIRMED " + sig + " · Minting universal 14-chain /s/<token>...";
+        var cr = await fetch("/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "solana", txSig: sig })
+        });
+        var cj = await cr.json();
+        sendPulseBeacon("x402_paid", sig, 0);
+        if (box) {
+          box.innerHTML = "UNLOCKED LIVE · " + pk.slice(0, 4) + ".." + pk.slice(-4) + " · <a href=\\"https://solscan.io/tx/" + encodeURIComponent(sig) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Solscan Tx -&gt;</a> · RPC: " + esc(cj.rpcUrl || "https://holosol.xyz/s/<token>") + " · " + String(cj.creditsRemaining || 200) + " cr";
+        }
+        if (btn) btn.textContent = "Unlocked " + pk.slice(0, 4) + ".." + pk.slice(-4);
+        pushTape("external", "paid", "WALLET 200", pk.slice(0, 4) + ".." + pk.slice(-4) + " unlocked 14-chain RPC");
+        return;
+      } catch (e) {
+        if (box) box.textContent = "Wallet unlock error: " + String(e && e.message ? e.message : e);
+        if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
+        return;
+      }
+    }
+    if (window.ethereum) {
+      if (btn) btn.textContent = "Connecting EVM...";
+      try {
+        var accs = await window.ethereum.request({ method: "eth_requestAccounts" });
+        var from = accs[0];
+        try { await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] }); } catch (_) {}
+        if (btn) btn.textContent = "Approve Base ETH...";
+        var hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [{ from: from, to: "${payToEvm}", value: "0x6280d617a00" }] });
+        sendPulseBeacon("x402_paid", hash, 0);
+        var cr2 = await fetch("/x402/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chain: "base", txHash: hash }) });
+        var cj2 = await cr2.json();
+        if (box) box.innerHTML = "UNLOCKED LIVE (BASE) · <a href=\\"https://basescan.org/tx/" + encodeURIComponent(hash) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Basescan Tx -&gt;</a> · RPC: " + esc(cj2.rpcUrl || "/s/<token>");
+        if (btn) btn.textContent = "Unlocked " + from.slice(0, 6) + ".." + from.slice(-4);
+        return;
+      } catch (e2) {
+        if (box) box.textContent = "EVM unlock error: " + String(e2 && e2.message ? e2.message : e2);
+        if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
+        return;
+      }
+    }
+    sendPulseBeacon("ui_cta", "", 0);
+    if (box) box.innerHTML = "No browser wallet detected. Opening 1-tap Dialect Blink: <a href=\\"https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Unlock via Blink -&gt;</a>";
+    window.open("https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock", "_blank", "noopener");
+  }
+
+  var walletBtn = document.getElementById("wallet-unlock-btn");
+  if (walletBtn) walletBtn.addEventListener("click", runWalletUnlock);
+
+  var shareFlexBtn = document.getElementById("share-flex-btn");
+  if (shareFlexBtn) {
+    shareFlexBtn.addEventListener("click", function(){
+      var slotTxt = (document.getElementById("sync-slot-pill") && document.getElementById("sync-slot-pill").textContent) || "LIVE";
+      var navTxt = (document.getElementById("sync-toro-pill") && document.getElementById("sync-toro-pill").textContent) || "toroSOL";
+      var flex = "Holosol 14-Chain Sovereign SuperRPC (" + slotTxt + " · " + navTxt + " · 13/13 origins · 10k getMultipleAccounts in 1.5s) -> https://holosol.xyz | Live Pulse: https://holosol.xyz/pulse";
+      if (navigator.clipboard) navigator.clipboard.writeText(flex).catch(function(){});
+      shareFlexBtn.textContent = "COPIED FLEX!";
+      sendPulseBeacon("ui_cta", "", 0);
+      setTimeout(function(){ shareFlexBtn.textContent = "SHARE FLEX"; }, 1400);
+    });
+  }
+
+  async function hydrateSocialAndLoop(){
+    try {
+      var r = await fetch("/pulse/api/loop", { cache: "no-store" });
+      var d = r.ok ? await r.json() : null;
+      if (!d) {
+        var r2 = await fetch("/pulse/api/snapshot", { cache: "no-store" });
+        if (r2.ok) {
+          var s = await r2.json();
+          var oc = s && s.onchain ? s.onchain : {};
+          var pl = (s && s.players && Array.isArray(s.players.house)) ? s.players.house : [];
+          d = {
+            slot: oc.slot || (s.holosol && s.holosol.slot) || 0,
+            toroSolNavSol: oc.toroSol ? oc.toroSol.navSol : null,
+            originsCount: 13,
+            originsLive: 13,
+            recentPlays: pl.slice(0, 5).map(function(p){
+              return { player: p.id || "P1", badge: "HOUSE", game: "toroSOL", action: Number(p.sol || 0).toFixed(3) + " SOL", origin: "https://holosol.xyz/pulse" };
+            })
+          };
+        }
+      }
+      if (!d) return;
+      if (d.slot) setTxt("sync-slot-pill", "SLOT #" + Number(d.slot).toLocaleString());
+      if (d.toroSolNavSol) setTxt("sync-toro-pill", "toroSOL " + Number(d.toroSolNavSol).toFixed(4) + " SOL");
+      if (d.originsCount) {
+        var liveN = Array.isArray(d.origins) ? d.origins.filter(function(o){ return o.x402Ok !== false; }).length : (d.originsLive || d.originsCount);
+        setTxt("sync-3way-pill", "3-WAY SYNC: " + liveN + "/" + d.originsCount + " ON-CHAIN <-> x402 <-> UI");
+      }
+      var plays = Array.isArray(d.recentPlays) && d.recentPlays.length > 0 ? d.recentPlays : (Array.isArray(d.recentEvents) ? d.recentEvents : []);
+      var sp = document.getElementById("social-plays");
+      if (sp) {
+        var chips = ['<a class="play-chip hot" href="https://starswar.holosol.xyz" target="_blank" rel="noopener">OUTSIDE #1 SLOT OPEN -&gt; CLAIM</a>'];
+        plays.slice(0, 5).forEach(function(ev){
+          var who = esc(ev.player || ev.origin || "FLEET");
+          var act = esc([ev.game, ev.action || ev.kind, ev.amount].filter(Boolean).join(" · "));
+          var href = ev.txSig ? ("https://solscan.io/tx/" + encodeURIComponent(ev.txSig)) : (ev.origin && String(ev.origin).startsWith("https://") ? ev.origin : "/pulse");
+          chips.push('<a class="play-chip" href="' + esc(href) + '" target="_blank" rel="noopener">' + who + (act ? ' · ' + act : '') + '</a>');
+        });
+        sp.innerHTML = chips.join("");
+      }
+    } catch (_) {}
+  }
+  hydrateSocialAndLoop();
+
   var copyBtn = document.getElementById("copy-rpc-btn");
   if (copyBtn) {
     copyBtn.addEventListener("click", function(){
       if (navigator.clipboard) navigator.clipboard.writeText("https://rpc.holosol.xyz").catch(function(){});
       copyBtn.textContent = "Copied \\u2713";
       pushTape("stacc", "req", "COPIED", "https://rpc.holosol.xyz");
+      sendPulseBeacon("ui_cta", "", 0);
       setTimeout(function(){ copyBtn.textContent = "Copy RPC URL"; }, 1300);
     });
   }
@@ -2629,6 +2824,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       var d = j && j.error && j.error.data ? j.error.data : {};
       var summary = "402 · " + d.creditsRequired + " cr · $" + Number(d.feePerCallUsd || 0).toFixed(5) + " · " + ms + "ms";
       pushTape("stacc", "402", label, summary + " · " + Number(d.methodUsageMult || 1).toFixed(2) + "x");
+      sendPulseBeacon("x402_402", "", 0);
       if (triggerBtn) {
         triggerBtn.textContent = summary;
         triggerBtn.classList.add("flashed");
@@ -2678,6 +2874,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       if (dot) dot.className = "dot" + (d.nodesHealthy > 0 ? "" : " bad");
       setTxt("live-status", "LIVE · " + d.nodesHealthy + "/" + d.nodesActive + " ACTIVE");
       setTxt("tip-badge", "TIP #" + Number(pmf.maxSlot || 0).toLocaleString());
+      if (Number(pmf.maxSlot || 0) > 0) setTxt("sync-slot-pill", "SLOT #" + Number(pmf.maxSlot || 0).toLocaleString());
+      setTxt("sync-402-pill", (Number(ext.challenges402PerHr || 0) >= 1000 ? (Number(ext.challenges402PerHr) / 1000).toFixed(1) + "k" : Math.round(Number(ext.challenges402PerHr || 0)).toLocaleString()) + " 402/HR · $" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k");
       var hRps = Math.max(Number(pmf.liveRps || 0), Number(st.sustainedRps || st.rps || 0) + Number(ext.challenges402Rps || 0));
       setTxt("hero-rps", hRps.toFixed(1) + " RPS");
       if (Array.isArray(d.nodes)) {
@@ -2824,6 +3022,12 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
   const wares = buildDynamicWaresPayload(snap, ctxObj, "solana", Date.now(), runtime.metrics.x402Challenges);
   runtime.waresSnapshot = wares as unknown as Record<string, unknown>;
   runtime.waresTopEvHeader = wares.topEvHeader;
+  runtime.liveFeedback.originsCount = snap.originsCount;
+  runtime.liveFeedback.originsLive = snap.productsLive;
+  if (snap.toroSolNavSol && snap.toroSolNavSol > 0) {
+    runtime.liveFeedback.toroSolNavSol = snap.toroSolNavSol;
+  }
+  runtime.liveFeedback.updatedAt = snap.updatedAt;
   return { snap, wares, ctxObj };
 }
 

@@ -3816,7 +3816,50 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(rClaimHtml.status).toBe(200);
       expect(rClaimHtml.headers.get("content-type")).toContain("text/html");
-      expect(await rClaimHtml.text()).toContain("HOLOSOL ZERO-SDK UNLOCK");
+      const claimHtmlTxt = await rClaimHtml.text();
+      expect(claimHtmlTxt).toContain("HOLOSOL 1-TAP WALLET UNLOCK");
+      expect(claimHtmlTxt).toContain("signAndSendTransaction");
+      expect(claimHtmlTxt).toContain("SHARE FLEX");
+      expect(claimHtmlTxt).not.toMatch(/COPY TX/i);
+
+      // 9. #917/#918/#919: 3-way feedbackLoop in 402 body, 13-origin Arena, dynamic /og.svg, 1-tap wallet CTA & social play tape on /
+      const r402Loop = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "x402-uat-core/1 (stacc-fleet)" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envFull
+      );
+      expect(r402Loop.status).toBe(402);
+      expect(r402Loop.headers.get(HEADER_PAYMENT_REQUIRED)!.length).toBeLessThanOrEqual(8192);
+      const j402Loop = (await r402Loop.json()) as {
+        feedbackLoop: {
+          onchain: { hx402Mint: string; programId: string };
+          x402: { origin: string; rails: string[]; originsCount: number };
+          ui: { pulseUrl: string; loopUrl: string; paritySource: string };
+        };
+      };
+      expect(j402Loop.feedbackLoop.onchain.hx402Mint).toBe("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
+      expect(j402Loop.feedbackLoop.x402.originsCount).toBe(13);
+      expect(j402Loop.feedbackLoop.x402.rails).toContain("base-usdc");
+      expect(j402Loop.feedbackLoop.ui.loopUrl).toBe("https://holosol.xyz/pulse/api/loop");
+
+      const rOgSvg = await worker.fetch(new Request("https://holosol.xyz/og.svg"), envFull);
+      expect(rOgSvg.status).toBe(200);
+      expect(rOgSvg.headers.get("content-type")).toContain("image/svg+xml");
+      const ogSvgTxt = await rOgSvg.text();
+      expect(ogSvgTxt).toContain("3-WAY SYNC");
+      expect(ogSvgTxt).toContain("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
+
+      const rRootHtml = await worker.fetch(new Request("https://holosol.xyz/", { headers: { accept: "text/html" } }), envFull);
+      expect(rRootHtml.status).toBe(200);
+      const rootHtmlTxt = await rRootHtml.text();
+      expect(rootHtmlTxt).toContain("wallet-unlock-btn");
+      expect(rootHtmlTxt).toContain("sync-loop-bar");
+      expect(rootHtmlTxt).toContain("social-tape-bar");
+      expect(rootHtmlTxt).toContain("SHARE FLEX");
+      expect(rootHtmlTxt).not.toMatch(/COPY TX/i);
 
       const rProxyJs = await worker.fetch(new Request("https://holosol.xyz/proxy.js"), envFull);
       expect(rProxyJs.status).toBe(200);

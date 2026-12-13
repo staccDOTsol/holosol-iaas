@@ -20,6 +20,9 @@ export interface SiblingOriginConfig {
   product: string;
   name: string;
   origin: string;
+  fetchOrigin?: string;
+  probePath?: string;
+  mirrorOnly?: boolean;
   fallbackOrigin?: string;
   gamesUrl: string;
   mcpUrl: string;
@@ -28,11 +31,30 @@ export interface SiblingOriginConfig {
 
 export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
   {
+    product: "pulse",
+    name: "Holosol Pulse Live 4-Vector SSE Hub",
+    origin: "https://holosol.xyz/pulse",
+    fetchOrigin: "https://holosol-pulse.jarettrsdunn.workers.dev",
+    probePath: "/api/snapshot",
+    gamesUrl: "https://holosol.xyz/pulse/api/snapshot",
+    mcpUrl: "https://holosol.xyz/pulse/mcp",
+    chains: ["solana", "base"],
+  },
+  {
     product: "ftl",
     name: "FTL 37-DEX Solana LP Alpha",
     origin: "https://ftl.holosol.xyz",
     gamesUrl: "https://ftl.holosol.xyz/api/x402/games",
     mcpUrl: "https://ftl.holosol.xyz/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "ftl-lping",
+    name: "FTL Mirror (ftl.lping.fun)",
+    origin: "https://ftl.lping.fun",
+    mirrorOnly: true,
+    gamesUrl: "https://ftl.lping.fun/api/x402/games",
+    mcpUrl: "https://ftl.lping.fun/mcp",
     chains: ["solana"],
   },
   {
@@ -85,12 +107,20 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
   },
   {
     product: "aichat",
-    name: "aichat.fyi / Qwencoin PoW & L402",
+    name: "aichat.fyi Open AI x402 Gateway",
     origin: "https://aichat.fyi",
-    fallbackOrigin: "https://qwencoin-games.jarettrsdunn.workers.dev",
-    gamesUrl: "https://aichat.fyi/api/x402/games",
+    probePath: "/.well-known/x402.json",
+    gamesUrl: "https://aichat.fyi/.well-known/x402.json",
     mcpUrl: "https://aichat.fyi/mcp",
-    chains: ["bitcoin", "solana"],
+    chains: ["solana", "base"],
+  },
+  {
+    product: "qwencoin",
+    name: "Qwencoin QWork/1 PoW & Hashfun",
+    origin: "https://qwencoin-games.jarettrsdunn.workers.dev",
+    gamesUrl: "https://qwencoin-games.jarettrsdunn.workers.dev/api/x402/games",
+    mcpUrl: "https://qwencoin-games.jarettrsdunn.workers.dev/mcp",
+    chains: ["bitcoin", "solana", "base"],
   },
   {
     product: "wave0",
@@ -221,6 +251,8 @@ export interface ArenaSnapshot {
   cacheTtlSec: number;
   productsChecked: number;
   productsLive: number;
+  originsCount: number;
+  toroSolNavSol: number | null;
   totalVerifiableGames: number;
   playableGamesCount: number;
   readOnlyOrPausedCount: number;
@@ -301,6 +333,8 @@ export interface DynamicWaresPayload {
   combos: CompactWareCombo[];
   liveProof: {
     productsLive: number;
+    originsCount?: number;
+    toroSolNavSol?: number | null;
     totalVerifiableGames: number;
     chains: number;
     ftlDexVenues: number;
@@ -628,20 +662,23 @@ async function fetchSingleOriginGamesUrl(
   cfg: SiblingOriginConfig,
   originUrl: string,
   fetchFn: typeof fetch
-): Promise<{ status: ArenaOriginStatus; games: ArenaGameEntry[] }> {
-  const gamesUrl = `${originUrl.replace(/\/$/, "")}/api/x402/games`;
-  const mcpUrl = `${originUrl.replace(/\/$/, "")}/mcp`;
+): Promise<{ status: ArenaOriginStatus; games: ArenaGameEntry[]; toroSolNavSol?: number | null }> {
+  const fetchBase = (cfg.fetchOrigin ?? originUrl).replace(/\/$/, "");
+  const probePath = cfg.probePath ?? "/api/x402/games";
+  const fetchUrl = `${fetchBase}${probePath}`;
+  const gamesUrl = cfg.gamesUrl || `${originUrl.replace(/\/$/, "")}${probePath}`;
+  const mcpUrl = cfg.mcpUrl || `${originUrl.replace(/\/$/, "")}/mcp`;
   const effectiveCfg: SiblingOriginConfig = { ...cfg, origin: originUrl, gamesUrl, mcpUrl };
   const started = Date.now();
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), SIBLING_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetchFn(gamesUrl, {
+    const resp = await fetchFn(fetchUrl, {
       method: "GET",
       signal: ac.signal,
       headers: {
         accept: "application/json",
-        "user-agent": "holosol-arena/1.0",
+        "user-agent": "holosol-arena/1.0 (stacc-fleet)",
       },
     });
     const rttMs = Date.now() - started;
@@ -665,7 +702,9 @@ async function fetchSingleOriginGamesUrl(
       };
     }
     const parsed = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!parsed || (parsed.schema !== GAME_SCHEMA_VERSION && !Array.isArray(parsed.games))) {
+    const isPulseSnap = Boolean(parsed && parsed.schema === "holosol.pulse.v1");
+    const isX402Manifest = Boolean(parsed && (parsed.x402Version === 2 || Array.isArray(parsed.resources) || Array.isArray(parsed.accepts)));
+    if (!parsed || (!isPulseSnap && !isX402Manifest && parsed.schema !== GAME_SCHEMA_VERSION && !Array.isArray(parsed.games))) {
       return {
         status: {
           product: cfg.product,
@@ -684,7 +723,55 @@ async function fetchSingleOriginGamesUrl(
       };
     }
 
-    const topSlot = toFiniteOrNull(parsed.slotOrBlock ?? parsed.slot);
+    let extractedToroNav: number | null = null;
+    if (isPulseSnap) {
+      const oc = (parsed.onchain && typeof parsed.onchain === "object" ? parsed.onchain : {}) as Record<string, unknown>;
+      const ts = (oc.toroSol && typeof oc.toroSol === "object" ? oc.toroSol : {}) as Record<string, unknown>;
+      extractedToroNav = toFiniteOrNull(ts.navSol ?? ts.nav);
+      const pulseSlot = toFiniteOrNull(oc.slot ?? (parsed.holosol as Record<string, unknown> | undefined)?.slot);
+      return {
+        status: {
+          product: cfg.product,
+          name: cfg.name,
+          origin: originUrl,
+          gamesUrl,
+          mcpUrl,
+          status: "live",
+          httpStatus: resp.status,
+          rttMs,
+          gamesCount: 0,
+          playableCount: 0,
+          slotOrBlock: pulseSlot,
+        },
+        games: [],
+        toroSolNavSol: extractedToroNav,
+      };
+    }
+    if (isX402Manifest && !Array.isArray(parsed.games)) {
+      const resCount = Array.isArray(parsed.resources) ? parsed.resources.length : 1;
+      return {
+        status: {
+          product: cfg.product,
+          name: cfg.name,
+          origin: originUrl,
+          gamesUrl,
+          mcpUrl,
+          status: "live",
+          httpStatus: resp.status,
+          rttMs,
+          gamesCount: resCount,
+          playableCount: resCount,
+          slotOrBlock: null,
+        },
+        games: [],
+      };
+    }
+
+    const summaryObj = (parsed.summary && typeof parsed.summary === "object" ? parsed.summary : {}) as Record<string, unknown>;
+    if (cfg.product === "torosol") {
+      extractedToroNav = toFiniteOrNull(summaryObj.navSol ?? summaryObj.navFloorSol ?? parsed.navSol);
+    }
+    const topSlot = toFiniteOrNull(parsed.slotOrBlock ?? parsed.slot ?? summaryObj.slot);
     const topChains = Array.isArray(parsed.chains)
       ? parsed.chains.filter((c): c is string => typeof c === "string")
       : typeof parsed.chain === "string"
@@ -696,7 +783,12 @@ async function fetchSingleOriginGamesUrl(
     for (const item of rawGames) {
       if (item && typeof item === "object" && !Array.isArray(item)) {
         const norm = normalizeSiblingGame(effectiveCfg, item as Record<string, unknown>, topSlot, topChains);
-        if (norm) games.push(norm);
+        if (norm) {
+          if (cfg.product === "torosol" && extractedToroNav === null) {
+            extractedToroNav = toFiniteOrNull(norm.activeGameState?.navSol ?? norm.activeGameState?.navFloorSol);
+          }
+          games.push(norm);
+        }
       }
     }
     const playableCount = games.filter((g) => g.playableNow).length;
@@ -714,7 +806,8 @@ async function fetchSingleOriginGamesUrl(
         playableCount,
         slotOrBlock: topSlot,
       },
-      games,
+      games: cfg.mirrorOnly ? [] : games,
+      toroSolNavSol: extractedToroNav,
     };
   } catch (err) {
     const rttMs = Date.now() - started;
@@ -1064,12 +1157,19 @@ export async function fetchArenaSnapshot(
   const yzMatrix = computeYzMatrix(allGames, baseAssets);
   const combos = buildArenaCombos(allGames, origins, ctx);
 
+  const toroSolNavSol =
+    siblingResults
+      .map((r) => (r as { toroSolNavSol?: number | null }).toroSolNavSol ?? null)
+      .find((v) => v !== null && Number.isFinite(v) && v > 0) ?? null;
+
   const snapshot: ArenaSnapshot = {
     schema: ARENA_SCHEMA_VERSION,
     updatedAt: new Date(nowMs).toISOString(),
     cacheTtlSec: Math.round(ARENA_CACHE_TTL_MS / 1000),
     productsChecked: origins.length,
     productsLive: origins.filter((o) => o.status === "live").length,
+    originsCount: origins.length,
+    toroSolNavSol,
     totalVerifiableGames: allGames.length,
     playableGamesCount: playableGames.length,
     readOnlyOrPausedCount: readOnlyOrPausedGames.length,
@@ -1288,6 +1388,8 @@ export function buildDynamicWaresPayload(
     combos,
     liveProof: {
       productsLive: snapshot.productsLive,
+      originsCount: snapshot.originsCount,
+      ...(snapshot.toroSolNavSol ? { toroSolNavSol: Number(snapshot.toroSolNavSol.toFixed(4)) } : {}),
       totalVerifiableGames: snapshot.totalVerifiableGames,
       chains: 14,
       ftlDexVenues: 37,

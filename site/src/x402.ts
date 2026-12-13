@@ -820,6 +820,14 @@ export interface EdgeRuntime {
   evmShardCooldownUntilMs: Map<string, number>;
   waresSnapshot: Record<string, unknown> | null;
   waresTopEvHeader: string;
+  liveFeedback: {
+    slot: number;
+    toroSolNavSol: number | null;
+    originsCount: number;
+    originsLive: number;
+    live402PerHr: number;
+    updatedAt: string;
+  };
   funnel: {
     external: FunnelBucketState;
     stacc: FunnelBucketState;
@@ -897,6 +905,14 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     evmShardCooldownUntilMs: new Map(),
     waresSnapshot: null,
     waresTopEvHeader: "holosol:rpc=$0.10/1k;holosol:snapshots=live;ftl:dex-venues=37",
+    liveFeedback: {
+      slot: 0,
+      toroSolNavSol: null,
+      originsCount: 13,
+      originsLive: 1,
+      live402PerHr: 0,
+      updatedAt: new Date(nowMs).toISOString(),
+    },
     funnel: {
       external: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
@@ -2678,61 +2694,147 @@ export function handleClaimInfoGet(
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Holosol Zero-SDK Unlock (/x402/claim)</title>
+<title>Holosol 1-Tap Wallet Unlock (/x402/claim)</title>
+<meta property="og:title" content="Holosol 1-Tap 14-Chain RPC Unlock"/>
+<meta property="og:image" content="https://holosol.xyz/og.svg"/>
+<meta name="twitter:card" content="summary_large_image"/>
 <style>
 :root{--bg:#06090f;--card:#0e1522;--b:#1f2e48;--g:#45f59c;--c:#38bdf8;--y:#ffd166;--t:#edf3fc;--m:#8ca1bf}
-*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--t);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-.w{max-width:740px;margin:0 auto}.h{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
-.pill{background:#0b261c;border:1px solid #1e6b4a;color:var(--g);padding:4px 10px;border-radius:99px;font-size:12px;font-weight:700}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--t);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.w{max-width:740px;margin:0 auto}.h{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.pill{background:#0b261c;border:1px solid #1e6b4a;color:var(--g);padding:4px 10px;border-radius:99px;font-size:11.5px;font-weight:700;text-decoration:none}
+.sync{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:12px;font-size:11px}
 .card{background:var(--card);border:1px solid var(--b);border-radius:12px;padding:14px;margin-bottom:12px}
-.k{font-size:11px;color:var(--m);text-transform:uppercase;letter-spacing:.06em}.v{font-size:13px;word-break:break-all;margin:4px 0 8px;color:var(--t)}
+.k{font-size:11px;color:var(--m);text-transform:uppercase;letter-spacing:.06em}.v{font-size:12.5px;word-break:break-all;margin:4px 0 8px;color:var(--t)}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 input,select{background:#070c14;border:1px solid var(--b);color:var(--t);padding:10px;border-radius:8px;font-family:inherit;font-size:13px}
-input{flex:1;min-width:220px}
-.btn{background:linear-gradient(90deg,#1fd97d,#25b8f5);color:#041219;border:0;padding:11px 16px;border-radius:8px;font-weight:800;cursor:pointer;font-family:inherit}
+input{flex:1;min-width:200px}
+.btn{background:linear-gradient(90deg,#1fd97d,#25b8f5);color:#041219;border:0;padding:12px 18px;border-radius:9px;font-weight:900;font-size:14px;cursor:pointer;font-family:inherit}
+.btn2{background:#102238;color:var(--c);border:1px solid #1e4b5a;padding:10px 14px;border-radius:9px;font-weight:800;font-size:12.5px;cursor:pointer;font-family:inherit}
 .mini{background:#122036;color:var(--c);border:1px solid var(--b);padding:5px 9px;border-radius:6px;cursor:pointer;font-size:11px;font-family:inherit}
-.out{background:#05080e;border:1px solid var(--b);border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:10px;display:none}
+.out{background:#05080e;border:1px solid #1e6b4a;border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:10px;display:none}
 .note{font-size:11px;color:var(--m);margin-top:6px}
+details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
 </style>
 </head>
 <body>
 <div class="w">
   <div class="h">
-    <div><strong style="font-size:18px;color:var(--g)">HOLOSOL ZERO-SDK UNLOCK</strong><div class="note">14 chains · 0 signup · $0.001 = 20 cr (10 reads) · $0.01 = 200 cr (100 reads)</div></div>
+    <div><strong style="font-size:19px;color:var(--g)">HOLOSOL 1-TAP WALLET UNLOCK</strong><div class="note">14 chains · $0.01 = 200 cr (100 reads) · 0 signup · 0 custody</div></div>
     <span class="pill">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k LIVE</span>
   </div>
-  <div class="card">
-    <div class="k">Step 1: Send $0.001+ SOL/USDC/USDT/USDG/toroSOL (Solana) or ETH/USDC/USDbC/USDT (13 EVMs)</div>
-    <div class="v">Solana: <strong>${env.TREASURY_SOL}</strong> <button class="mini" type="button" onclick="cp('${env.TREASURY_SOL}',this)">COPY</button></div>
-    <div class="v">EVM (Base/Eth/Arb/OP/Poly/BNB/Avax/Monad/Sei/RH): <strong>${payToEvm}</strong> <button class="mini" type="button" onclick="cp('${payToEvm}',this)">COPY</button></div>
-    <div class="note">Safe/AA smart wallets: send ERC-20 (USDC/USDT). Native ETH requires direct EOA transfer.</div>
+  <div class="sync" id="sync-strip">
+    <span class="pill" id="sync-slot">SLOT #${runtime.liveFeedback.slot.toLocaleString()}</span>
+    <span class="pill" id="sync-3w">3-WAY SYNC: ${runtime.liveFeedback.originsLive}/${runtime.liveFeedback.originsCount}</span>
+    <a class="pill" href="/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D" target="_blank" rel="noopener">HX402 TERMS</a>
+    <a class="pill" href="/pulse">PULSE LIVE -&gt;</a>
+    <button class="mini" id="share-btn" type="button">SHARE FLEX</button>
   </div>
   <div class="card">
-    <div class="k">Step 2: Paste tx hash or explorer URL -> get universal /s/&lt;token&gt; RPC URL</div>
-    <div class="row" style="margin-top:8px">
-      <select id="ch">
-        <option value="solana">solana</option><option value="base">base</option><option value="ethereum">ethereum</option>
-        <option value="arbitrum">arbitrum</option><option value="optimism">optimism</option><option value="polygon">polygon</option>
-        <option value="avalanche">avalanche</option><option value="bnb">bnb</option><option value="monad">monad</option>
-        <option value="sei">sei</option><option value="xlayer">xlayer</option><option value="hyperevm">hyperevm</option>
-        <option value="elysium">elysium</option><option value="robinhood">robinhood</option>
-      </select>
-      <input id="tx" placeholder="Paste tx signature, 0x hash, or explorer URL"/>
-      <button class="btn" id="go" type="button">CLAIM SESSION -&gt;</button>
+    <div class="k">1-Tap Browser Wallet Connect + Sign + Auto-Claim (Solana or Base)</div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn" id="sol-unlock-btn" type="button">UNLOCK $0.01 SOL (WALLET) -&gt;</button>
+      <button class="btn2" id="evm-unlock-btn" type="button">UNLOCK $0.01 BASE ETH</button>
+      <span class="pill" id="w-status" style="display:none"></span>
     </div>
-    <div id="out" class="out"></div>
+    <div class="note">Solana treasury ${env.TREASURY_SOL.slice(0, 8)}.. · EVM ${payToEvm.slice(0, 10)}.. · Pre-simulated · Non-custodial · Auto-mints universal /s/&lt;token&gt;</div>
+    <div id="w-out" class="out"></div>
+  </div>
+  <div class="card">
+    <details>
+      <summary>Already sent on-chain? Paste tx hash or explorer URL</summary>
+      <div class="v" style="margin-top:8px">Solana: <strong>${env.TREASURY_SOL}</strong> <button class="mini" type="button" onclick="cp('${env.TREASURY_SOL}',this)">COPY</button></div>
+      <div class="v">EVM (13 chains): <strong>${payToEvm}</strong> <button class="mini" type="button" onclick="cp('${payToEvm}',this)">COPY</button></div>
+      <div class="row" style="margin-top:8px">
+        <select id="ch">
+          <option value="solana">solana</option><option value="base">base</option><option value="ethereum">ethereum</option>
+          <option value="arbitrum">arbitrum</option><option value="optimism">optimism</option><option value="polygon">polygon</option>
+          <option value="avalanche">avalanche</option><option value="bnb">bnb</option><option value="monad">monad</option>
+          <option value="sei">sei</option><option value="xlayer">xlayer</option><option value="hyperevm">hyperevm</option>
+          <option value="elysium">elysium</option><option value="robinhood">robinhood</option>
+        </select>
+        <input id="tx" placeholder="Paste tx signature, 0x hash, or explorer URL"/>
+        <button class="btn2" id="go" type="button">CLAIM -&gt;</button>
+      </div>
+      <div id="out" class="out"></div>
+    </details>
   </div>
 </div>
 <script>
-function cp(t,b){navigator.clipboard&&navigator.clipboard.writeText(t);b.textContent='COPIED';setTimeout(function(){b.textContent='COPY'},1200);}
+function cp(t,b){if(navigator.clipboard)navigator.clipboard.writeText(t);b.textContent='COPIED';setTimeout(function(){b.textContent='COPY'},1200);}
+function beacon(kind,txSig){fetch('/pulse/api/ingest',{method:'POST',keepalive:true,headers:{'content-type':'application/json'},body:JSON.stringify({origin:'https://holosol.xyz',kind:kind,txSig:txSig||'',source:'outside'})}).catch(function(){});}
+document.getElementById('share-btn').onclick=function(){
+  var txt='Just unlocked 14-chain sovereign SuperRPC on https://holosol.xyz ($${pricing.effectiveCostPer1k.toFixed(2)}/1k, 0 signup, live pulse: https://holosol.xyz/pulse)';
+  if(navigator.clipboard)navigator.clipboard.writeText(txt);
+  this.textContent='COPIED FLEX!';var el=this;setTimeout(function(){el.textContent='SHARE FLEX'},1500);
+  beacon('ui_cta','');
+};
+function b64ToBytes(b64){var bin=atob(b64),out=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;}
+document.getElementById('sol-unlock-btn').onclick=async function(){
+  var o=document.getElementById('w-out'),ws=document.getElementById('w-status');
+  o.style.display='block';
+  var prov=(window.phantom&&window.phantom.solana)||(window.backpack&&window.backpack.solana)||window.solflare||window.solana;
+  if(!prov){
+    o.innerHTML='No Solana browser wallet detected. Opening 1-tap Dialect Blink... <a href="https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock" target="_blank" rel="noopener" style="color:#45f59c">Open Blink -&gt;</a>';
+    window.open('https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock','_blank','noopener');
+    beacon('ui_cta','');return;
+  }
+  try{
+    o.textContent='1/3 Connecting browser wallet...';
+    var conn=await prov.connect();
+    var pk=(conn&&conn.publicKey?conn.publicKey:prov.publicKey).toString();
+    ws.style.display='inline-block';ws.textContent=pk.slice(0,4)+'..'+pk.slice(-4);
+    o.textContent='2/3 Building pre-simulated $0.01 SOL unlock tx...';
+    var ar=await fetch('/api/actions/holosol-unlock?asset=sol&usd=0.01',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({account:pk})});
+    var aj=await ar.json();
+    if(!ar.ok||!aj.transaction)throw new Error(aj.message||aj.error||'Tx build failed');
+    var rawBytes=b64ToBytes(aj.transaction);
+    var txObj=rawBytes;
+    try{var w3=await import('https://esm.sh/@solana/web3.js@1.98.0');txObj=w3.VersionedTransaction.deserialize(rawBytes);}catch(_){}
+    o.textContent='3/3 Approve in wallet...';
+    var sent=await prov.signAndSendTransaction(txObj);
+    var sig=typeof sent==='string'?sent:(sent&&sent.signature?sent.signature:'');
+    o.textContent='Confirmed '+sig+' · Claiming universal /s/<token>...';
+    var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:'solana',txSig:sig})});
+    var cj=await cr.json();
+    beacon('x402_paid',sig);
+    o.innerHTML='UNLOCKED LIVE · <a href="https://solscan.io/tx/'+sig+'" target="_blank" rel="noopener" style="color:#45f59c">Solscan Tx -&gt;</a>\\n'+JSON.stringify(cj,null,2);
+  }catch(e){o.textContent='Wallet unlock error: '+(e&&e.message?e.message:String(e));}
+};
+document.getElementById('evm-unlock-btn').onclick=async function(){
+  var o=document.getElementById('w-out'),ws=document.getElementById('w-status');
+  o.style.display='block';
+  var eth=window.ethereum;
+  if(!eth){o.textContent='No EVM browser wallet (Rabby/MetaMask) detected.';return;}
+  try{
+    o.textContent='1/3 Connecting EVM wallet...';
+    var accs=await eth.request({method:'eth_requestAccounts'});
+    var from=accs[0];
+    ws.style.display='inline-block';ws.textContent=from.slice(0,6)+'..'+from.slice(-4);
+    try{await eth.request({method:'wallet_switchEthereumChain',params:[{chainId:'0x2105'}]});}catch(_){}
+    o.textContent='2/3 Approve $0.01 Base ETH transfer in wallet...';
+    var hash=await eth.request({method:'eth_sendTransaction',params:[{from:from,to:'${payToEvm}',value:'0x6280d617a00'}]});
+    o.textContent='3/3 Tx sent '+hash+' · Claiming universal /s/<token>...';
+    beacon('x402_paid',hash);
+    var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:'base',txHash:hash})});
+    var cj=await cr.json();
+    o.innerHTML='UNLOCKED LIVE · <a href="https://basescan.org/tx/'+hash+'" target="_blank" rel="noopener" style="color:#45f59c">Basescan Tx -&gt;</a>\\n'+JSON.stringify(cj,null,2);
+  }catch(e){o.textContent='EVM unlock error: '+(e&&e.message?e.message:String(e));}
+};
 document.getElementById('go').onclick=async function(){
   var o=document.getElementById('out');o.style.display='block';o.textContent='Verifying on-chain...';
   try{
     var r=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:document.getElementById('ch').value,txSig:document.getElementById('tx').value.trim()})});
     var j=await r.json();
+    if(r.ok)beacon('x402_paid',j.txSig||'');
     o.textContent=JSON.stringify(j,null,2);
   }catch(e){o.textContent='Error: '+e.message;}
 };
+fetch('/pulse/api/loop').then(function(r){return r.ok?r.json():null;}).then(function(l){
+  if(!l)return;
+  if(l.slot)document.getElementById('sync-slot').textContent='SLOT #'+Number(l.slot).toLocaleString();
+  if(l.originsCount)document.getElementById('sync-3w').textContent='3-WAY SYNC: '+(l.originsLive||l.originsCount)+'/'+l.originsCount;
+}).catch(function(){});
 </script>
 </body>
 </html>`;
@@ -3789,6 +3891,28 @@ export function build402Response(
       output: pr.extensions.bazaar.info.output,
     },
     x402ManifestUrl: "https://holosol.xyz/.well-known/x402.json",
+    feedbackLoop: {
+      onchain: {
+        slot: runtime.liveFeedback.slot,
+        toroSolNavSol: runtime.liveFeedback.toroSolNavSol,
+        hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
+        programId: ESCROW_PROGRAM_ID,
+      },
+      x402: {
+        origin: "https://holosol.xyz",
+        priceUsd: quote.feePerCallUsd,
+        rails: ["solana-usdc", "base-usdc"],
+        live402PerHr: runtime.liveFeedback.live402PerHr,
+        originsCount: runtime.liveFeedback.originsCount,
+        originsLive: runtime.liveFeedback.originsLive,
+      },
+      ui: {
+        url: "https://holosol.xyz",
+        pulseUrl: "https://holosol.xyz/pulse",
+        loopUrl: "https://holosol.xyz/pulse/api/loop",
+        paritySource: "live",
+      },
+    },
     wares: getRuntimeWaresFor402(runtime, pricing, affinityChainSlug ?? (methodsSummary === "arena_allocate" ? "arena" : "solana")),
   };
   return new Response(JSON.stringify(body, null, 2), {
