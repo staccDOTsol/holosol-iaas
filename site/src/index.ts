@@ -3590,7 +3590,6 @@ async function routeRequest(
     fwdHeaders.set("x-forwarded-proto", "https");
     const cfIp = request.headers.get("cf-connecting-ip");
     if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
-    if (env.HOLOSOL_FLEET_TOKEN) fwdHeaders.set("x-holosol-fleet-token", env.HOLOSOL_FLEET_TOKEN);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
     try {
       const up = await fetch(targetUrl, {
@@ -3634,7 +3633,6 @@ async function routeRequest(
     }
     const cfIp = request.headers.get("cf-connecting-ip");
     if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
-    if (env.HOLOSOL_FLEET_TOKEN) fwdHeaders.set("x-holosol-fleet-token", env.HOLOSOL_FLEET_TOKEN);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
     try {
       const up = await fetch(targetUrl, {
