@@ -715,4 +715,36 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(rt.metrics.external.uniqueCallerHashes.size).toBe(1);
     expect(rt.metrics.stacc.reqs).toBe(1);
   });
+
+  test("SSR GET / emits exactly 1 valid inline <script> with 0 JS syntax errors and no leaked JS after </footer>", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ status: "ok", result: 480872000 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+    try {
+      const resp = await worker.fetch(new Request("https://holosol.xyz/"), {
+        ...TEST_ENV,
+        HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret",
+      });
+      expect(resp.status).toBe(200);
+      const html = await resp.text();
+      expect(html).not.toContain("api-key=");
+
+      const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi)).map((m) => m[1]);
+      expect(scripts.length).toBe(1);
+      // Verify 0 JS syntax errors by compiling the exact extracted inline script
+      expect(() => new Function(scripts[0])).not.toThrow();
+
+      // Ensure no raw JS leaked outside <script> after </footer>
+      const afterFooter = html.slice(html.indexOf("</footer>"));
+      const strippedAfterFooter = afterFooter.replace(/<script>[\s\S]*?<\/script>/gi, "");
+      expect(strippedAfterFooter).not.toContain("document.addEventListener");
+      expect(strippedAfterFooter).not.toContain("pollLoop");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

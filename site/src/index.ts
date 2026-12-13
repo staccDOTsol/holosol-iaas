@@ -975,6 +975,39 @@ function escHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] ?? c));
 }
 
+function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: string }> {
+  const out: Record<string, { c1: string; c2: string; c3: string }> = {
+    solana: {
+      c1: `curl -i https://rpc.holosol.xyz -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[["...500 keys..."]]}'`,
+      c2: `<script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"></script>\n// or createX402Fetch("https://rpc.holosol.xyz")`,
+      c3: `WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz\nRail: Solana USDC/SOL (PayAI/Dexter/Daydreams) · Snapshots: https://lt1.holosol.xyz/snapshots/latest.json`,
+    },
+  };
+  const evmMeta: Array<[string, string, string, string, string]> = [
+    ["base", "Base", "eip155:8453", "0x2105", "USDC (PayAI/Dexter/Daydreams/Mogami/OpenX402)"],
+    ["ethereum", "Ethereum", "eip155:1", "0x1", "USDC (Daydreams/Ultravioleta)"],
+    ["arbitrum", "Arbitrum", "eip155:42161", "0xa4b1", "USDC (PayAI/Dexter/Ultravioleta)"],
+    ["optimism", "Optimism", "eip155:10", "0xa", "USDC (Dexter/Ultravioleta)"],
+    ["polygon", "Polygon", "eip155:137", "0x89", "USDC (PayAI/Dexter/Ultravioleta)"],
+    ["avalanche", "Avalanche", "eip155:43114", "0xa86a", "USDC (PayAI/Ultravioleta)"],
+    ["bnb", "BNB Chain", "eip155:56", "0x38", "USDC 18-dec (PayAI)"],
+    ["monad", "Monad", "eip155:143", "0x8f", "USDC (Dexter/Ultravioleta)"],
+    ["sei", "Sei", "eip155:1329", "0x531", "USDC (PayAI)"],
+    ["xlayer", "X Layer", "eip155:196", "0xc4", "USDC (PayAI)"],
+    ["hyperevm", "HyperEVM", "eip155:999", "0x3e7", "Multi-chain USDC/SOL/NOFLOWERS"],
+    ["elysium", "Elysium", "eip155:99901", "0x1863d", "NOFLOWERS ERC-20 (holosol-native)"],
+  ];
+  for (const [slug, name, caip, hexId, rail] of evmMeta) {
+    const url = `https://holosol.xyz/evm/${slug}`;
+    out[slug] = {
+      c1: `curl -i ${url} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1000000","toBlock":"0x10061a7"}]}'`,
+      c2: `import { createPublicClient, http } from 'viem';\nconst client = createPublicClient({ transport: http('${url}', { fetchFn: x402Fetch }) });`,
+      c3: `Chain: ${name} (${caip} · eth_chainId ${hexId} FREE)\nAccepts #1 (affinity): ${rail} · Uncapped eth_getLogs 500k blks`,
+    };
+  }
+  return out;
+}
+
 function renderHtml(env: Env, stats: FleetStatsPayload): string {
   const p = stats.pricing;
   const u = stats.usage;
@@ -982,6 +1015,13 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
   const ogTitle = `Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k Uncapped x402 RPC`;
   const ogDesc = `Live Solana+EVM x402 v2 Activity & PMF Dashboard. ${u.totalHttpRequests.toLocaleString()} reqs, $${pmf.liveBurnUsdPerHr.toFixed(3)}/hr burn, Yellowstone gRPC + WSS + uncapped 10k auto-chunked RPC.`;
+  const safeChainsJson = JSON.stringify(buildChainSnippets())
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  const liveFacs = stats.facilitators.filter((f) => f.healthy).length;
+  const facNames = stats.facilitators.map((f) => f.name).join(" · ");
 
   const methodsHtml = stats.methodFees
     .map(
@@ -1091,7 +1131,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   @media (max-width:960px) { .fleet-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
   @media (max-width:540px) { .fleet-grid { grid-template-columns:1fr; } }
   .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; min-width:0; }
-  .node-top { display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:6px; font-size:11.5px; }
+  .node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; font-size:11.5px; }
+  .node-top b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
   .node-metrics { display:flex; flex-wrap:wrap; gap:6px 8px; font-size:10.5px; color:var(--mut); }
   .node-metrics b { color:var(--fg); }
   .pill { display:inline-block; padding:2px 6px; border:1px solid #265f4b; background:#091813; color:var(--acc); border-radius:5px; font-size:10px; font-weight:800; white-space:nowrap; }
@@ -1124,8 +1165,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <span class="live-tag"><span id="fl-dot" class="dot"></span><span id="live-status">LIVE · 2s TELEMETRY</span></span>
       <b style="font-size:15px;">holosol.xyz</b>
       <span class="mut" id="tip-badge">TIP #${pmf.maxSlot.toLocaleString()}</span>
-      <span class="pill">15 RAILS · 12 CHAINS</span>
-      <span class="pill" id="fac-badge">${stats.facilitators.filter((f) => f.healthy).length}/${stats.facilitators.length} LIVE: ${stats.facilitators.map((f) => escHtml(f.name)).join(" · ")} + Native</span>
+      <span class="pill">15 RAILS · 13 CHAINS</span>
+      <span class="pill" id="fac-badge" title="${escHtml(facNames)} + Native">${liveFacs}/${stats.facilitators.length} FACS LIVE</span>
     </div>
     <div class="cta-group">
       <button id="copy-rpc-btn" class="btn-primary" type="button">Copy RPC URL</button>
@@ -1284,35 +1325,7 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
     }
   }
 
-  var CHAINS = {
-    solana: {
-      c1: "curl -i https://rpc.holosol.xyz -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[\"...500 keys...\"]]}'",
-      c2: '<script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"></script>\\n// or createX402Fetch("https://rpc.holosol.xyz")',
-      c3: "WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz\\nRail: Solana USDC/SOL (PayAI/Dexter/Daydreams) · Snapshots: https://lt1.holosol.xyz/snapshots/latest.json"
-    }
-  };
-  var EVM_META = [
-    ["base","Base","eip155:8453","0x2105","USDC (PayAI/Dexter/Daydreams/Mogami/OpenX402)"],
-    ["ethereum","Ethereum","eip155:1","0x1","USDC (Daydreams/Ultravioleta)"],
-    ["arbitrum","Arbitrum","eip155:42161","0xa4b1","USDC (PayAI/Dexter/Ultravioleta)"],
-    ["optimism","Optimism","eip155:10","0xa","USDC (Dexter/Ultravioleta)"],
-    ["polygon","Polygon","eip155:137","0x89","USDC (PayAI/Dexter/Ultravioleta)"],
-    ["avalanche","Avalanche","eip155:43114","0xa86a","USDC (PayAI/Ultravioleta)"],
-    ["bnb","BNB Chain","eip155:56","0x38","USDC 18-dec (PayAI)"],
-    ["monad","Monad","eip155:143","0x8f","USDC (Dexter/Ultravioleta)"],
-    ["sei","Sei","eip155:1329","0x531","USDC (PayAI)"],
-    ["xlayer","X Layer","eip155:196","0xc4","USDC (PayAI)"],
-    ["hyperevm","HyperEVM","eip155:999","0x3e7","Multi-chain USDC/SOL/NOFLOWERS"],
-    ["elysium","Elysium","eip155:99901","0x1863d","NOFLOWERS ERC-20 (holosol-native)"]
-  ];
-  EVM_META.forEach(function(m){
-    var url = "https://holosol.xyz/evm/" + m[0];
-    CHAINS[m[0]] = {
-      c1: "curl -i " + url + " -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"0x1000000\",\"toBlock\":\"0x10061a7\"}]}'",
-      c2: "import { createPublicClient, http } from 'viem';\\nconst client = createPublicClient({ transport: http('" + url + "', { fetchFn: x402Fetch }) });",
-      c3: "Chain: " + m[1] + " (" + m[2] + " · eth_chainId " + m[3] + " FREE)\\nAccepts #1 (affinity): " + m[4] + " · Uncapped eth_getLogs 500k blks"
-    };
-  });
+  var CHAINS = ${safeChainsJson};
 
   document.addEventListener("click", function(ev){
     var cp = ev.target && ev.target.closest ? ev.target.closest(".c-pill[data-chain]") : null;
