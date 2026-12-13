@@ -3259,15 +3259,17 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           pulseEl("fl-dot");
         } catch (_) {}
       });
+      var seenPlayKey = "";
       var onLivePlayEvent = function(ev){
         try {
           var p = JSON.parse(ev.data);
+          var rawEv = p && p.latestEvent ? p.latestEvent : (p && Array.isArray(p.newEvents) && p.newEvents.length > 0 ? p.newEvents[0] : (p && Array.isArray(p.recentPlays) && p.recentPlays.length > 0 ? p.recentPlays[0] : p));
+          if (!rawEv || typeof rawEv !== "object") return;
+          var pk = String(rawEv.id || rawEv.txSig || (rawEv.ts + ":" + (rawEv.origin || "") + ":" + (rawEv.kind || "")));
+          if (pk && pk === seenPlayKey) return;
+          seenPlayKey = pk;
           window.__holosolSsePlays = (window.__holosolSsePlays || 0) + 1;
-          if (p && Array.isArray(p.recentPlays) && p.recentPlays.length > 0) {
-            prependLivePlay(p.recentPlays[0]);
-          } else if (p) {
-            prependLivePlay(p);
-          }
+          prependLivePlay(rawEv);
           if (p && p.slot) applyLoopPayload({ slot: p.slot, toroSolNavSol: p.toroSolNavSol, live402PerHr: p.live402PerHr });
         } catch (_) {}
       };

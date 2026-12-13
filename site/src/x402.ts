@@ -2973,7 +2973,8 @@ fetch('/pulse/api/loop').then(function(r){return r.ok?r.json():null;}).then(func
   try{
     cEs=new EventSource('/pulse/sse');
     cEs.addEventListener('tick',function(ev){try{var t=JSON.parse(ev.data);window.__holosolSseTicks=(window.__holosolSseTicks||0)+1;if(t.slot)rollClaimSlot(Number(t.slot));if(t.syncCount)document.getElementById('sync-3w').textContent='3-WAY SYNC: '+t.syncCount+'/'+t.syncCount;}catch(_){}});
-    var onP=function(ev){try{var p=JSON.parse(ev.data);if(p&&p.event&&typeof p.event==='object')p=p.event;if(p&&p.play&&typeof p.play==='object')p=p.play;if(p){cPlays.unshift(p);cPlays=cPlays.slice(0,4);paintClaimTape(true);}}catch(_){}};
+    var seenCk='';
+    var onP=function(ev){try{var p=JSON.parse(ev.data);if(p&&p.latestEvent)p=p.latestEvent;else if(p&&Array.isArray(p.newEvents)&&p.newEvents.length)p=p.newEvents[0];else if(p&&p.event&&typeof p.event==='object')p=p.event;else if(p&&p.play&&typeof p.play==='object')p=p.play;if(p&&typeof p==='object'){var k=String(p.id||p.txSig||(p.ts+':'+(p.origin||'')+':'+(p.kind||'')));if(k&&k===seenCk)return;seenCk=k;cPlays.unshift(p);cPlays=cPlays.slice(0,4);paintClaimTape(true);}}catch(_){}};
     cEs.addEventListener('play',onP);cEs.addEventListener('loop',onP);
     cEs.onerror=function(){try{cEs.close();}catch(_){}if(!cClosed)setTimeout(startClaimSse,2500);};
   }catch(_){}
