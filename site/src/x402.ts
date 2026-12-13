@@ -1123,7 +1123,54 @@ export function build402Response(
     errorMsg,
     affinityChainSlug
   );
-  const encoded = encodeHeaderJson(pr);
+  // Keep PAYMENT-REQUIRED HTTP header well under Node.js v24 undici 16 KiB total-header cap (<10 KiB base64)
+  // while preserving full agentGuide + dynamicPricing in the 402 JSON body.
+  const compactAccepts = pr.accepts.map((a) => {
+    const ex = a.extra ?? {};
+    const leanExtra: Record<string, unknown> = {};
+    for (const k of ["feePayer", "facilitator", "symbol", "decimals", "name", "version", "escrowProgram", "chainName", "rpcUrl"]) {
+      if (ex[k] !== undefined) leanExtra[k] = ex[k];
+    }
+    return {
+      scheme: a.scheme,
+      network: a.network,
+      amount: a.amount,
+      asset: a.asset,
+      payTo: a.payTo,
+      maxTimeoutSeconds: a.maxTimeoutSeconds,
+      extra: leanExtra,
+    };
+  });
+  const headerPr = {
+    x402Version: pr.x402Version,
+    ...(pr.error ? { error: pr.error } : {}),
+    resource: pr.resource,
+    accepts: compactAccepts,
+    extensions: {
+      bazaar: {
+        discoverable: pr.extensions.bazaar.discoverable,
+        category: pr.extensions.bazaar.category,
+        tags: pr.extensions.bazaar.tags,
+        outputSchema: pr.extensions.bazaar.outputSchema,
+      },
+      "sign-in-with-x": pr.extensions["sign-in-with-x"],
+      dynamicPricing: {
+        liveUsdPerCredit: pricing.liveUsdPerCredit,
+        creditsRequired: quote.totalCredits,
+        feePerCallUsd: quote.feePerCallUsd,
+        methodUsageMult: quote.methodUsageMult,
+        callerTierMult: quote.callerTierMult,
+        effectiveCostPer1k: pricing.effectiveCostPer1k,
+        ...(quote.gmaKeyCount > 0 ? { getMultipleAccountsKeys: quote.gmaKeyCount } : {}),
+      },
+      manifestUrl: "https://holosol.xyz/.well-known/x402.json",
+      agentGuide: {
+        summary: pr.extensions.agentGuide.summary,
+        manifestUrl: "https://holosol.xyz/.well-known/x402.json",
+      },
+    },
+  };
+  const encoded = encodeHeaderJson(headerPr);
   const body = {
     jsonrpc: "2.0",
     id: rpcId ?? null,

@@ -385,12 +385,18 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
     expect(Number(resp.headers.get("x-holosol-fee-usd"))).toBeCloseTo(51 * 0.00005, 6);
     expect(resp.headers.get("x-holosol-usage-mult")).toBeTruthy();
 
+    const prHdr = resp.headers.get(HEADER_PAYMENT_REQUIRED)!;
+    expect(prHdr.length).toBeLessThanOrEqual(12288);
     const pr = decodeHeaderJson<{
       x402Version: number;
       accepts: Array<{ amount: string }>;
-      extensions: { dynamicPricing: { creditsRequired: number; getMultipleAccountsKeys: number } };
-    }>(resp.headers.get(HEADER_PAYMENT_REQUIRED)!);
+      extensions: {
+        manifestUrl: string;
+        dynamicPricing: { creditsRequired: number; getMultipleAccountsKeys: number };
+      };
+    }>(prHdr);
     expect(pr.x402Version).toBe(2);
+    expect(pr.extensions.manifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
     expect(pr.extensions.dynamicPricing.creditsRequired).toBe(51);
     expect(pr.extensions.dynamicPricing.getMultipleAccountsKeys).toBe(500);
     expect(pr.accepts[0].amount).toBe(String(51 * 50));
