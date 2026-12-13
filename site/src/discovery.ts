@@ -18,6 +18,7 @@ import {
   getRuntimeTopEvHeader,
   getRuntimeWaresFor402,
   handleArenaAllocatePost,
+  handleBridgeQuotePost,
   handleRpcPost,
   probeHeliusEdgeHealth,
   quoteRpcPayload,
@@ -174,6 +175,16 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         ],
       },
       {
+        id: "cross-chain-bridge-quote",
+        name: "Cross-Chain Solana <-> EVM Relay.link + deBridge DLN Best-Route Quote",
+        description:
+          "Compare live Relay.link and deBridge DLN quotes across Solana and 9 EVM chains in parallel, returning exact net output, fee bps, ETA, winner, and strictly unsigned transaction/calldata.",
+        tags: ["bridge", "relay", "debridge", "solana", "evm", "x402"],
+        examples: [
+          'POST https://holosol.xyz/api/x402/bridge/quote {"fromChain":"solana","toChain":"base","fromToken":"SOL","toToken":"ETH","amount":"1000000000"}',
+        ],
+      },
+      {
         id: "compact-snapshots-x402",
         name: "10 Gbps Solana Compact Snapshots over x402 v2",
         description:
@@ -244,6 +255,11 @@ export function buildMcpManifest() {
           "Compute a deterministic multi-product fractional-Kelly capital allocation across playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
       },
       {
+        name: "holosol_bridge_quote",
+        description:
+          "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains), returning best net output, fee bps, ETA, and unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+      },
+      {
         name: "holosol_rpc_quote",
         description: "Alias of holosol_quote for backward compatibility.",
       },
@@ -277,6 +293,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Sitemap: https://holosol.xyz/sitemap.xml
 - Live Pricing & Telemetry: https://holosol.xyz/x402/pricing | https://holosol.xyz/api/fleet-stats | https://holosol.xyz/api/funnel
 - Verifiable x402 Game Arena: GET https://holosol.xyz/api/x402/arena | POST https://holosol.xyz/api/x402/arena/allocate | GET https://holosol.xyz/api/x402/wares.json
+- Cross-Chain Bridge Quote (Relay.link + deBridge DLN): POST https://holosol.xyz/api/x402/bridge/quote ($0.0005, 3 free trials/10m, unsigned tx only)
 
 ## All 14 Supported Chains
 - Solana Mainnet: POST https://holosol.xyz/rpc (bare-metal: https://rpc.holosol.xyz, WSS: wss://rpc.holosol.xyz/ws, gRPC: https://grpc.holosol.xyz:443, Snapshots: https://lt1.holosol.xyz/snapshots/latest.json)
@@ -704,6 +721,38 @@ export function buildOpenApiSpec() {
       "/api/x402/wares.json": {
         get: { summary: "Fetch Compact Dynamic Aggregate Wares Feed", security: [], responses: { "200": { description: "Compact <=3.5 KiB dynamic wares JSON" } } },
       },
+      "/api/x402/bridge/quote": {
+        get: { summary: "Fetch Cross-Chain Bridge Quote Endpoint Metadata", security: [], responses: { "200": { description: "Supported chains and schema JSON" } } },
+        post: {
+          summary: "Execute Solana and EVM Bridge Best-Route Quote",
+          "x-payment-info": dynamicPaymentInfo,
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["fromChain", "toChain", "amount"],
+                  properties: {
+                    fromChain: { type: "string" },
+                    toChain: { type: "string" },
+                    fromToken: { type: "string" },
+                    toToken: { type: "string" },
+                    amount: { type: "string" },
+                    sender: { type: "string" },
+                    recipient: { type: "string" },
+                  },
+                },
+                example: { fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" },
+              },
+            },
+          },
+          responses: {
+            "200": { description: "Relay.link vs deBridge DLN best-route quote and unsigned tx/calldata" },
+            "402": { description: "x402 v2 Payment Required ($0.0005) with PAYMENT-REQUIRED header & 2-slot wares.parlay" },
+          },
+        },
+      },
       "/health": {
         get: { summary: "Check Gateway Health and Live Solana Slot", security: [], responses: { "200": { description: "Health JSON" } } },
       },
@@ -792,6 +841,15 @@ export async function handleMcpPost(
       chains?: string[];
       baseAssets?: Array<{ symbol: string; mint?: string; chain?: string; floorAprPct?: number; swapBps?: number }>;
     }) => Promise<Record<string, unknown>>;
+    computeBridgeQuote?: (input: {
+      fromChain: string;
+      toChain: string;
+      fromToken: string;
+      toToken: string;
+      amount: string;
+      sender?: string;
+      recipient?: string;
+    }) => Promise<{ ok: true; quote: Record<string, unknown> } | { ok: false; status: number; error: string }>;
   }
 ): Promise<Response> {
   const waresPointer = {
@@ -942,6 +1000,25 @@ export async function handleMcpPost(
               },
             },
             {
+              name: "holosol_bridge_quote",
+              description:
+                "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, winner, and strictly unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+              inputSchema: {
+                type: "object",
+                required: ["fromChain", "toChain", "amount"],
+                properties: {
+                  fromChain: { type: "string", description: "solana, ethereum, base, arbitrum, optimism, polygon, bnb, avalanche, hyperevm, or sei" },
+                  toChain: { type: "string", description: "Target chain slug" },
+                  fromToken: { type: "string", description: "Token symbol (SOL, ETH, USDC, USDT) or address" },
+                  toToken: { type: "string", description: "Target token symbol or address" },
+                  amount: { type: "string", description: "Input amount in atomic units (lamports / wei / 6-dec)" },
+                  sender: { type: "string", description: "Optional source wallet address" },
+                  recipient: { type: "string", description: "Optional destination wallet address" },
+                  sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
+                },
+              },
+            },
+            {
               name: "holosol_rpc_quote",
               description: "Alias of holosol_quote.",
               inputSchema: {
@@ -1010,6 +1087,63 @@ export async function handleMcpPost(
       );
     }
 
+    if (name === "holosol_bridge_quote") {
+      if (!arenaHooks?.computeBridgeQuote) {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Bridge quoter unavailable" }] } },
+          { headers: cors }
+        );
+      }
+      const fwdHeaders = new Headers({ "content-type": "application/json" });
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+        const val = request.headers.get(hName);
+        if (val) fwdHeaders.set(hName, val);
+      }
+      if (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())) {
+        fwdHeaders.set("x-holosol-session", args.sessionToken.trim());
+      }
+      const bodyPayload = {
+        fromChain: typeof args.fromChain === "string" ? args.fromChain : "",
+        toChain: typeof args.toChain === "string" ? args.toChain : "",
+        fromToken: typeof args.fromToken === "string" ? args.fromToken : "",
+        toToken: typeof args.toToken === "string" ? args.toToken : "",
+        amount: typeof args.amount === "string" || typeof args.amount === "number" ? String(args.amount) : "",
+        ...(typeof args.sender === "string" ? { sender: args.sender } : {}),
+        ...(typeof args.recipient === "string" ? { recipient: args.recipient } : {}),
+      };
+      const synthReq = new Request("https://holosol.xyz/api/x402/bridge/quote", {
+        method: "POST",
+        headers: fwdHeaders,
+        body: JSON.stringify(bodyPayload),
+      });
+      const brResp = await handleBridgeQuotePost(
+        synthReq,
+        env,
+        runtime,
+        activeBurnUsdPerHr,
+        arenaHooks.computeBridgeQuote
+      );
+      const brJson = (await brResp.json().catch(() => ({}))) as Record<string, unknown>;
+      const out =
+        brResp.status === 200
+          ? { ok: true, ...brJson, waresPointer }
+          : brResp.status === 402
+            ? { paymentRequired: true, httpStatus: 402, ...brJson, waresPointer }
+            : { ok: false, httpStatus: brResp.status, ...brJson, waresPointer };
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            ...(brResp.status >= 400 && brResp.status !== 402 ? { isError: true } : {}),
+            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+            structuredContent: out,
+          },
+        },
+        { headers: cors }
+      );
+    }
+
     if (name === "holosol_arena_allocate") {
       if (!arenaHooks) {
         return Response.json(
@@ -1056,6 +1190,63 @@ export async function handleMcpPost(
           jsonrpc: "2.0",
           id,
           result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out },
+        },
+        { headers: cors }
+      );
+    }
+
+    if (name === "holosol_bridge_quote") {
+      if (!arenaHooks?.computeBridgeQuote) {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Bridge quoter unavailable" }] } },
+          { headers: cors }
+        );
+      }
+      const fwdHeaders = new Headers({ "content-type": "application/json" });
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+        const val = request.headers.get(hName);
+        if (val) fwdHeaders.set(hName, val);
+      }
+      if (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())) {
+        fwdHeaders.set("x-holosol-session", args.sessionToken.trim());
+      }
+      const bodyPayload = {
+        fromChain: typeof args.fromChain === "string" ? args.fromChain : "",
+        toChain: typeof args.toChain === "string" ? args.toChain : "",
+        fromToken: typeof args.fromToken === "string" ? args.fromToken : "",
+        toToken: typeof args.toToken === "string" ? args.toToken : "",
+        amount: typeof args.amount === "string" || typeof args.amount === "number" ? String(args.amount) : "",
+        ...(typeof args.sender === "string" ? { sender: args.sender } : {}),
+        ...(typeof args.recipient === "string" ? { recipient: args.recipient } : {}),
+      };
+      const synthReq = new Request("https://holosol.xyz/api/x402/bridge/quote", {
+        method: "POST",
+        headers: fwdHeaders,
+        body: JSON.stringify(bodyPayload),
+      });
+      const brResp = await handleBridgeQuotePost(
+        synthReq,
+        env,
+        runtime,
+        activeBurnUsdPerHr,
+        arenaHooks.computeBridgeQuote
+      );
+      const brJson = (await brResp.json().catch(() => ({}))) as Record<string, unknown>;
+      const out =
+        brResp.status === 200
+          ? { ok: true, ...brJson, waresPointer }
+          : brResp.status === 402
+            ? { paymentRequired: true, httpStatus: 402, ...brJson, waresPointer }
+            : { ok: false, httpStatus: brResp.status, ...brJson, waresPointer };
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            ...(brResp.status >= 400 && brResp.status !== 402 ? { isError: true } : {}),
+            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+            structuredContent: out,
+          },
         },
         { headers: cors }
       );

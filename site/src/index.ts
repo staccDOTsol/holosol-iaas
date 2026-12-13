@@ -1,5 +1,6 @@
 import { getOgPngBytes } from "./og-image";
 import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
+import { BRIDGE_SUPPORTED_CHAINS, computeCrossChainBridgeQuote } from "./bridge";
 import {
   ARENA_CACHE_TTL_MS,
   HolosolNativeArenaContext,
@@ -63,6 +64,7 @@ import {
   getMethodFeesSnapshot,
   getRuntimeTopEvHeader,
   handleArenaAllocatePost,
+  handleBridgeQuotePost,
   handleClaimInfoGet,
   handleClaimPost,
   handleRpcPost,
@@ -1428,6 +1430,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     streamInfoEndpoint: `${edgeOrigin}/api/stream-info`,
     arenaEndpoint: `${edgeOrigin}/api/x402/arena`,
     arenaAllocateEndpoint: `${edgeOrigin}/api/x402/arena/allocate`,
+    bridgeQuoteEndpoint: `${edgeOrigin}/api/x402/bridge/quote`,
     waresEndpoint: `${edgeOrigin}/api/x402/wares.json`,
     discovery: {
       agentCard: `${edgeOrigin}/.well-known/agent-card.json`,
@@ -2805,6 +2808,52 @@ async function routeRequest(
     });
   }
 
+  if (url.pathname === "/api/x402/bridge/quote") {
+    if (request.method === "POST") {
+      return handleBridgeQuotePost(
+        request,
+        env,
+        runtime,
+        activeBurn,
+        async (input) => {
+          const r = await computeCrossChainBridgeQuote(input);
+          return r.ok
+            ? { ok: true, quote: r.quote as unknown as Record<string, unknown> }
+            : r;
+        },
+        waitUntilFn
+      );
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+      const meta = {
+        endpoint: "POST https://holosol.xyz/api/x402/bridge/quote",
+        providers: ["relay", "debridge"],
+        priceUsd: 0.0005,
+        freeTrialCallsPer10m: 3,
+        supportedChains: Object.keys(BRIDGE_SUPPORTED_CHAINS),
+        zeroSdkClaim: "https://holosol.xyz/x402/claim",
+        example: {
+          fromChain: "solana",
+          toChain: "base",
+          fromToken: "SOL",
+          toToken: "ETH",
+          amount: "1000000000",
+          sender: "<solana-pubkey>",
+          recipient: "0x<evm-address>",
+        },
+      };
+      return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "public, max-age=60",
+        },
+      });
+    }
+  }
+
   if (request.method === "POST" && url.pathname === "/mcp") {
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return handleMcpPost(
@@ -2822,6 +2871,12 @@ async function routeRequest(
         computeAllocation: async (input) => {
           const { snap } = await getLiveArenaSnapshot(env, false);
           return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
+        },
+        computeBridgeQuote: async (input) => {
+          const r = await computeCrossChainBridgeQuote(input);
+          return r.ok
+            ? { ok: true, quote: r.quote as unknown as Record<string, unknown> }
+            : r;
         },
       }
     );
@@ -2847,7 +2902,8 @@ async function routeRequest(
       url.pathname === "/" ||
       url.pathname === "/mcp" ||
       url.pathname === "/x402/claim" ||
-      url.pathname === "/api/x402/arena/allocate";
+      url.pathname === "/api/x402/arena/allocate" ||
+      url.pathname === "/api/x402/bridge/quote";
     const isGetOnly =
       url.pathname === "/index.html" ||
       url.pathname === "/health" ||

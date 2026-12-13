@@ -2922,4 +2922,131 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(cls.bucket).toBe("stacc");
     }
   });
+
+  test("#682 POST /api/x402/bridge/quote compares Relay.link + deBridge DLN, enforces 3-call trial + strict $0.0005 402 guardrails & MCP tool", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.relay.link/quote")) {
+        return new Response(
+          JSON.stringify({
+            details: {
+              currencyIn: { amountUsd: "57.60" },
+              currencyOut: { amount: "38765532200648927", amountUsd: "57.21" },
+              timeEstimate: 1,
+            },
+            fees: { gas: { amountUsd: "0.0007" }, relayer: { amountUsd: "0.153" } },
+            steps: [{ requestId: "relay_req_1", items: [{ data: { instructions: [{ programId: "11111111111111111111111111111111" }], addressLookupTableAddresses: [] } }] }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.includes("dln.debridge.finance")) {
+        return new Response(
+          JSON.stringify({
+            estimation: {
+              srcChainTokenIn: { approximateUsdValue: 57.57 },
+              dstChainTokenOut: { amount: "38370208837639414", approximateUsdValue: 56.64 },
+            },
+            order: { approximateFulfillmentDelay: 11 },
+            orderId: "0xdln123",
+            tx: { data: "0xdeadbeef" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    try {
+      // 1. Strict 402 guardrails (Force-402, empty {}, x402scan UA) -> $0.0005 (500 micro-USDC), <=12KiB PR, distinct 2-slot parlay
+      for (const req of [
+        new Request("https://holosol.xyz/api/x402/bridge/quote", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }),
+        new Request("https://holosol.xyz/api/x402/bridge/quote", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-holosol-force-402": "1" },
+          body: JSON.stringify({ fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" }),
+        }),
+        new Request("https://holosol.xyz/api/x402/bridge/quote", {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "x402scan/1.0" },
+          body: JSON.stringify({ fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" }),
+        }),
+      ]) {
+        const r402 = await worker.fetch(req, TEST_ENV);
+        expect(r402.status).toBe(402);
+        const prLen = (r402.headers.get("payment-required") ?? "").length;
+        expect(prLen).toBeGreaterThan(200);
+        expect(prLen).toBeLessThanOrEqual(12288);
+        const j402 = (await r402.json()) as {
+          error: { data: { feePerCallUsd: number } };
+          wares: { parlay: { relevant: { gameId: string }; spotlight: { gameId: string } } };
+        };
+        expect(j402.error.data.feePerCallUsd).toBe(0.0005);
+        expect(j402.wares.parlay.relevant.gameId).not.toBe(j402.wares.parlay.spotlight.gameId);
+      }
+
+      // 2. 3-call free trial (2 -> 1 -> 0 -> 402 on call 4) with Relay winning highest net output & unsigned tx
+      const bridgeIp = "198.51.100.249";
+      for (let i = 1; i <= 3; i++) {
+        const rOk = await worker.fetch(
+          new Request("https://holosol.xyz/api/x402/bridge/quote", {
+            method: "POST",
+            headers: { "content-type": "application/json", "cf-connecting-ip": bridgeIp, "user-agent": "agent-bridge/1.0" },
+            body: JSON.stringify({
+              fromChain: "solana",
+              toChain: "base",
+              fromToken: "SOL",
+              toToken: "ETH",
+              amount: "1000000000",
+              sender: "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth",
+              recipient: "0x26E8134eCC3af5cCE32f34B03E7BD2f318B25158",
+            }),
+          }),
+          TEST_ENV
+        );
+        expect(rOk.status).toBe(200);
+        expect(rOk.headers.get("x-holosol-trial-remaining")).toBe(String(3 - i));
+        const j = (await rOk.json()) as { winner: string; broadcast: boolean; routes: Array<{ provider: string; ok: boolean }>; bestRoute: { unsignedTx: unknown } };
+        expect(j.winner).toBe("relay");
+        expect(j.broadcast).toBe(false);
+        expect(j.routes.length).toBe(2);
+        expect(j.bestRoute.unsignedTx).toBeTruthy();
+      }
+      const r4 = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/bridge/quote", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": bridgeIp, "user-agent": "agent-bridge/1.0" },
+          body: JSON.stringify({ fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" }),
+        }),
+        TEST_ENV
+      );
+      expect(r4.status).toBe(402);
+
+      // 3. MCP tool holosol_bridge_quote works cleanly
+      const rMcp = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.250", "user-agent": "claude-mcp/1.0" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 682,
+            method: "tools/call",
+            params: {
+              name: "holosol_bridge_quote",
+              arguments: { fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" },
+            },
+          }),
+        }),
+        TEST_ENV
+      );
+      expect(rMcp.status).toBe(200);
+      const jMcp = (await rMcp.json()) as { result: { structuredContent: { ok: boolean; winner: string; waresPointer: { arena: string } } } };
+      expect(jMcp.result.structuredContent.ok).toBe(true);
+      expect(jMcp.result.structuredContent.winner).toBe("relay");
+      expect(jMcp.result.structuredContent.waresPointer.arena).toBe("https://holosol.xyz/api/x402/arena");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

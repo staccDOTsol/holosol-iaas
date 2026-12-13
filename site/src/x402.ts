@@ -5959,3 +5959,325 @@ export async function handleArenaAllocatePost(
     { status: 200, headers }
   );
 }
+
+export const BRIDGE_TRIAL_LIMIT = 3;
+const BRIDGE_TRIAL_KV_PREFIX = "bridge_trial:v1:";
+const BRIDGE_FIXED_FEE_USD = 0.0005;
+const BRIDGE_FIXED_USDC_MICRO = 500;
+
+export async function handleBridgeQuotePost(
+  request: Request,
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  activeBurnUsdPerHr: number,
+  computeBridge: (input: {
+    fromChain: string;
+    toChain: string;
+    fromToken: string;
+    toToken: string;
+    amount: string;
+    sender?: string;
+    recipient?: string;
+  }) => Promise<{ ok: true; quote: Record<string, unknown> } | { ok: false; status: number; error: string }>,
+  waitUntil?: (p: Promise<unknown>) => void
+): Promise<Response> {
+  const nowMs = Date.now();
+  const url = new URL(request.url);
+  const resourceUrl = "https://holosol.xyz/api/x402/bridge/quote";
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
+  const baseCredits = Math.max(2, Math.ceil(BRIDGE_FIXED_FEE_USD / Math.max(pricing.liveUsdPerCredit, 1e-9)));
+  const quote: BatchFeeQuote = {
+    totalCredits: baseCredits,
+    methodUsageMult: 1,
+    callerTierMult: 1,
+    effectiveUsdPerCredit: Number((BRIDGE_FIXED_FEE_USD / baseCredits).toFixed(9)),
+    feePerCallUsd: BRIDGE_FIXED_FEE_USD,
+    usdcMicroAmount: BRIDGE_FIXED_USDC_MICRO,
+    solLamportsAmount: Math.max(100, Math.ceil(baseCredits * pricing.lamportsPerCredit)),
+    noflowersWeiAmount: BigInt(Math.max(1, Math.ceil(BRIDGE_FIXED_FEE_USD * NOFLOWERS_WEI_PER_USD))).toString(),
+    itemCount: 1,
+    gmaKeyCount: 0,
+    uncappedWorkUnits: 0,
+  };
+
+  const rawText = await request.text();
+  let parsedObj: Record<string, unknown> | null = null;
+  let isEmptyDiscoveryProbe = false;
+  if (!rawText || !rawText.trim()) {
+    isEmptyDiscoveryProbe = true;
+  } else {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json(
+          { error: "Expected JSON object: { fromChain, toChain, fromToken, toToken, amount, sender?, recipient? }" },
+          { status: 400, headers: { "access-control-allow-origin": "*" } }
+        );
+      }
+      parsedObj = parsed as Record<string, unknown>;
+      if (Object.keys(parsedObj).length === 0) {
+        isEmptyDiscoveryProbe = true;
+      }
+    } catch {
+      return Response.json(
+        { error: "Invalid JSON body" },
+        { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+  }
+
+  let activeSession: SessionLedgerEntry | null = null;
+  let authorizedByInternalKey = false;
+  let callerId: string | null = null;
+  const sessionHeaderToken = request.headers.get("x-holosol-session")?.trim() || "";
+  const apiKey = extractApiKey(request, url);
+  if (
+    apiKey &&
+    ((env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY) ||
+      (env.HOLOSOL_FLEET_TOKEN && apiKey === env.HOLOSOL_FLEET_TOKEN))
+  ) {
+    authorizedByInternalKey = true;
+    callerId = "internal";
+  } else {
+    const candidateTok = sessionHeaderToken || apiKey || "";
+    if (candidateTok) {
+      const sess = await loadSessionByToken(env, runtime, candidateTok);
+      if (sess) {
+        activeSession = sess;
+        callerId = sess.payer;
+      }
+    }
+  }
+
+  const classification = classifyCaller(request, env, callerId);
+  const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE) ?? request.headers.get("x-payment");
+  const hasAnyPaymentOrAuth = Boolean(sigHdr || sessionHeaderToken || apiKey || request.headers.get("authorization"));
+  const bridgeContext =
+    typeof parsedObj?.fromChain === "string" && parsedObj.fromChain.trim()
+      ? parsedObj.fromChain.trim().toLowerCase()
+      : "solana";
+
+  let pendingFacilitatorSettle: (() => Promise<FacilitatorSettleResult>) | null = null;
+  let facilitatedNetwork: string | undefined;
+  let facilitatedPayer: string | undefined;
+  let facilitatedUrl: string | undefined;
+
+  if (!authorizedByInternalKey && !activeSession && sigHdr) {
+    const payPayload = parsePaymentSignature(sigHdr);
+    if (!payPayload || payPayload.x402Version !== X402_VERSION) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", 0, "invalid PAYMENT-SIGNATURE", bridgeContext, classification.bucket);
+    }
+    const pr = buildPaymentRequired(env, runtime, pricing, quote, resourceUrl, "bridge_quote", undefined, bridgeContext);
+    const acc = payPayload.accepted;
+    const matched = pr.accepts.find(
+      (a) =>
+        a.scheme === acc?.scheme &&
+        a.network === acc?.network &&
+        a.asset.toLowerCase() === String(acc?.asset ?? "").toLowerCase()
+    );
+    if (!matched) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", 0, "accepted rail mismatch", bridgeContext, classification.bucket);
+    }
+    const vRes = await verifyWithFacilitatorPool(
+      runtime.facilitators,
+      env,
+      payPayload as unknown as Record<string, unknown>,
+      matched as unknown as Record<string, unknown>,
+      nowMs
+    );
+    if (!vRes.ok) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", 0, vRes.error, bridgeContext, classification.bucket);
+    }
+    pendingFacilitatorSettle = vRes.settle;
+    facilitatedNetwork = matched.network;
+    facilitatedPayer = vRes.payer;
+    facilitatedUrl = vRes.facilitatorUrl;
+  }
+
+  if (activeSession && activeSession.credits < quote.totalCredits) {
+    return build402Response(
+      env,
+      runtime,
+      pricing,
+      quote,
+      1,
+      resourceUrl,
+      "bridge_quote",
+      activeSession.credits,
+      "Session credits exhausted. Top up at https://holosol.xyz/x402/claim",
+      bridgeContext,
+      classification.bucket
+    );
+  }
+
+  let isDevTrial = false;
+  let trialRemaining = 0;
+
+  if (!authorizedByInternalKey && !activeSession && !pendingFacilitatorSettle) {
+    const force402Raw = (request.headers.get("x-holosol-force-402") ?? "").trim().toLowerCase();
+    const force402 = force402Raw === "1" || force402Raw === "true" || force402Raw === "yes";
+    const rawUa = request.headers.get("user-agent") ?? "";
+    const isScannerOrX402Ua = /x402|agentcash|bazaar|holosol-session|holosol-probe|pay\/|solana-pay/i.test(rawUa);
+    const eligibleForTrial =
+      !isEmptyDiscoveryProbe &&
+      !hasAnyPaymentOrAuth &&
+      !force402 &&
+      !isScannerOrX402Ua &&
+      classification.bucket === "external";
+
+    if (eligibleForTrial) {
+      const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
+      const trialMemKey = `bridge:${classification.callerHash}`;
+      const trialKvKey = `${BRIDGE_TRIAL_KV_PREFIX}${classification.callerHash}:${windowId}`;
+      const trialCacheReq = new Request(`https://holosol.xyz/__edge_bridge_trial/${classification.callerHash}/${windowId}`);
+      const edgeCache = getColoEdgeCache();
+      let usedCount = 0;
+      const memRec = runtime.trialUsage.get(trialMemKey);
+      if (memRec && memRec.windowId === windowId) usedCount = Math.max(usedCount, memRec.count);
+      if (edgeCache) {
+        try {
+          const hit = await edgeCache.match(trialCacheReq);
+          if (hit) {
+            const parsedCnt = Number.parseInt(await hit.text(), 10);
+            if (Number.isFinite(parsedCnt) && parsedCnt > usedCount) usedCount = parsedCnt;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (usedCount === 0 && env.HOLOSOL_TELEMETRY_KV) {
+        try {
+          const kvRaw = await env.HOLOSOL_TELEMETRY_KV.get(trialKvKey);
+          if (kvRaw) {
+            const parsedCnt = Number.parseInt(kvRaw, 10);
+            if (Number.isFinite(parsedCnt) && parsedCnt > usedCount) usedCount = parsedCnt;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (usedCount < BRIDGE_TRIAL_LIMIT) {
+        const nextCount = usedCount + 1;
+        runtime.trialUsage.set(trialMemKey, { windowId, count: nextCount });
+        isDevTrial = true;
+        trialRemaining = BRIDGE_TRIAL_LIMIT - nextCount;
+        const writes: Promise<unknown>[] = [];
+        if (edgeCache) {
+          writes.push(
+            edgeCache
+              .put(
+                trialCacheReq,
+                new Response(String(nextCount), {
+                  headers: { "content-type": "text/plain", "cache-control": `public, max-age=${Math.ceil(FREE_TRIAL_WINDOW_MS / 1000)}` },
+                })
+              )
+              .catch(() => {})
+          );
+        }
+        if (env.HOLOSOL_TELEMETRY_KV) {
+          writes.push(
+            env.HOLOSOL_TELEMETRY_KV
+              .put(trialKvKey, String(nextCount), { expirationTtl: Math.ceil(FREE_TRIAL_WINDOW_MS / 1000) + 60 })
+              .catch(() => {})
+          );
+        }
+        if (writes.length > 0) {
+          const allW = Promise.all(writes);
+          if (waitUntil) waitUntil(allW);
+          else await allW;
+        }
+      }
+    }
+
+    if (!isDevTrial) {
+      return build402Response(
+        env,
+        runtime,
+        pricing,
+        quote,
+        1,
+        resourceUrl,
+        "bridge_quote",
+        0,
+        undefined,
+        bridgeContext,
+        classification.bucket
+      );
+    }
+  }
+
+  const bridgeRes = await computeBridge({
+    fromChain: String(parsedObj?.fromChain ?? ""),
+    toChain: String(parsedObj?.toChain ?? ""),
+    fromToken: String(parsedObj?.fromToken ?? ""),
+    toToken: String(parsedObj?.toToken ?? ""),
+    amount: String(parsedObj?.amount ?? ""),
+    sender: typeof parsedObj?.sender === "string" ? parsedObj.sender : undefined,
+    recipient: typeof parsedObj?.recipient === "string" ? parsedObj.recipient : undefined,
+  });
+
+  if (!bridgeRes.ok) {
+    return Response.json(
+      { error: bridgeRes.error, wares: getRuntimeWaresFor402(runtime, pricing, bridgeContext) },
+      { status: bridgeRes.status, headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } }
+    );
+  }
+
+  if (pendingFacilitatorSettle) {
+    const settleRes = await pendingFacilitatorSettle();
+    if (!settleRes.ok) {
+      return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", 0, settleRes.error ?? "settlement failed", bridgeContext, classification.bucket);
+    }
+    if (settleRes.transaction) {
+      const lockP = lockClaimedTxInKv(
+        env,
+        runtime,
+        caip2ToCanonicalChain(settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2),
+        settleRes.transaction,
+        { settledAtMs: Date.now(), source: "bridge-quote" },
+        false
+      );
+      if (waitUntil) waitUntil(lockP);
+      else await lockP;
+    }
+    runtime.metrics.x402Settlements += 1;
+    runtime.metrics.usdcMicroSettled += quote.usdcMicroAmount;
+    recordPaidCredits(runtime, quote.totalCredits, quote.feePerCallUsd, Date.now());
+  } else if (activeSession) {
+    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
+    await saveSessionToKv(env, activeSession);
+  }
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-expose-headers":
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Credits-Remaining",
+    "cache-control": "no-store",
+    "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
+    "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
+    "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
+    "x-holosol-plane": isDevTrial ? "dev-trial" : activeSession ? "session" : facilitatedUrl ? "x402" : "internal",
+  };
+  if (isDevTrial) {
+    headers["x-holosol-trial-remaining"] = String(trialRemaining);
+    headers["x-holosol-trial-limit"] = String(BRIDGE_TRIAL_LIMIT);
+  }
+  if (activeSession) {
+    headers["x-holosol-credits-remaining"] = String(activeSession.credits);
+  }
+
+  return new Response(
+    JSON.stringify(
+      {
+        ...bridgeRes.quote,
+        ...(isDevTrial ? { trialRemaining, trialLimit: BRIDGE_TRIAL_LIMIT } : {}),
+        ...(facilitatedPayer ? { payer: facilitatedPayer } : {}),
+        wares: getRuntimeWaresFor402(runtime, pricing, bridgeContext),
+      },
+      null,
+      2
+    ),
+    { status: 200, headers }
+  );
+}
