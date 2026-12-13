@@ -110,9 +110,83 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/caddy/Caddyfile <<'EOF'
+FLEET_SNAP_TOKEN="${HOLO_FLEET_SNAPSHOT_TOKEN:-$(openssl rand -hex 24)}"
+
+cat > /mnt/holosol/bin/holo-snapshot-manifest.py <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, re, time
+SNAP_DIR = "/mnt/holosol/snapshots"
+FULL_RE = re.compile(r"^snapshot-(\d+)-([A-Za-z0-9]+)\.tar\.(zst|bz2|gz)$")
+INC_RE = re.compile(r"^incremental-snapshot-(\d+)-(\d+)-([A-Za-z0-9]+)\.tar\.(zst|bz2|gz)$")
+now = int(time.time())
+fulls, incs = [], []
+if os.path.isdir(SNAP_DIR):
+    for name in os.listdir(SNAP_DIR):
+        p = os.path.join(SNAP_DIR, name)
+        if not os.path.isfile(p):
+            continue
+        st = os.stat(p)
+        m = FULL_RE.match(name)
+        if m:
+            fulls.append({"filename": name, "slot": int(m.group(1)), "hash": m.group(2), "bytes": st.st_size, "ageSeconds": max(0, now - int(st.st_mtime))})
+            continue
+        m = INC_RE.match(name)
+        if m:
+            incs.append({"filename": name, "baseSlot": int(m.group(1)), "slot": int(m.group(2)), "hash": m.group(3), "bytes": st.st_size, "ageSeconds": max(0, now - int(st.st_mtime))})
+fulls.sort(key=lambda x: x["slot"], reverse=True)
+incs.sort(key=lambda x: x["slot"], reverse=True)
+out = {
+    "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+    "accountsIndex": "compact-file",
+    "full": fulls[0] if fulls else None,
+    "incremental": incs[0] if incs else None,
+    "x402Manifest": "https://holosol.xyz/.well-known/x402.json",
+}
+tmp = os.path.join(SNAP_DIR, ".latest.json.tmp")
+with open(tmp, "w") as f:
+    json.dump(out, f, indent=2)
+os.replace(tmp, os.path.join(SNAP_DIR, "latest.json"))
+PYEOF
+chmod 755 /mnt/holosol/bin/holo-snapshot-manifest.py
+
+cat > /etc/systemd/system/holo-snapshot-manifest.service <<'EOF'
+[Unit]
+Description=Update Holosol compact snapshot latest.json manifest
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /mnt/holosol/bin/holo-snapshot-manifest.py
+EOF
+
+cat > /etc/systemd/system/holo-snapshot-manifest.timer <<'EOF'
+[Unit]
+Description=Refresh Holosol compact snapshot latest.json every 30s
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+[Install]
+WantedBy=timers.target
+EOF
+
+cat > /etc/caddy/Caddyfile <<EOF
 rpc.holosol.xyz {
-  reverse_proxy 127.0.0.1:8899
+  handle /snapshots/latest.json {
+    root * /mnt/holosol
+    file_server
+  }
+  @snap_fleet {
+    path /snapshots/*.tar.zst
+    header X-Holosol-Fleet-Token $FLEET_SNAP_TOKEN
+  }
+  handle @snap_fleet {
+    root * /mnt/holosol
+    file_server
+  }
+  handle /snapshots/*.tar.zst {
+    reverse_proxy 127.0.0.1:8899
+  }
+  handle {
+    reverse_proxy 127.0.0.1:8899
+  }
 }
 
 :8900 {
@@ -137,7 +211,7 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 
 systemctl daemon-reload
-systemctl enable --now holo-indexer holo-gw caddy
+systemctl enable --now holo-indexer holo-gw caddy holo-snapshot-manifest.timer
 
 # Build agave-validator across all 64 threads on 7975WX (~70 seconds!)
 git clone --depth 1 --branch main https://github.com/staccDOTsol/agave.git /opt/holosol-agave
@@ -165,6 +239,11 @@ ExecStart=/mnt/holosol/bin/agave-validator \
   --ledger /mnt/ledger/ledger \
   --accounts /mnt/holosol/accounts \
   --snapshots /mnt/holosol/snapshots \
+  --accounts-index-limit compact-file \
+  --full-snapshot-interval-slots 25000 \
+  --incremental-snapshot-interval-slots 200 \
+  --maximum-full-snapshots-to-retain 1 \
+  --maximum-incremental-snapshots-to-retain 2 \
   --gossip-low-bandwidth \
   --full-rpc-api \
   --enable-rpc-transaction-history \

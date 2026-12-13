@@ -72,11 +72,14 @@ ADMIN_SECRET="${HOLO_ADMIN_SECRET:-$(openssl rand -hex 24)}"
 FEE_SEED="${HOLO_FEE_PAYER_SEED_HEX:-$(openssl rand -hex 32)}"
 TORO_KEY="${HOLO_TOROSOL_KEY:-hk_torosol_prod_$(openssl rand -hex 12)}"
 
+PUBLIC_IP="${HOLO_PUBLIC_IP:-$(curl -4 -fsS --max-time 5 https://ifconfig.me || hostname -I | awk '{print $1}')}"
+FLEET_SNAP_TOKEN="${HOLO_FLEET_SNAPSHOT_TOKEN:-$(openssl rand -hex 24)}"
+
 cat > /etc/holosol/gw.env <<EOF
-HOLO_GW_BIND=127.0.0.1:8080
+HOLO_GW_BIND=0.0.0.0:8899
 HOLO_PUBLIC_URL=https://rpc.holosol.xyz
-HOLO_LEAF_URLS=http://127.0.0.1:8899
-HOLO_LEAF_WS_URLS=ws://127.0.0.1:8900
+HOLO_LEAF_URLS=http://127.0.0.1:18899
+HOLO_LEAF_WS_URLS=ws://127.0.0.1:18900
 HOLO_INDEXER_URL=http://127.0.0.1:8891
 HOLO_MAX_SLOT_LAG=8
 HOLO_PAY_TO_USDC=EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv
@@ -101,7 +104,7 @@ Environment=HOLO_INDEXER_BIND=127.0.0.1:8891
 Environment=HOLO_INDEXER_DATA_DIR=/mnt/holosol/indexer-db
 Environment=HOLO_ARCHIVE_DIR=/mnt/archive/e8
 Environment=HOLO_READER_BIN=/usr/local/bin/holosol-geyser-read
-Environment=HOLO_LIVE_FEEDER_WS=ws://127.0.0.1:8900
+Environment=HOLO_LIVE_FEEDER_WS=ws://127.0.0.1:18900
 ExecStart=/mnt/holosol/bin/holo-indexer
 Restart=always
 RestartSec=3
@@ -127,14 +130,106 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/caddy/Caddyfile <<'EOF'
+cat > /mnt/holosol/bin/holo-snapshot-manifest.py <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, re, time
+SNAP_DIR = "/mnt/holosol/snapshots"
+FULL_RE = re.compile(r"^snapshot-(\d+)-([A-Za-z0-9]+)\.tar\.(zst|bz2|gz)$")
+INC_RE = re.compile(r"^incremental-snapshot-(\d+)-(\d+)-([A-Za-z0-9]+)\.tar\.(zst|bz2|gz)$")
+now = int(time.time())
+fulls, incs = [], []
+if os.path.isdir(SNAP_DIR):
+    for name in os.listdir(SNAP_DIR):
+        p = os.path.join(SNAP_DIR, name)
+        if not os.path.isfile(p):
+            continue
+        st = os.stat(p)
+        m = FULL_RE.match(name)
+        if m:
+            fulls.append({"filename": name, "slot": int(m.group(1)), "hash": m.group(2), "bytes": st.st_size, "ageSeconds": max(0, now - int(st.st_mtime))})
+            continue
+        m = INC_RE.match(name)
+        if m:
+            incs.append({"filename": name, "baseSlot": int(m.group(1)), "slot": int(m.group(2)), "hash": m.group(3), "bytes": st.st_size, "ageSeconds": max(0, now - int(st.st_mtime))})
+fulls.sort(key=lambda x: x["slot"], reverse=True)
+incs.sort(key=lambda x: x["slot"], reverse=True)
+out = {
+    "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+    "accountsIndex": "compact-file",
+    "full": fulls[0] if fulls else None,
+    "incremental": incs[0] if incs else None,
+    "x402Manifest": "https://holosol.xyz/.well-known/x402.json",
+}
+tmp = os.path.join(SNAP_DIR, ".latest.json.tmp")
+with open(tmp, "w") as f:
+    json.dump(out, f, indent=2)
+os.replace(tmp, os.path.join(SNAP_DIR, "latest.json"))
+PYEOF
+chmod 755 /mnt/holosol/bin/holo-snapshot-manifest.py
+
+cat > /etc/systemd/system/holo-snapshot-manifest.service <<'EOF'
+[Unit]
+Description=Update Holosol compact snapshot latest.json manifest
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /mnt/holosol/bin/holo-snapshot-manifest.py
+EOF
+
+cat > /etc/systemd/system/holo-snapshot-manifest.timer <<'EOF'
+[Unit]
+Description=Refresh Holosol compact snapshot latest.json every 30s
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+[Install]
+WantedBy=timers.target
+EOF
+
+cat > /etc/caddy/Caddyfile <<EOF
 rpc.holosol.xyz {
-  reverse_proxy 127.0.0.1:8080
+  handle /snapshots/latest.json {
+    root * /mnt/holosol
+    file_server
+  }
+  @snap_fleet {
+    path /snapshots/*.tar.zst
+    header X-Holosol-Fleet-Token $FLEET_SNAP_TOKEN
+  }
+  handle @snap_fleet {
+    root * /mnt/holosol
+    file_server
+  }
+  handle /snapshots/*.tar.zst {
+    reverse_proxy 127.0.0.1:8899
+  }
+  handle {
+    reverse_proxy 127.0.0.1:8899
+  }
+}
+
+:8900 {
+  rewrite * /ws
+  reverse_proxy 127.0.0.1:8899
+}
+
+:8545 {
+  rewrite * /evm/ethereum
+  reverse_proxy 127.0.0.1:8899
 }
 EOF
 
+if command -v ufw >/dev/null 2>&1; then
+  ufw allow 80/tcp || true
+  ufw allow 443/tcp || true
+  ufw allow 8899/tcp || true
+  ufw allow 8900/tcp || true
+  ufw allow 8545/tcp || true
+  ufw allow 8000:8030/tcp || true
+  ufw allow 8000:8030/udp || true
+fi
+
 systemctl daemon-reload
-systemctl enable --now holo-indexer holo-gw caddy
+systemctl enable --now holo-indexer holo-gw caddy holo-snapshot-manifest.timer
 
 echo "=== [5/7] Build staccDOTsol/agave (main) validator + Holosol E8-LZ4 Geyser plugin ==="
 if [ ! -d /opt/holosol-agave ]; then
@@ -159,7 +254,7 @@ cat > /etc/holosol/geyser.json <<'EOF'
 }
 EOF
 
-cat > /etc/systemd/system/holo-agave.service <<'EOF'
+cat > /etc/systemd/system/holo-agave.service <<EOF
 [Unit]
 Description=Holosol Non-Voting Mainnet Agave Leaf + E8-LZ4 Geyser Archive
 After=network-online.target
@@ -176,13 +271,17 @@ ExecStart=/mnt/holosol/bin/agave-validator \
   --accounts /mnt/holosol/accounts \
   --snapshots /mnt/holosol/snapshots \
   --accounts-index-limit compact-file \
+  --full-snapshot-interval-slots 25000 \
+  --incremental-snapshot-interval-slots 200 \
+  --maximum-full-snapshots-to-retain 1 \
+  --maximum-incremental-snapshots-to-retain 2 \
   --gossip-low-bandwidth \
   --full-rpc-api \
   --enable-rpc-transaction-history \
   --geyser-plugin-config /etc/holosol/geyser.json \
-  --private-rpc \
   --rpc-bind-address 127.0.0.1 \
-  --rpc-port 8899 \
+  --rpc-port 18899 \
+  --public-rpc-address ${PUBLIC_IP}:8899 \
   --dynamic-port-range 8000-8030 \
   --known-validator 7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2 \
   --known-validator GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ \
@@ -213,4 +312,4 @@ systemctl enable --now holo-agave
 echo "=== BOOTSTRAP COMPLETE ==="
 echo "NODE_IDENTITY=$(/mnt/holosol/bin/solana-keygen pubkey /etc/holosol/identity.json)"
 echo "TOROSOL_API_KEY=$TORO_KEY"
-curl -fsS http://127.0.0.1:8080/health && echo ""
+curl -fsS http://127.0.0.1:8899/health && echo ""
