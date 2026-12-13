@@ -21,8 +21,14 @@ pub struct RoutedResult {
 }
 
 fn classify_leaf_origin(url: &str) -> &'static str {
-    if url.contains("127.0.0.1:18899") || url.contains("127.0.0.1:8899") || url.contains("localhost:18899") || url.contains("localhost:8899") {
+    if url.contains("127.0.0.1:18899")
+        || url.contains("127.0.0.1:8899")
+        || url.contains("localhost:18899")
+        || url.contains("localhost:8899")
+    {
         "local-agave"
+    } else if url.contains("127.0.0.1:28898") || url.contains("chi1.holosol.xyz") {
+        "chi1-agave"
     } else {
         "upstream-leaf"
     }
@@ -125,7 +131,11 @@ async fn execute_on_plane(
                 .metrics
                 .total_plane2_indexer
                 .fetch_add(1, Ordering::Relaxed);
-            let body = post_json_rpc(state, &state.cfg.indexer_url, req).await;
+            let mut body = post_json_rpc(state, &state.cfg.indexer_url, req).await;
+            if is_upstream_error_response(&body) {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                body = post_json_rpc(state, &state.cfg.indexer_url, req).await;
+            }
             RoutedResult {
                 body,
                 plane_label: "plane2-indexer",
@@ -151,17 +161,41 @@ async fn execute_on_plane(
                 .metrics
                 .total_plane1_leaf
                 .fetch_add(1, Ordering::Relaxed);
-            let leaf = state.pick_leaf_http(api_key);
-            let leaf_origin = classify_leaf_origin(&leaf);
-            let leaf_body = post_json_rpc(state, &leaf, req).await;
+            let chain = state.leaf_http_failover_chain(api_key);
+            let mut last_body = Bytes::new();
+            let mut last_origin = "upstream-leaf";
+            let mut last_url = String::new();
+            let mut succeeded = false;
 
-            // Transparent fallback to Plane 3/2 indexer/upstream when local leaf returns an RPC/transport error
-            // or pruned/null slot on archive-fallback methods (never double-call if leaf == fallback URL).
+            for (attempt, leaf) in chain.iter().enumerate() {
+                let origin = classify_leaf_origin(leaf);
+                let body = post_json_rpc(state, leaf, req).await;
+                if !is_upstream_error_response(&body) {
+                    last_body = body;
+                    last_origin = origin;
+                    last_url = leaf.clone();
+                    succeeded = true;
+                    if attempt > 0 {
+                        return RoutedResult {
+                            body: last_body,
+                            plane_label: "plane1-failover",
+                            leaf_origin: last_origin,
+                            cache_hit: false,
+                        };
+                    }
+                    break;
+                }
+                last_body = body;
+                last_origin = origin;
+                last_url = leaf.clone();
+            }
+
+            // Transparent fallback to Plane 3/2 indexer/upstream on HTTP 429/5xx, RPC/transport error,
+            // or pruned/null slot on archive-fallback methods (never double-call same URL).
             let fallback_url = state.cfg.archive_endpoint();
-            let leaf_errored = is_upstream_error_response(&leaf_body);
             let needs_archive =
-                supports_archive_fallback(&req.method) && should_fallback_to_archive(&leaf_body);
-            if fallback_url != leaf && (leaf_errored || needs_archive) {
+                supports_archive_fallback(&req.method) && should_fallback_to_archive(&last_body);
+            if fallback_url != last_url && (!succeeded || needs_archive) {
                 state
                     .metrics
                     .total_plane3_archive
@@ -170,7 +204,7 @@ async fn execute_on_plane(
                 if !is_upstream_error_response(&arch_body) {
                     return RoutedResult {
                         body: arch_body,
-                        plane_label: if leaf_errored {
+                        plane_label: if !succeeded {
                             "plane1-fallback"
                         } else {
                             "plane3-archive"
@@ -182,9 +216,9 @@ async fn execute_on_plane(
             }
 
             RoutedResult {
-                body: leaf_body,
+                body: last_body,
                 plane_label: "plane1-leaf",
-                leaf_origin,
+                leaf_origin: last_origin,
                 cache_hit: false,
             }
         }
@@ -266,24 +300,42 @@ fn should_fallback_to_archive(body: &[u8]) -> bool {
 
 async fn post_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcRequest) -> Bytes {
     match state.http.post(url).json(req).send().await {
-        Ok(resp) => match resp.bytes().await {
-            Ok(b) if !b.is_empty() => b,
-            Ok(_) => Bytes::from(
-                serde_json::to_vec(&jsonrpc_error(req.id.clone(), -32603, "empty upstream body"))
-                    .unwrap(),
-            ),
-            Err(e) => {
-                warn!(url = %url, error = %e, "upstream body read failed");
-                Bytes::from(
+        Ok(resp) => {
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                warn!(url = %url, status = %status, method = %req.method, "upstream RPC returned 429/5xx; triggering failover");
+                return Bytes::from(
                     serde_json::to_vec(&jsonrpc_error(
                         req.id.clone(),
                         -32603,
-                        "upstream RPC read error",
+                        "upstream RPC rate-limited or unavailable",
                     ))
                     .unwrap(),
-                )
+                );
             }
-        },
+            match resp.bytes().await {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => Bytes::from(
+                    serde_json::to_vec(&jsonrpc_error(
+                        req.id.clone(),
+                        -32603,
+                        "empty upstream body",
+                    ))
+                    .unwrap(),
+                ),
+                Err(e) => {
+                    warn!(url = %url, error = %e, "upstream body read failed");
+                    Bytes::from(
+                        serde_json::to_vec(&jsonrpc_error(
+                            req.id.clone(),
+                            -32603,
+                            "upstream RPC read error",
+                        ))
+                        .unwrap(),
+                    )
+                }
+            }
+        }
         Err(e) => {
             warn!(url = %url, error = %e, "upstream RPC connect failed");
             Bytes::from(

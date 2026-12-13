@@ -16,11 +16,15 @@ use crate::{
 };
 use axum::{
     Json,
+    body::Body,
     extract::{
         Query, State,
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        ws::{
+            CloseFrame, Message, WebSocket, WebSocketUpgrade,
+            rejection::WebSocketUpgradeRejection,
+        },
     },
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -47,11 +51,17 @@ pub struct WsQuery {
 }
 
 pub async fn handle_ws_upgrade(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    method: Method,
     State(state): State<Arc<AppState>>,
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
 ) -> Response {
+    // Plain non-WebSocket GET/HEAD / (browsers, WhatsApp/Twitter link previews, agents, curl):
+    // return rich 200 OG HTML or JSON discovery + live 2-slot wares parlay instead of 400!
+    let Ok(ws) = ws else {
+        return handle_plain_root_discovery(&state, &method, &headers);
+    };
     // 1. Resolve API key via ticket / query / Authorization / PAYMENT-SIGNATURE / Sec-WebSocket-Protocol
     let mut active_key: Option<String> = query
         .api_key
@@ -412,4 +422,187 @@ async fn send_ws_payment_warning(
         }
     });
     ws.send(Message::Text(notif.to_string().into())).await
+}
+
+fn prefers_html_preview(headers: &HeaderMap) -> bool {
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if accept.contains("application/json") && !accept.contains("text/html") {
+        return false;
+    }
+    if accept.contains("text/html") {
+        return true;
+    }
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ua.contains("whatsapp")
+        || ua.contains("twitterbot")
+        || ua.contains("discordbot")
+        || ua.contains("telegrambot")
+        || ua.contains("slackbot")
+        || ua.contains("facebookexternalhit")
+}
+
+fn handle_plain_root_discovery(state: &AppState, method: &Method, headers: &HeaderMap) -> Response {
+    let live_slot = state
+        .leaf_health
+        .iter()
+        .filter(|e| e.healthy)
+        .map(|e| e.slot)
+        .max()
+        .unwrap_or(0);
+    let node_id = &state.cfg.node_id;
+    let region = state.cfg.node_region_label();
+    let base = state.cfg.public_url.trim_end_matches('/');
+
+    if prefers_html_preview(headers) {
+        let html = format!(
+            r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Holosol SuperRPC ({node_id} · {region})</title>
+<meta name="description" content="Bare-metal Solana + 13 EVM chain x402 v2 SuperRPC, compact mainnet snapshots, and verifiable AI agent arena. Zero signup, pay per call or Zero-SDK /x402/claim.">
+<meta property="og:title" content="Holosol SuperRPC ({node_id})">
+<meta property="og:description" content="Live slot {live_slot} · 14 chains · 100x+ limits · Compact snapshots · x402 v2 & Zero-SDK /x402/claim">
+<meta property="og:image" content="https://holosol.xyz/og.png?v=2">
+<meta property="og:url" content="https://holosol.xyz">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="payment" href="https://holosol.xyz/.well-known/x402.json">
+<link rel="mcp" href="https://holosol.xyz/mcp">
+<link rel="llms" href="https://holosol.xyz/llms.txt">
+<style>body{{margin:0;background:#070a0f;color:#eef3fb;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;display:grid;place-items:center;min-height:100vh}}main{{max-width:560px;padding:28px;border:1px solid #1e2a3a;border-radius:14px;background:#0c121b}}h1{{margin:0 0 8px;font-size:20px}}p{{margin:6px 0;color:#9fb0c7;font-size:13px}}code{{background:#131d2b;padding:3px 6px;border-radius:6px;color:#7cf5b5}}a.cta{{display:inline-block;margin-top:14px;padding:10px 16px;border-radius:8px;background:#19d27c;color:#05110b;font-weight:700;text-decoration:none}}</style>
+</head><body><main>
+<h1>{node_id} · {region}</h1>
+<p>LIVE SLOT <code>{live_slot}</code> · STATUS <code>OK</code> · x402 v2 + ZERO-SDK</p>
+<p>RPC: <code>POST {base}/</code> · Snapshots: <code>{base}/snapshots/latest.json</code></p>
+<p>Local bridge: <code>curl -fsSL https://holosol.xyz/proxy.mjs | node</code></p>
+<a class="cta" href="https://holosol.xyz">Open Holosol SuperRPC &amp; Arena →</a>
+</main></body></html>"#
+        );
+        let body = if *method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(html)
+        };
+        let mut resp = Response::new(body);
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert("vary", HeaderValue::from_static("Accept"));
+        return resp;
+    }
+
+    let payload = json!({
+        "status": "ok",
+        "node": node_id,
+        "region": region,
+        "slot": live_slot,
+        "protocol": "x402-v2",
+        "rpcEndpoint": format!("{base}/"),
+        "wsEndpoint": format!("{}/ws", base.replace("https://", "wss://").replace("http://", "ws://")),
+        "genesisEndpoint": format!("{base}/genesis.tar.bz2"),
+        "snapshotEndpoint": format!("{base}/snapshot.tar.bz2"),
+        "snapshotsManifest": format!("{base}/snapshots/latest.json"),
+        "zeroSdkClaim": "https://holosol.xyz/x402/claim",
+        "proxyCommand": "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+        "discovery": "https://holosol.xyz/.well-known/x402.json",
+        "mcp": "https://holosol.xyz/mcp",
+        "arena": "https://holosol.xyz/api/x402/arena",
+        "wares": crate::wares::wares_for_context(state, "solana"),
+    });
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(serde_json::to_vec(&payload).unwrap_or_default())
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut()
+        .insert("vary", HeaderValue::from_static("Accept"));
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GwConfig;
+    use axum::{Router, routing::get};
+    use clap::Parser;
+    use http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn plain_get_root_returns_200_html_or_json_wares_instead_of_400() {
+        let snap = format!("/tmp/holo-gw-ws-root-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap.clone();
+        cfg.node_id = "holosol-chi-1".into();
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/", get(handle_ws_upgrade).head(handle_ws_upgrade))
+            .with_state(state);
+
+        // 1. WhatsApp / Twitterbot / Browser GET / -> 200 HTML with OG image
+        let r_wa = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("user-agent", "WhatsApp/2.23")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_wa.status(), StatusCode::OK);
+        assert!(r_wa.headers().get("content-type").unwrap().to_str().unwrap().contains("text/html"));
+        let wa_bytes = axum::body::to_bytes(r_wa.into_body(), 1024 * 1024).await.unwrap();
+        let wa_html = String::from_utf8_lossy(&wa_bytes);
+        assert!(wa_html.contains("og:image"));
+        assert!(wa_html.contains("https://holosol.xyz/og.png?v=2"));
+
+        // 2. Agent / curl GET / -> 200 JSON with 2-slot wares.parlay
+        let r_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_json.status(), StatusCode::OK);
+        let jb = axum::body::to_bytes(r_json.into_body(), 1024 * 1024).await.unwrap();
+        let jv: Value = serde_json::from_slice(&jb).unwrap();
+        assert_eq!(jv["status"], "ok");
+        assert_eq!(jv["node"], "holosol-chi-1");
+        assert_ne!(
+            jv["wares"]["parlay"]["relevant"]["gameId"],
+            jv["wares"]["parlay"]["spotlight"]["gameId"]
+        );
+
+        // 3. HEAD / -> 200 empty body
+        let r_head = app
+            .oneshot(Request::builder().method("HEAD").uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_head.status(), StatusCode::OK);
+        let hb = axum::body::to_bytes(r_head.into_body(), 1024 * 1024).await.unwrap();
+        assert!(hb.is_empty());
+
+        let _ = std::fs::remove_file(&snap);
+    }
 }

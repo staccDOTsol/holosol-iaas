@@ -1602,4 +1602,69 @@ mod tests {
 
         let _ = std::fs::remove_file(&snap_path);
     }
+
+    #[tokio::test]
+    async fn upstream_429_and_503_automatically_fail_over_without_returning_429() {
+        use axum::routing::post;
+
+        let bad_leaf = Router::new().route(
+            "/",
+            post(|| async { (StatusCode::TOO_MANY_REQUESTS, "rate limited") }),
+        );
+        let bad_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_url = format!("http://{}", bad_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(bad_l, bad_leaf).await;
+        });
+
+        let good_leaf = Router::new().route(
+            "/",
+            post(|Json(req): Json<holo_common::rpc::JsonRpcRequest>| async move {
+                Json(json!({"jsonrpc":"2.0","id":req.id,"result":481_060_000u64}))
+            }),
+        );
+        let good_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_url = format!("http://{}", good_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(good_l, good_leaf).await;
+        });
+
+        let snap_path = format!("/tmp/holo-gw-429-failover-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.leaf_urls = vec![bad_url, good_url];
+        cfg.fleet_token = Some("fleet-tok-429".into());
+        let state = AppState::new(cfg);
+        // Pin index 0 (bad_429_url) as primary healthy leaf so attempt 0 ALWAYS hits HTTP 429 first
+        if let Some(mut lh0) = state.leaf_health.get_mut(&0) {
+            lh0.healthy = true;
+            lh0.slot = 481_060_000;
+        }
+        if let Some(mut lh1) = state.leaf_health.get_mut(&1) {
+            lh1.healthy = false;
+        }
+        let app = Router::new()
+            .route("/", post(handle_rpc_post))
+            .with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-429")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":9,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-holosol-plane").unwrap(), "plane1-failover");
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["result"], 481_060_000u64);
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
 }

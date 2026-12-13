@@ -1188,6 +1188,33 @@ impl AppState {
         candidates[idx].clone()
     }
 
+    /// Returns ordered leaf URLs (primary healthy leaf first, followed by remaining configured leaves)
+    /// so `router.rs` can immediately fail over on HTTP 429 / 5xx without dropping a single call.
+    pub fn leaf_http_failover_chain(&self, api_key: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.pick_leaf_http(api_key);
+        out.push(primary.clone());
+        let mut healthy_others: Vec<(usize, String)> = self
+            .leaf_health
+            .iter()
+            .filter(|e| e.healthy && e.http_url != primary)
+            .map(|e| (*e.key(), e.http_url.clone()))
+            .collect();
+        healthy_others.sort_by_key(|(idx, _)| *idx);
+        for (_, u) in healthy_others {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        for u in &self.cfg.leaf_urls {
+            let trimmed = u.trim().to_string();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
     pub fn pick_leaf_ws(&self, api_key: Option<&str>) -> String {
         if let Some(k) = api_key
             && let Some(rec) = self.tenants.get(k)

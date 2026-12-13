@@ -61,9 +61,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let app = Router::new()
-        // Unified Solana RPC HTTP (POST /) & WebSocket (GET / + GET /ws) on one single domain!
-        .route("/", post(http_rpc::handle_rpc_post).get(ws_rpc::handle_ws_upgrade))
-        .route("/ws", get(ws_rpc::handle_ws_upgrade))
+        // Unified Solana RPC HTTP (POST /), WebSocket (GET / Upgrade), & Plain GET/HEAD Discovery on one domain!
+        .route(
+            "/",
+            post(http_rpc::handle_rpc_post)
+                .get(ws_rpc::handle_ws_upgrade)
+                .head(ws_rpc::handle_ws_upgrade),
+        )
+        .route(
+            "/ws",
+            get(ws_rpc::handle_ws_upgrade).head(ws_rpc::handle_ws_upgrade),
+        )
         // Multi-chain EVM JSON-RPC 2.0 over x402 v2 (`elysium`, `base`, `ethereum`, `hyperevm`, `arbitrum`, ...)
         .route("/evm/{chain}", post(evm_rpc::handle_evm_rpc_post))
         .route("/evm/{chain}/health", get(evm_rpc::handle_evm_health))
