@@ -25,6 +25,7 @@ import {
   SOLANA_MAINNET_CAIP2,
   USDC_MAINNET_MINT,
   buildVoucherCanonicalMessage,
+  classifyCaller,
   createEdgeRuntime,
   decodeHeaderJson,
   encodeHeaderJson,
@@ -634,5 +635,84 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("strict STACC vs EXTERNAL PMF attribution never pollutes pmf.external", async () => {
+    const envWithFleet: GatewayEnv = { ...TEST_ENV, HOLOSOL_FLEET_TOKEN: "fleet_tok_test" };
+    const rt = createEdgeRuntime();
+
+    // 1. UI self-probe header -> stacc
+    expect(
+      classifyCaller(
+        new Request("https://holosol.xyz/rpc", { headers: { "x-holosol-source": "stacc-probe" } }),
+        envWithFleet
+      ).bucket
+    ).toBe("stacc");
+    // 2. Stacc Origin / ?app= -> stacc
+    expect(
+      classifyCaller(
+        new Request("https://holosol.xyz/rpc", { headers: { origin: "https://torosol.fun" } }),
+        envWithFleet
+      ).bucket
+    ).toBe("stacc");
+    expect(
+      classifyCaller(new Request("https://holosol.xyz/rpc?app=staccgoldmine.fun"), envWithFleet).bucket
+    ).toBe("stacc");
+    // 3. Cherry fleet IP -> stacc
+    expect(
+      classifyCaller(
+        new Request("https://holosol.xyz/rpc", { headers: { "cf-connecting-ip": "84.32.208.76" } }),
+        envWithFleet
+      ).bucket
+    ).toBe("stacc");
+    // 4. Fleet Bearer token -> stacc
+    expect(
+      classifyCaller(
+        new Request("https://holosol.xyz/rpc", { headers: { authorization: "Bearer fleet_tok_test" } }),
+        envWithFleet
+      ).bucket
+    ).toBe("stacc");
+    // 5. Stacc operator wallet -> stacc
+    expect(
+      classifyCaller(new Request("https://holosol.xyz/rpc"), envWithFleet, "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth").bucket
+    ).toBe("stacc");
+    // 6. Real third-party caller -> external
+    expect(
+      classifyCaller(
+        new Request("https://holosol.xyz/rpc", { headers: { "cf-connecting-ip": "203.0.113.42", origin: "https://random-agent.ai" } }),
+        envWithFleet,
+        "9xRandomExternalWallet111111111111111111111"
+      ).bucket
+    ).toBe("external");
+
+    // Fire stacc self-probe -> MUST NOT increment external
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-holosol-source": "stacc-probe" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+      }),
+      envWithFleet,
+      rt
+    );
+    expect(rt.metrics.stacc.reqs).toBe(1);
+    expect(rt.metrics.stacc.challenges402).toBe(1);
+    expect(rt.metrics.external.reqs).toBe(0);
+    expect(rt.metrics.external.challenges402).toBe(0);
+
+    // Fire third-party external call -> increments external only
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.99" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
+      }),
+      envWithFleet,
+      rt
+    );
+    expect(rt.metrics.external.reqs).toBe(1);
+    expect(rt.metrics.external.challenges402).toBe(1);
+    expect(rt.metrics.external.uniqueCallerHashes.size).toBe(1);
+    expect(rt.metrics.stacc.reqs).toBe(1);
   });
 });

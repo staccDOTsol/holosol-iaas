@@ -91,7 +91,20 @@ export const UNCAPPED_METHODS_DISCOVERY = {
   },
   eth_getLogs: {
     endpointTemplate: "https://holosol.xyz/evm/{chain}",
-    supportedChains: ["base", "ethereum", "arbitrum", "hyperevm", "elysium"],
+    supportedChains: [
+      "ethereum",
+      "base",
+      "arbitrum",
+      "optimism",
+      "polygon",
+      "avalanche",
+      "bnb",
+      "monad",
+      "sei",
+      "xlayer",
+      "hyperevm",
+      "elysium",
+    ],
     maxBlockSpan: MAX_ETH_GET_LOGS_SPAN,
     upstreamChunkBlocks: UPSTREAM_ETH_GET_LOGS_CHUNK,
     autoSplit: true,
@@ -105,11 +118,33 @@ export const UNCAPPED_METHODS_DISCOVERY = {
 };
 
 export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
-  base: "https://mainnet.base.org",
   ethereum: "https://ethereum-rpc.publicnode.com",
+  base: "https://mainnet.base.org",
   arbitrum: "https://arb1.arbitrum.io/rpc",
+  optimism: "https://mainnet.optimism.io",
+  polygon: "https://polygon-bor-rpc.publicnode.com",
+  avalanche: "https://api.avax.network/ext/bc/C/rpc",
+  bnb: "https://bsc-rpc.publicnode.com",
+  monad: "https://rpc.monad.xyz",
+  sei: "https://evm-rpc.sei-apis.com",
+  xlayer: "https://rpc.xlayer.tech",
   hyperevm: "https://rpc.hyperliquid.xyz/evm",
   elysium: "https://rpc.montramarkets.xyz",
+};
+
+export const EVM_CHAIN_IDS_HEX: Record<string, string> = {
+  ethereum: "0x1",
+  base: "0x2105",
+  arbitrum: "0xa4b1",
+  optimism: "0xa",
+  polygon: "0x89",
+  avalanche: "0xa86a",
+  bnb: "0x38",
+  monad: "0x8f",
+  sei: "0x531",
+  xlayer: "0xc4",
+  hyperevm: "0x3e7",
+  elysium: "0x1863d",
 };
 
 const MAX_CHUNK_CONCURRENCY = 6;
@@ -129,6 +164,101 @@ export interface GatewayEnv extends FacilitatorEnv {
   REPO_IAAS: string;
   HELIUS_RPC_URL?: string;
   INTERNAL_API_KEY?: string;
+  HOLOSOL_FLEET_TOKEN?: string;
+}
+
+export const STACC_DOMAINS = [
+  "holosol.xyz",
+  "torosol.fun",
+  "staccgoldmine.fun",
+  "noflowers.fyi",
+  "surebets.fun",
+  "kash-dash.jarettrsdunn.workers.dev",
+  "lp-gobbler",
+];
+
+export const STACC_WALLET_PREFIXES = [
+  "331nEBz4",
+  "12Nqk2jy",
+  "EimgziyP",
+  "0x8A1938",
+  "Fy61NWq",
+];
+
+export const CHERRY_FLEET_IPS = new Set(["84.32.208.76", "84.32.151.122"]);
+
+export type CallerBucket = "stacc" | "external";
+
+export interface CallerClassification {
+  bucket: CallerBucket;
+  appLabel: string;
+  callerHash: string;
+}
+
+function shortFnvHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function matchStaccDomain(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  for (const d of STACC_DOMAINS) {
+    if (lower.includes(d)) return d;
+  }
+  return null;
+}
+
+function matchStaccWallet(payer: string | null | undefined): boolean {
+  if (!payer) return false;
+  const lower = payer.toLowerCase();
+  return STACC_WALLET_PREFIXES.some((p) => lower.startsWith(p.toLowerCase()));
+}
+
+/**
+ * Strictly separates STACC / adjacent internal dogfood from TRUE EXTERNAL non-stacc PMF.
+ * Stores only salted/hashed caller identifiers (zero raw IPs or PII).
+ */
+export function classifyCaller(
+  request: Request,
+  env: GatewayEnv,
+  payer?: string | null
+): CallerClassification {
+  const url = new URL(request.url);
+  const ip = request.headers.get("cf-connecting-ip")?.trim() ?? "";
+  const ua = request.headers.get("user-agent")?.trim() ?? "";
+  const sourceHdr = request.headers.get("x-holosol-source")?.trim().toLowerCase() ?? "";
+  const origin = request.headers.get("origin");
+  const referer = request.headers.get("referer");
+  const appParam = url.searchParams.get("app");
+  const apiKey = extractApiKey(request, url);
+  const callerHash = shortFnvHash(`holosol-pmf-salt:${payer || ip || ua || "anon"}`);
+
+  if (
+    apiKey &&
+    ((env.HOLOSOL_FLEET_TOKEN && apiKey === env.HOLOSOL_FLEET_TOKEN) ||
+      (env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY))
+  ) {
+    return { bucket: "stacc", appLabel: appParam || "fleet-token", callerHash };
+  }
+  if (sourceHdr === "stacc-probe" || sourceHdr.startsWith("stacc")) {
+    return { bucket: "stacc", appLabel: "holosol.xyz-probe", callerHash };
+  }
+  const dom = matchStaccDomain(appParam) ?? matchStaccDomain(origin) ?? matchStaccDomain(referer);
+  if (dom) {
+    return { bucket: "stacc", appLabel: dom, callerHash };
+  }
+  if (matchStaccWallet(payer)) {
+    return { bucket: "stacc", appLabel: "stacc-wallet", callerHash };
+  }
+  if (ip && CHERRY_FLEET_IPS.has(ip)) {
+    return { bucket: "stacc", appLabel: "cherry-fleet", callerHash };
+  }
+  return { bucket: "external", appLabel: appParam || "external", callerHash };
 }
 
 export interface JsonRpcRequest {
@@ -148,6 +278,15 @@ export interface CallerUsageEntry extends CallerUsageStats {
   totalCalls: number;
 }
 
+export interface BucketMetricsState {
+  reqs: number;
+  challenges402: number;
+  paidCalls: number;
+  settledUsd: number;
+  ewmaCreditsPerHr: number;
+  lastEwmaMs: number;
+}
+
 export interface EdgeMetricsState {
   startedAtUnix: number;
   httpRequests: number;
@@ -161,6 +300,8 @@ export interface EdgeMetricsState {
   solLamportsSettled: number;
   noflowersWeiSettled: bigint;
   settledRevenueUsd: number;
+  stacc: BucketMetricsState & { activeApps: Set<string> };
+  external: BucketMetricsState & { uniqueCallerHashes: Set<string> };
   heliusHealthCache: {
     checkedAtMs: number;
     healthy: boolean;
@@ -208,6 +349,24 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       solLamportsSettled: 0,
       noflowersWeiSettled: 0n,
       settledRevenueUsd: 0,
+      stacc: {
+        reqs: 0,
+        challenges402: 0,
+        paidCalls: 0,
+        settledUsd: 0,
+        ewmaCreditsPerHr: 0,
+        lastEwmaMs: nowMs,
+        activeApps: new Set<string>(),
+      },
+      external: {
+        reqs: 0,
+        challenges402: 0,
+        paidCalls: 0,
+        settledUsd: 0,
+        ewmaCreditsPerHr: 0,
+        lastEwmaMs: nowMs,
+        uniqueCallerHashes: new Set<string>(),
+      },
       heliusHealthCache: null,
     },
     sessions: new Map(),
@@ -911,6 +1070,30 @@ export function buildPaymentRequired(
   };
 }
 
+export function getLiveBucketEwmaCreditsPerHr(
+  bucket: BucketMetricsState,
+  nowMs = Date.now()
+): number {
+  const dtSecs = Math.max(0, (nowMs - bucket.lastEwmaMs) / 1000);
+  if (dtSecs <= 0) return bucket.ewmaCreditsPerHr;
+  return updateEwmaCreditsPerHr(bucket.ewmaCreditsPerHr, 0, dtSecs, 300);
+}
+
+export function recordBucketPaid(
+  runtime: EdgeRuntime,
+  bucket: CallerBucket,
+  credits: number,
+  usdSettled: number,
+  nowMs = Date.now()
+): void {
+  const target = bucket === "stacc" ? runtime.metrics.stacc : runtime.metrics.external;
+  const dtSecs = Math.max(0.05, (nowMs - target.lastEwmaMs) / 1000);
+  target.ewmaCreditsPerHr = updateEwmaCreditsPerHr(target.ewmaCreditsPerHr, credits, dtSecs, 300);
+  target.lastEwmaMs = nowMs;
+  target.paidCalls += 1;
+  if (usdSettled > 0) target.settledUsd += usdSettled;
+}
+
 export function build402Response(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -921,9 +1104,15 @@ export function build402Response(
   methodsSummary: string,
   creditsRemaining: number,
   errorMsg?: string,
-  affinityChainSlug?: string
+  affinityChainSlug?: string,
+  callerBucket: CallerBucket = "external"
 ): Response {
   runtime.metrics.x402Challenges += 1;
+  if (callerBucket === "stacc") {
+    runtime.metrics.stacc.challenges402 += 1;
+  } else {
+    runtime.metrics.external.challenges402 += 1;
+  }
   const pr = buildPaymentRequired(
     env,
     runtime,
@@ -1862,19 +2051,12 @@ export async function handleRpcPost(
       );
     }
     if (m === "eth_chainId") {
-      const evmChainIds: Record<string, string> = {
-        base: "0x2105",
-        ethereum: "0x1",
-        arbitrum: "0xa4b1",
-        hyperevm: "0x3e7",
-        elysium: "0x1863d",
-      };
       const chainSlug = upstreamOverride?.planeLabel?.replace(/^evm-/, "") ?? "ethereum";
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: firstId,
-          result: evmChainIds[chainSlug] ?? "0x1",
+          result: EVM_CHAIN_IDS_HEX[chainSlug] ?? "0x1",
         }),
         { status: 200, headers: freeHeaders }
       );
@@ -1905,7 +2087,11 @@ export async function handleRpcPost(
   let callerId: string | null = null;
 
   const apiKey = extractApiKey(request, url);
-  if (apiKey && env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY) {
+  if (
+    apiKey &&
+    ((env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY) ||
+      (env.HOLOSOL_FLEET_TOKEN && apiKey === env.HOLOSOL_FLEET_TOKEN))
+  ) {
     authorizedByInternalKey = true;
     callerId = "internal";
   } else if (apiKey) {
@@ -1913,6 +2099,17 @@ export async function handleRpcPost(
     if (sess) {
       activeSession = sess;
       callerId = sess.payer;
+    }
+  }
+
+  let classification = classifyCaller(request, env, callerId);
+  if (classification.bucket === "stacc") {
+    runtime.metrics.stacc.reqs += 1;
+    runtime.metrics.stacc.activeApps.add(classification.appLabel);
+  } else {
+    runtime.metrics.external.reqs += 1;
+    if (runtime.metrics.external.uniqueCallerHashes.size < 10_000) {
+      runtime.metrics.external.uniqueCallerHashes.add(classification.callerHash);
     }
   }
 
@@ -1937,7 +2134,8 @@ export async function handleRpcPost(
       methodsSummary,
       activeSession.credits,
       `insufficient credits (${activeSession.credits} < ${quote.totalCredits})`,
-      affinityChainSlug
+      affinityChainSlug,
+      classification.bucket
     );
   }
 
@@ -1947,6 +2145,7 @@ export async function handleRpcPost(
   let facilitatedNetwork: string | null = null;
   let facilitatedPayer: string | null = null;
   let facilitatedUrl: string | null = null;
+  let nativeUsdSettled = 0;
 
   const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE);
   if (!authorizedByInternalKey && !activeSession && sigHdr) {
@@ -1964,7 +2163,8 @@ export async function handleRpcPost(
         methodsSummary,
         0,
         "invalid base64 JSON in PAYMENT-SIGNATURE",
-        affinityChainSlug
+        affinityChainSlug,
+        classification.bucket
       );
     }
 
@@ -1993,11 +2193,21 @@ export async function handleRpcPost(
           methodsSummary,
           0,
           res.error,
-          affinityChainSlug
+          affinityChainSlug,
+          classification.bucket
         );
       }
       activeSession = runtime.sessions.get(res.settlement.sessionToken) ?? null;
       callerId = res.settlement.payer;
+      nativeUsdSettled = res.settlement.usdSettled;
+      // Re-classify once payer pubkey is known (catches stacc operator wallets even without headers)
+      const reclass = classifyCaller(request, env, callerId);
+      if (classification.bucket === "external" && reclass.bucket === "stacc") {
+        runtime.metrics.external.reqs = Math.max(0, runtime.metrics.external.reqs - 1);
+        runtime.metrics.stacc.reqs += 1;
+        runtime.metrics.stacc.activeApps.add(reclass.appLabel);
+        classification = reclass;
+      }
       paymentResponseObj = {
         success: true,
         transaction: res.settlement.transaction,
@@ -2043,7 +2253,8 @@ export async function handleRpcPost(
           methodsSummary,
           0,
           `unsupported or mismatched accepted rail (${String(acc?.scheme)} on ${String(acc?.network)})`,
-          affinityChainSlug
+          affinityChainSlug,
+          classification.bucket
         );
       }
       if (BigInt(String(acc?.amount ?? "0")) < BigInt(matched.amount)) {
@@ -2057,7 +2268,8 @@ export async function handleRpcPost(
           methodsSummary,
           0,
           "accepted amount below live dynamic requirement",
-          affinityChainSlug
+          affinityChainSlug,
+          classification.bucket
         );
       }
       const vRes = await verifyWithFacilitatorPool(
@@ -2078,7 +2290,8 @@ export async function handleRpcPost(
           methodsSummary,
           0,
           vRes.error,
-          affinityChainSlug
+          affinityChainSlug,
+          classification.bucket
         );
       }
       pendingFacilitatorSettle = vRes.settle;
@@ -2086,6 +2299,13 @@ export async function handleRpcPost(
       facilitatedPayer = vRes.payer;
       facilitatedUrl = vRes.facilitatorUrl;
       callerId = vRes.payer;
+      const reclass = classifyCaller(request, env, callerId);
+      if (classification.bucket === "external" && reclass.bucket === "stacc") {
+        runtime.metrics.external.reqs = Math.max(0, runtime.metrics.external.reqs - 1);
+        runtime.metrics.stacc.reqs += 1;
+        runtime.metrics.stacc.activeApps.add(reclass.appLabel);
+        classification = reclass;
+      }
     }
   }
 
@@ -2100,7 +2320,8 @@ export async function handleRpcPost(
       methodsSummary,
       0,
       "PAYMENT-SIGNATURE header or funded session token required",
-      affinityChainSlug
+      affinityChainSlug,
+      classification.bucket
     );
   }
 
@@ -2282,6 +2503,7 @@ export async function handleRpcPost(
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.usdcMicroSettled += quote.usdcMicroAmount;
     recordPaidCredits(runtime, creditsCharged, quote.feePerCallUsd, finishMs);
+    recordBucketPaid(runtime, classification.bucket, creditsCharged, quote.feePerCallUsd, finishMs);
     recordCallerUsage(runtime, settleRes.payer ?? facilitatedPayer ?? "facilitated", creditsCharged, cacheHit, finishMs);
     paymentResponseObj = {
       success: true,
@@ -2294,6 +2516,7 @@ export async function handleRpcPost(
     activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
     creditsRemaining = activeSession.credits;
     recordPaidCredits(runtime, creditsCharged, 0, finishMs);
+    recordBucketPaid(runtime, classification.bucket, creditsCharged, nativeUsdSettled, finishMs);
     recordCallerUsage(runtime, activeSession.payer, creditsCharged, cacheHit, finishMs);
   }
 
