@@ -15,6 +15,7 @@ import {
   claimSession,
   extractWorkUnits,
   getMethodFeesSnapshot,
+  handleRpcPost,
   probeHeliusEdgeHealth,
   quoteRpcPayload,
 } from "./x402";
@@ -223,8 +224,9 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
    - 13-Chain EVM Treasury: 0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1 (native ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS or USDC/USDT/USDG/NOFLOWERS)
    - POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"<sig>"} (or {"chain":"base","txHash":"0x..."})
    - Returns universal drop-in URLs: https://holosol.xyz/s/<token> (Solana) & https://holosol.xyz/s/<token>/evm/<chain> (all 13 EVM chains). Zero x402 SDK needed.
-3. **Local Proxy (any CLI/bot, zero rewrite)**: \`node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/:chain\` (13 EVMs).
-4. **Or Pay Per-Call via x402 v2**: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED -> sign tx -> retry with PAYMENT-SIGNATURE -> HTTP 200 + PAYMENT-RESPONSE.
+3. **Instant Zero-Dep Local Proxy (Node 20+, no npm install)**: \`curl -fsSL https://holosol.xyz/proxy.mjs | node\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/:chain\` (13 EVMs).
+4. **Hosted Drop-In Fetch Module (ESM, zero deps)**: \`import { createHolosolFetch, claimHolosolSession } from "https://holosol.xyz/fetch.mjs"\` (or clone \`https://github.com/staccDOTsol/holosol-adapters\`).
+5. **Or Pay Per-Call via x402 v2**: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED -> sign tx -> retry with PAYMENT-SIGNATURE -> HTTP 200 + PAYMENT-RESPONSE.
 
 ## Discovery Manifests (Free HTTP 200)
 - x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402)
@@ -279,6 +281,10 @@ export function buildLlmsFullTxt(env: GatewayEnv, pricing: DynamicPricingSnapsho
    # Or on any EVM chain: -d '{"chain":"base","txHash":"0x<confirmed-tx-hash>"}'
    \`\`\`
    Response returns ONE universal token working on BOTH \`https://holosol.xyz/s/<token>\` (Solana) AND \`https://holosol.xyz/s/<token>/evm/<chain>\` (all 13 EVM chains) with \`X-Holosol-Credits-Remaining\` on every HTTP \`200\`. Top up anytime by passing \`"topUpToken": "<token>"\`.
+4. **Instant Zero-Dep Local Proxy & Drop-In Fetch (No npm install required)**:
+   - Local Bridge (Node 20+): \`curl -fsSL https://holosol.xyz/proxy.mjs | node\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/<chain>\` (13 EVMs)
+   - ESM Drop-In Fetch: \`import { createHolosolFetch, claimHolosolSession } from "https://holosol.xyz/fetch.mjs"\`
+   - 14 Language/Framework Adapters: \`https://github.com/staccDOTsol/holosol-adapters\`
 
 ## 2. Pay-Per-Call x402 v2 (Zero Signup, 2-Step HTTP 402)
 1. Send any JSON-RPC 2.0 request to \`https://holosol.xyz/rpc\` (Solana) or \`https://holosol.xyz/evm/{chain}\` (13 EVM chains). Pass \`X-Holosol-Force-402: 1\` if you want an immediate 402 quote without consuming your 5-call dev trial.
@@ -614,6 +620,12 @@ export function buildOpenApiSpec() {
       },
       "/llms-full.txt": {
         get: { summary: "Fetch Full 14-Chain Agent Integration Guide", security: [], responses: { "200": { description: "Markdown text" } } },
+      },
+      "/proxy.mjs": {
+        get: { summary: "Fetch Zero-Dependency Node Local RPC Proxy Script", security: [], responses: { "200": { description: "Runnable Node 20+ ESM script (text/javascript)" } } },
+      },
+      "/fetch.mjs": {
+        get: { summary: "Fetch Zero-Dependency createHolosolFetch ESM Module", security: [], responses: { "200": { description: "Drop-in ESM module (text/javascript)" } } },
       },
       "/health": {
         get: { summary: "Check Gateway Health and Live Solana Slot", security: [], responses: { "200": { description: "Health JSON" } } },
@@ -977,15 +989,79 @@ export async function handleMcpPost(
           { headers: cors }
         );
       }
+      const isSolana = chain === "solana";
+      const evmCanonical = chain === "4663" ? "robinhood" : chain;
+      const evmUrl = !isSolana
+        ? evmCanonical === "elysium"
+          ? env.ELYSIUM_RPC
+          : Object.prototype.hasOwnProperty.call(DEFAULT_EVM_UPSTREAMS, evmCanonical)
+            ? DEFAULT_EVM_UPSTREAMS[evmCanonical]
+            : undefined
+        : undefined;
+      if (!isSolana && !evmUrl) {
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: `Unsupported chain '${chain.slice(0, 24)}'` }] } },
+          { headers: cors }
+        );
+      }
+
+      const endpoint = isSolana ? "https://holosol.xyz/rpc" : `https://holosol.xyz/evm/${evmCanonical}`;
+      const fwdHeaders = new Headers({ "content-type": "application/json" });
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+        const val = request.headers.get(hName);
+        if (val) fwdHeaders.set(hName, val);
+      }
+      const sessionTokenArg = typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())
+        ? args.sessionToken.trim()
+        : undefined;
+      const synthReq = new Request(endpoint, {
+        method: "POST",
+        headers: fwdHeaders,
+        body: JSON.stringify(rpcReq),
+      });
+      const rpcResp = await handleRpcPost(synthReq, env, runtime, activeBurnUsdPerHr, {
+        ...(evmUrl ? { url: evmUrl, planeLabel: `evm-${evmCanonical}` } : {}),
+        ...(sessionTokenArg ? { sessionTokenOverride: sessionTokenArg } : {}),
+      });
+
+      if (rpcResp.status === 200) {
+        const rpcJson = (await rpcResp.json().catch(() => ({}))) as { result?: unknown; error?: unknown };
+        const trialRem = rpcResp.headers.get("x-holosol-trial-remaining");
+        const creditsRem = rpcResp.headers.get("x-holosol-credits-remaining");
+        const plane = rpcResp.headers.get("x-holosol-plane") ?? "live";
+        const upstream = rpcResp.headers.get("x-holosol-upstream") ?? plane;
+        const payload = {
+          ok: true,
+          chain: isSolana ? "solana" : evmCanonical,
+          method: rpcMethod,
+          plane,
+          upstream,
+          ...(trialRem !== null ? { trialRemaining: Number(trialRem), trialLimit: FREE_TRIAL_LIMIT } : {}),
+          ...(creditsRem !== null ? { creditsRemaining: Number(creditsRem) } : {}),
+          result: rpcJson.result ?? null,
+          ...(rpcJson.error ? { rpcError: rpcJson.error } : {}),
+          ...(trialRem !== null
+            ? {
+                zeroSdkUnlock:
+                  "Free first-contact trial active. Unlock unlimited calls: send native gas or USDC/USDT/USDG on any of 14 chains, call MCP tool holosol_claim_session or POST https://holosol.xyz/x402/claim -> /s/<token>.",
+              }
+            : {}),
+        };
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], structuredContent: payload } },
+          { headers: cors }
+        );
+      }
+
       const quote = quoteRpcPayload([rpcReq], false, runtime, pricing);
-      const endpoint = chain === "solana" ? "https://holosol.xyz/rpc" : `https://holosol.xyz/evm/${chain}`;
       const res = {
         paymentRequired: true,
-        httpStatus: 402,
+        httpStatus: rpcResp.status,
         endpoint,
         x402Manifest: DISCOVERY_URL,
         quote,
-        nextStep: `POST ${endpoint} with PAYMENT-SIGNATURE header (get exact accepts[] from 402 PAYMENT-REQUIRED or /.well-known/x402.json)`,
+        zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
+        nextStep: `Zero-SDK unlock (all 14 chains): send native gas or USDC/USDT/USDG to ${env.TREASURY_SOL} (Solana) or ${env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT} (EVM) -> call MCP tool holosol_claim_session or POST https://holosol.xyz/x402/claim -> pass sessionToken or use /s/<token>. Or pay per-call via x402 v2 PAYMENT-SIGNATURE.`,
       };
       return Response.json(
         { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], structuredContent: res } },

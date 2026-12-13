@@ -2124,7 +2124,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const llmsTxt = await rLlms.text();
       expect(llmsTxt).toContain("/x402/claim");
       expect(llmsTxt).toContain("5 Free Read Calls");
-      expect(llmsTxt).toContain("holosol-proxy.mjs");
+      expect(llmsTxt).toContain("https://holosol.xyz/proxy.mjs");
+      expect(llmsTxt).toContain("https://holosol.xyz/fetch.mjs");
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -2224,6 +2225,278 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(bnb.extra.name).toBe("USD Coin");
       const monad = accepts.find((a) => a.network === "eip155:143")!;
       expect(String(monad.extra.facilitator)).not.toContain("dexter");
+    }
+  });
+
+  test("#527 hosted /proxy.mjs & /fetch.mjs serve runnable zero-dep JS, 405 on PUT, and replace dead npm commands", async () => {
+    const rProxy = await worker.fetch(new Request("https://holosol.xyz/proxy.mjs"), TEST_ENV);
+    expect(rProxy.status).toBe(200);
+    expect(rProxy.headers.get("content-type")).toContain("text/javascript");
+    expect(rProxy.headers.get("access-control-allow-origin")).toBe("*");
+    const proxySrc = await rProxy.text();
+    expect(proxySrc).toContain("127.0.0.1");
+    expect(proxySrc).toContain("--session");
+    expect(proxySrc).toContain("holosol.xyz");
+
+    const rProxyHead = await worker.fetch(new Request("https://holosol.xyz/proxy.mjs", { method: "HEAD" }), TEST_ENV);
+    expect(rProxyHead.status).toBe(200);
+    expect(await rProxyHead.text()).toBe("");
+
+    const rFetch = await worker.fetch(new Request("https://holosol.xyz/fetch.mjs"), TEST_ENV);
+    expect(rFetch.status).toBe(200);
+    expect(rFetch.headers.get("content-type")).toContain("text/javascript");
+    expect(rFetch.headers.get("access-control-allow-origin")).toBe("*");
+    const fetchSrc = await rFetch.text();
+    expect(fetchSrc).toContain("export function createHolosolFetch");
+    expect(fetchSrc).toContain("export async function claimHolosolSession");
+
+    const rPut = await worker.fetch(new Request("https://holosol.xyz/proxy.mjs", { method: "PUT" }), TEST_ENV);
+    expect(rPut.status).toBe(405);
+
+    const rOa = await worker.fetch(new Request("https://holosol.xyz/openapi.json"), TEST_ENV);
+    const oa = (await rOa.json()) as { paths: Record<string, { get?: { summary?: string } }> };
+    expect(oa.paths["/proxy.mjs"]?.get?.summary?.length ?? 999).toBeLessThanOrEqual(63);
+    expect(oa.paths["/fetch.mjs"]?.get?.summary?.length ?? 999).toBeLessThanOrEqual(63);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ status: "ok", result: 480872000 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      const html = await (await worker.fetch(new Request("https://holosol.xyz/"), TEST_ENV)).text();
+      expect(html).toContain("curl -fsSL https://holosol.xyz/proxy.mjs | node");
+      expect(html).toContain("https://holosol.xyz/fetch.mjs");
+      expect(html).not.toContain("npx holosol-x402-proxy");
+      expect(html).not.toContain("@holosol/fetch");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#527 stale >60m drop-offs are pruned in hydrateTelemetryFromKv, persistTelemetryToKv, and buildFunnelSnapshot while fresh faults stay visible", async () => {
+    const now = Date.UTC(2026, 11, 13, 12, 0, 0);
+    const staleIso = new Date(now - 8 * 60 * 60 * 1000).toISOString();
+    const freshIso = new Date(now - 5 * 60 * 1000).toISOString();
+    const kvStore = new Map<string, string>();
+    kvStore.set(
+      "telemetry:v1",
+      JSON.stringify({
+        updatedAtMs: now - 10_000,
+        staccPaidCalls: 1,
+        staccSettledUsd: 0.01,
+        extPaidCalls: 0,
+        extSettledUsd: 0,
+        extDropoffs: [
+          {
+            stage: "verify_failed",
+            reason: "facilitator_verify_reject:Dexter:invalid_exact_svm_payload_transaction_instructions_length",
+            count: 9,
+            lastSeen: staleIso,
+            sampleMethod: "getSlot",
+            sampleUa: "agentcash/1.0",
+            facilitator: "Dexter",
+          },
+          {
+            stage: "verify_failed",
+            reason: "insufficient_amount",
+            count: 2,
+            lastSeen: freshIso,
+            sampleMethod: "getBalance",
+            sampleUa: "curl/8.7.1",
+          },
+        ],
+        recentAttempts: [],
+      })
+    );
+    const kv = {
+      async get(k: string) {
+        return kvStore.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        kvStore.set(k, v);
+      },
+    };
+    const envWithKv = { ...TEST_ENV, HOLOSOL_TELEMETRY_KV: kv };
+    const rt = createEdgeRuntime();
+
+    await hydrateTelemetryFromKv(envWithKv, rt, now);
+    expect(rt.funnel.external.dropoffs.size).toBe(1);
+    const snap = buildFunnelSnapshot(rt, null, now);
+    expect(snap.dropoffs.length).toBe(1);
+    expect(snap.dropoffs[0].reason).toBe("insufficient_amount");
+
+    await persistTelemetryToKv(envWithKv, rt, true, now);
+    const saved = JSON.parse(kvStore.get("telemetry:v1") ?? "{}") as { extDropoffs: Array<{ reason: string }> };
+    expect(saved.extDropoffs.length).toBe(1);
+    expect(saved.extDropoffs[0].reason).toBe("insufficient_amount");
+  });
+
+  test("#527 chi-1 primary + lt-1 weighted bare-metal read routing with automatic failover and DAS/write Helius isolation", async () => {
+    const rt = createEdgeRuntime();
+    const envBare = {
+      ...TEST_ENV,
+      HELIUS_RPC_URL: "https://helius.mock/?api-key=secret_key",
+      HOLOSOL_FLEET_TOKEN: "fleet_tok_test_527",
+    };
+    const seenUrls: Array<{ url: string; auth: string | null }> = [];
+    const origFetch = globalThis.fetch;
+    let failChi1 = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const hdrs = new Headers(init?.headers ?? {});
+      seenUrls.push({ url, auth: hdrs.get("authorization") });
+      if (failChi1 && url.includes("chi1.holosol.xyz")) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 499000123 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      // 3 distinct uncached standard reads -> weighted 2:1 chi-1, chi-1, lt-1 with Bearer fleet token
+      const planes: string[] = [];
+      for (const acct of ["Acct111", "Acct222", "Acct333"]) {
+        const resp = await handleRpcPost(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-api-key": "fleet_tok_test_527",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [acct] }),
+          }),
+          envBare,
+          rt
+        );
+        expect(resp.status).toBe(200);
+        planes.push(resp.headers.get("x-holosol-upstream") ?? "");
+      }
+      expect(planes).toEqual(["cherry-chi1", "cherry-chi1", "cherry-lt1"]);
+      expect(seenUrls[0]).toEqual({ url: "https://chi1.holosol.xyz/", auth: "Bearer fleet_tok_test_527" });
+      expect(seenUrls[2]).toEqual({ url: "https://lt1.holosol.xyz/", auth: "Bearer fleet_tok_test_527" });
+
+      // chi-1 returns 502 -> fails over automatically to lt-1, puts chi-1 on cooldown
+      failChi1 = true;
+      const rFailover = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": "fleet_tok_test_527",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getAccountInfo", params: ["AcctFailover"] }),
+        }),
+        envBare,
+        rt
+      );
+      expect(rFailover.status).toBe(200);
+      expect(rFailover.headers.get("x-holosol-upstream")).toBe("cherry-lt1");
+
+      // DAS getAsset & sendTransaction MUST stay strictly on Helius edge
+      const beforeLen = seenUrls.length;
+      const rDas = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": "fleet_tok_test_527",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "getAsset", params: { id: "Mint111" } }),
+        }),
+        envBare,
+        rt
+      );
+      expect(rDas.status).toBe(200);
+      expect(rDas.headers.get("x-holosol-upstream")).toBe("helius-edge");
+      expect(seenUrls[beforeLen].url).toContain("helius.mock");
+      expect(seenUrls[beforeLen].auth).toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#527 MCP holosol_rpc_call grants 5-call first-contact free trial and returns Zero-SDK 402 hint on call #6", async () => {
+    const envWithUp = { ...TEST_ENV, HELIUS_RPC_URL: "https://helius.mock/?api-key=secret_key" };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 499123456 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+    try {
+      const mcpIp = "198.51.100.227";
+      for (let i = 1; i <= 5; i++) {
+        const resp = await worker.fetch(
+          new Request("https://holosol.xyz/mcp", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "cf-connecting-ip": mcpIp,
+              "user-agent": "claude-desktop-mcp/1.0",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: i,
+              method: "tools/call",
+              params: {
+                name: "holosol_rpc_call",
+                arguments: { chain: "solana", method: "getBalance", params: [`McpTrialAcct${i}`] },
+              },
+            }),
+          }),
+          envWithUp
+        );
+        expect(resp.status).toBe(200);
+        const body = (await resp.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+        expect(body.result.isError).toBeFalsy();
+        const payload = JSON.parse(body.result.content[0].text) as {
+          ok: boolean;
+          trialRemaining: number;
+          result: number;
+        };
+        expect(payload.ok).toBe(true);
+        expect(payload.trialRemaining).toBe(5 - i);
+        expect(payload.result).toBe(499123456);
+      }
+
+      // Call #6 exhausts trial -> structured paymentRequired with Zero-SDK /x402/claim + holosol_claim_session hint
+      const r6 = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": mcpIp,
+            "user-agent": "claude-desktop-mcp/1.0",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: {
+              name: "holosol_rpc_call",
+              arguments: { chain: "solana", method: "getBalance", params: ["McpTrialAcct6"] },
+            },
+          }),
+        }),
+        envWithUp
+      );
+      expect(r6.status).toBe(200);
+      const b6 = (await r6.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      const p6 = JSON.parse(b6.result.content[0].text) as {
+        paymentRequired: boolean;
+        nextStep: string;
+        zeroSdkPlainUrl: { claimEndpoint: string };
+      };
+      expect(p6.paymentRequired).toBe(true);
+      expect(p6.nextStep).toContain("holosol_claim_session");
+      expect(p6.zeroSdkPlainUrl.claimEndpoint).toBe("https://holosol.xyz/x402/claim");
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

@@ -381,6 +381,18 @@ export async function getNativeSpotUsdPrice(symbol: string, nowMs = Date.now()):
 
 export const FREE_TRIAL_LIMIT = 5;
 export const FREE_TRIAL_WINDOW_MS = 10 * 60 * 1000;
+export const DROPOFF_ACTIVE_WINDOW_MS = 60 * 60 * 1000; // 60m active rolling window for funnel dropoffs
+export const BARE_METAL_SOLANA_READ_METHODS = new Set<string>([
+  "getSlot",
+  "getBlockHeight",
+  "getAccountInfo",
+  "getMultipleAccounts",
+  "getBalance",
+  "getLatestBlockhash",
+  "getSignaturesForAddress",
+  "getTransaction",
+  "getTokenAccountsByOwner",
+]);
 export const CLAIM_LAUNCH_EPOCH_UNIX = 1797141600; // 2026-12-13 06:00 UTC cutoff: blocks historical tx scraping
 export const MAX_CLAIM_AGE_SECS = 7 * 24 * 3600; // 7 days (strictly < 90d KV TTL so expired locks can never replay)
 export const SOLANA_TRIAL_READ_METHODS = new Set<string>([
@@ -722,6 +734,15 @@ export interface FunnelSnapshot {
   topStatuses: Record<string, number>;
 }
 
+export interface BareMetalReadNodeState {
+  name: string;
+  planeLabel: string;
+  url: string;
+  weight: number;
+  cooldownUntilMs: number;
+  failCount: number;
+}
+
 export interface EdgeRuntime {
   metrics: EdgeMetricsState;
   sessions: Map<string, SessionLedgerEntry>;
@@ -733,6 +754,8 @@ export interface EdgeRuntime {
   methodUsage: Map<string, MethodUsageEntry>;
   callerUsage: Map<string, CallerUsageEntry>;
   facilitators: FacilitatorPool;
+  bareMetalReadPool: BareMetalReadNodeState[];
+  bareMetalReadCursor: number;
   funnel: {
     external: FunnelBucketState;
     stacc: FunnelBucketState;
@@ -802,6 +825,11 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     methodUsage: new Map(),
     callerUsage: new Map(),
     facilitators: createFacilitatorPool(env),
+    bareMetalReadPool: [
+      { name: "holosol-chi-1", planeLabel: "cherry-chi1", url: "https://chi1.holosol.xyz/", weight: 2, cooldownUntilMs: 0, failCount: 0 },
+      { name: "holosol-lt-1", planeLabel: "cherry-lt1", url: "https://lt1.holosol.xyz/", weight: 1, cooldownUntilMs: 0, failCount: 0 },
+    ],
+    bareMetalReadCursor: 0,
     funnel: {
       external: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
@@ -943,9 +971,20 @@ export function recordFunnelDiscovery(
   c.discovered = true;
 }
 
+export function isDropoffFresh(
+  d: FunnelDropoffRecord | null | undefined,
+  nowMs = Date.now(),
+  maxAgeMs = DROPOFF_ACTIVE_WINDOW_MS
+): boolean {
+  if (!d || typeof d.lastSeen !== "string") return false;
+  const ts = Date.parse(d.lastSeen);
+  return Number.isFinite(ts) && nowMs - ts <= maxAgeMs;
+}
+
 export function buildFunnelSnapshot(
   runtime: EdgeRuntime,
-  upstreamExt?: UpstreamExternalFunnel | null
+  upstreamExt?: UpstreamExternalFunnel | null,
+  nowMs = Date.now()
 ): FunnelSnapshot {
   const summarize = (
     state: FunnelBucketState,
@@ -1016,6 +1055,10 @@ export function buildFunnelSnapshot(
 
   const dropMap = new Map<string, FunnelDropoffRecord>();
   for (const [k, v] of runtime.funnel.external.dropoffs.entries()) {
+    if (!isDropoffFresh(v, nowMs)) {
+      runtime.funnel.external.dropoffs.delete(k);
+      continue;
+    }
     dropMap.set(k, { ...v });
   }
   if (extRes.summary.no_retry_after_402 > 0) {
@@ -1216,9 +1259,13 @@ export async function hydrateTelemetryFromKv(
     if (Number.isFinite(blob.extSettledUsd)) {
       runtime.metrics.external.settledUsd = Math.max(runtime.metrics.external.settledUsd, Number(blob.extSettledUsd));
     }
+    for (const [k, cur] of runtime.funnel.external.dropoffs.entries()) {
+      if (!isDropoffFresh(cur, nowMs)) runtime.funnel.external.dropoffs.delete(k);
+    }
     if (Array.isArray(blob.extDropoffs)) {
       for (const d of blob.extDropoffs.slice(0, 32)) {
         if (!d || typeof d.reason !== "string" || typeof d.stage !== "string") continue;
+        if (!isDropoffFresh(d, nowMs)) continue;
         const key = `${d.stage}:${d.reason}`;
         const cur = runtime.funnel.external.dropoffs.get(key);
         if (!cur) {
@@ -1278,10 +1325,16 @@ export async function persistTelemetryToKv(
     const mergedDropoffs = new Map<string, FunnelDropoffRecord>();
     if (Array.isArray(prev.extDropoffs)) {
       for (const d of prev.extDropoffs) {
-        if (d?.stage && d?.reason) mergedDropoffs.set(`${d.stage}:${d.reason}`, { ...d });
+        if (d?.stage && d?.reason && isDropoffFresh(d, nowMs)) {
+          mergedDropoffs.set(`${d.stage}:${d.reason}`, { ...d });
+        }
       }
     }
     for (const [k, d] of runtime.funnel.external.dropoffs.entries()) {
+      if (!isDropoffFresh(d, nowMs)) {
+        runtime.funnel.external.dropoffs.delete(k);
+        continue;
+      }
       const cur = mergedDropoffs.get(k);
       if (!cur || d.count >= cur.count) mergedDropoffs.set(k, { ...d });
     }
@@ -1626,6 +1679,9 @@ export function buildZeroSdkDiscoveryInfo(env: GatewayEnv, origin = "https://hol
     claimEndpoint: `${base}/x402/claim`,
     sessionUrlTemplate: `${base}/s/{token}`,
     evmSessionUrlTemplate: `${base}/s/{token}/evm/{chain}`,
+    hostedProxyScript: `${base}/proxy.mjs`,
+    hostedFetchModule: `${base}/fetch.mjs`,
+    proxyOneLiner: `curl -fsSL ${base}/proxy.mjs | node`,
     freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
     freeTrialMethods: Array.from(FREE_TRIAL_READ_METHODS),
     supportedChains: ["solana", ...ZERO_SDK_EVM_SLUGS],
@@ -2864,6 +2920,8 @@ export function buildAgentGuide(
     discoveryUrls: {
       manifest: `${base}/.well-known/x402.json`,
       claimSession: `${base}/x402/claim`,
+      hostedProxy: `${base}/proxy.mjs`,
+      hostedFetch: `${base}/fetch.mjs`,
       pricing: `${base}/x402/pricing`,
       rpcEndpoint: `${base}/rpc`,
       rpcPostRoot: `${base}/`,
@@ -4025,6 +4083,65 @@ export async function executeUncappedItem(
   }
 }
 
+export interface SolanaReadUpstreamCandidate {
+  url: string;
+  planeLabel: string;
+  headers: Record<string, string>;
+  bareMetalNode?: BareMetalReadNodeState;
+}
+
+export function selectSolanaReadCandidates(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  reqs: JsonRpcRequest[],
+  nowMs = Date.now()
+): SolanaReadUpstreamCandidate[] {
+  const candidates: SolanaReadUpstreamCandidate[] = [];
+  const fleetToken = env.HOLOSOL_FLEET_TOKEN?.trim() || "";
+  const allStandardReads =
+    reqs.length > 0 && reqs.every((r) => BARE_METAL_SOLANA_READ_METHODS.has(r.method));
+
+  if (fleetToken && allStandardReads && runtime.bareMetalReadPool.length > 0) {
+    // Weighted schedule: chi-1 (weight 2) alongside lt-1 (weight 1) before falling back to Helius edge
+    const weightedOrder: BareMetalReadNodeState[] = [];
+    for (const node of runtime.bareMetalReadPool) {
+      if (node.cooldownUntilMs <= nowMs) {
+        const w = Math.max(1, Math.min(4, Math.round(node.weight)));
+        for (let i = 0; i < w; i++) weightedOrder.push(node);
+      }
+    }
+    if (weightedOrder.length > 0) {
+      const idx = runtime.bareMetalReadCursor % weightedOrder.length;
+      runtime.bareMetalReadCursor = (runtime.bareMetalReadCursor + 1) % 1_000_000;
+      const primary = weightedOrder[idx];
+      const orderedUnique = [
+        primary,
+        ...runtime.bareMetalReadPool.filter((n) => n !== primary && n.cooldownUntilMs <= nowMs),
+      ];
+      for (const n of orderedUnique) {
+        candidates.push({
+          url: n.url,
+          planeLabel: n.planeLabel,
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${fleetToken}`,
+            "x-holosol-app": "holosol-edge",
+          },
+          bareMetalNode: n,
+        });
+      }
+    }
+  }
+  if (env.HELIUS_RPC_URL) {
+    candidates.push({
+      url: env.HELIUS_RPC_URL,
+      planeLabel: "helius-edge",
+      headers: { "content-type": "application/json" },
+    });
+  }
+  return candidates;
+}
+
 export async function handleRpcPost(
   request: Request,
   env: GatewayEnv,
@@ -4825,6 +4942,7 @@ export async function handleRpcPost(
   let cacheHit = false;
   let autoChunks = 0;
   let upstream429 = false;
+  let resolvedPlaneLabel = planeLabel;
 
   if (cachedBody !== null) {
     cacheHit = true;
@@ -4837,7 +4955,14 @@ export async function handleRpcPost(
       responseBody = cachedBody;
     }
   } else {
-    if (!upstreamUrl) {
+    const readCandidates: SolanaReadUpstreamCandidate[] =
+      !isEvmRoute && !upstreamOverride?.url
+        ? selectSolanaReadCandidates(env, runtime, reqs, nowMs)
+        : upstreamUrl
+          ? [{ url: upstreamUrl, planeLabel, headers: { "content-type": "application/json" } }]
+          : [];
+
+    if (readCandidates.length === 0) {
       await refundReservedCredits();
       return Response.json(
         {
@@ -4854,7 +4979,7 @@ export async function handleRpcPost(
 
     try {
       if (singleNeedsAutoChunk) {
-        const res = await executeUncappedItem(reqs[0], upstreamUrl);
+        const res = await executeUncappedItem(reqs[0], upstreamUrl ?? readCandidates[0].url);
         upstream429 = res.upstream429;
         if (!res.ok) {
           await refundReservedCredits();
@@ -4881,9 +5006,10 @@ export async function handleRpcPost(
         autoChunks = res.chunks;
         responseBody = JSON.stringify(res.responseObj);
       } else if (needsBatchDecomposition) {
+        const targetBatchUrl = upstreamUrl ?? readCandidates[0].url;
         const batchOut = await runWithConcurrency(reqs, MAX_CHUNK_CONCURRENCY, async (item) => {
           if (needsUncappedExecution(item)) {
-            const res = await executeUncappedItem(item, upstreamUrl);
+            const res = await executeUncappedItem(item, targetBatchUrl);
             if (res.upstream429) upstream429 = true;
             if (!res.ok) {
               return { jsonrpc: "2.0", id: item.id ?? null, error: { code: -32005, message: res.message } };
@@ -4891,7 +5017,7 @@ export async function handleRpcPost(
             autoChunks += res.chunks;
             return res.responseObj;
           }
-          const resp = await fetch(upstreamUrl, {
+          const resp = await fetch(targetBatchUrl, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify(item),
@@ -4908,14 +5034,70 @@ export async function handleRpcPost(
         });
         responseBody = JSON.stringify(batchOut);
       } else {
-        const upstream = await fetch(upstreamUrl, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: rawBody,
-        });
-        upstream429 = upstream.status === 429;
-        responseBody = await upstream.text();
-        if (!upstream.ok) {
+        let finalUpstreamOk = false;
+        let finalStatus = 502;
+        let lastErrText = "";
+        let lastBody = "";
+        for (let ci = 0; ci < readCandidates.length; ci++) {
+          const cand = readCandidates[ci];
+          const isLast = ci === readCandidates.length - 1;
+          const acUp = new AbortController();
+          const upTimer = setTimeout(() => acUp.abort(), cand.bareMetalNode ? 2500 : 10000);
+          try {
+            const upstream = await fetch(cand.url, {
+              method: "POST",
+              signal: acUp.signal,
+              headers: cand.headers,
+              body: rawBody,
+            });
+            const bodyTxt = await upstream.text();
+            finalStatus = upstream.status;
+            if (upstream.status === 429) upstream429 = true;
+            // Fail over cleanly if a bare-metal node returns non-200 or backend-unavailable JSON-RPC error
+            let bareMetalUnhealthy = !upstream.ok;
+            if (!bareMetalUnhealthy && cand.bareMetalNode && !isLast) {
+              try {
+                const parsedCheck = JSON.parse(bodyTxt) as { error?: { code?: number; message?: string } };
+                if (
+                  parsedCheck?.error &&
+                  (parsedCheck.error.code === -32005 ||
+                    /unhealthy|behind|unavailable|timeout/i.test(String(parsedCheck.error.message ?? "")))
+                ) {
+                  bareMetalUnhealthy = true;
+                }
+              } catch {
+                bareMetalUnhealthy = true;
+              }
+            }
+            if (!bareMetalUnhealthy) {
+              if (cand.bareMetalNode) {
+                cand.bareMetalNode.failCount = 0;
+                cand.bareMetalNode.cooldownUntilMs = 0;
+              }
+              resolvedPlaneLabel = cand.planeLabel;
+              lastBody = bodyTxt;
+              finalUpstreamOk = true;
+              break;
+            }
+            if (cand.bareMetalNode) {
+              cand.bareMetalNode.failCount += 1;
+              cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
+            }
+            lastBody = bodyTxt;
+            lastErrText = `Upstream HTTP ${upstream.status}`;
+          } catch (err) {
+            if (cand.bareMetalNode) {
+              cand.bareMetalNode.failCount += 1;
+              cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
+            }
+            lastErrText = redactSecrets(err instanceof Error ? err.message : String(err), cand.url);
+            if (isLast) throw err;
+          } finally {
+            clearTimeout(upTimer);
+          }
+        }
+        responseBody = lastBody;
+        if (!finalUpstreamOk) {
           await refundReservedCredits();
           for (const r of reqs) {
             recordMethodUsage(runtime, r.method, {
@@ -4929,7 +5111,7 @@ export async function handleRpcPost(
             recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
               method: methodsSummary,
               path: safePath,
-              status: upstream.status === 429 ? 429 : 502,
+              status: finalStatus === 429 ? 429 : 502,
               ua: reqUa,
               facilitator: facilitatedName ?? undefined,
             });
@@ -4940,10 +5122,10 @@ export async function handleRpcPost(
               id: firstId,
               error: {
                 code: -32005,
-                message: `Upstream HTTP ${upstream.status}`,
+                message: lastErrText || `Upstream HTTP ${finalStatus}`,
               },
             },
-            { status: upstream.status === 429 ? 429 : 502, headers: { "access-control-allow-origin": "*" } }
+            { status: finalStatus === 429 ? 429 : 502, headers: { "access-control-allow-origin": "*" } }
           );
         }
         if (cacheKey && cacheTtl) {
@@ -4966,7 +5148,10 @@ export async function handleRpcPost(
       }
     } catch (err) {
       await refundReservedCredits();
-      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), upstreamUrl);
+      const safeMsg = redactSecrets(
+        (err instanceof Error ? err.message : String(err)).split(env.HOLOSOL_FLEET_TOKEN || "\0").join("[redacted]"),
+        upstreamUrl
+      );
       if (!authorizedByInternalKey) {
         runtime.funnel[classification.bucket].settleFailed += 1;
         recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
@@ -5150,9 +5335,10 @@ export async function handleRpcPost(
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
+      "PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
     [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
-    "x-holosol-plane": isDevTrial ? "dev-trial" : cacheHit ? "edge-cache" : planeLabel,
+    "x-holosol-plane": isDevTrial ? "dev-trial" : cacheHit ? "edge-cache" : resolvedPlaneLabel,
+    "x-holosol-upstream": cacheHit ? "edge-cache" : resolvedPlaneLabel,
     "x-holosol-cache": cacheHit ? "HIT" : "MISS",
     "x-holosol-credits-charged": String(creditsCharged),
     "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),

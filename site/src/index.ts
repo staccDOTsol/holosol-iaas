@@ -1,4 +1,5 @@
 import { getOgPngBytes } from "./og-image";
+import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
 import {
   DEFAULT_PRICING_CONFIG,
   DynamicPricingSnapshot,
@@ -1407,6 +1408,8 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       mcpManifest: `${edgeOrigin}/.well-known/mcp.json`,
       mcpEndpoint: `${edgeOrigin}/mcp`,
       claimEndpoint: `${edgeOrigin}/x402/claim`,
+      hostedProxy: `${edgeOrigin}/proxy.mjs`,
+      hostedFetch: `${edgeOrigin}/fetch.mjs`,
       llmsTxt: `${edgeOrigin}/llms.txt`,
       llmsFullTxt: `${edgeOrigin}/llms-full.txt`,
       openapi: `${edgeOrigin}/openapi.json`,
@@ -1466,20 +1469,20 @@ function escHtml(s: string): string {
 function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: string }> {
   const out: Record<string, { c1: string; c2: string; c3: string }> = {
     solana: {
-      c1: `curl -i https://rpc.holosol.xyz -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[["...500 keys..."]]}'`,
-      c2: `<script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"></script>\n// or createX402Fetch("https://rpc.holosol.xyz")`,
-      c3: `WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz\nRail: Solana USDC/SOL (PayAI/Dexter/Daydreams) · Snapshots: https://lt1.holosol.xyz/snapshots/latest.json`,
+      c1: `curl -s https://holosol.xyz/rpc -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}'`,
+      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node\n// or ESM: import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
+      c3: `WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz · MCP: https://holosol.xyz/mcp\nRail: Solana USDC/SOL (PayAI/Kobaru/Ultravioleta/Dexter) · Claim: https://holosol.xyz/x402/claim`,
     },
   };
   const evmMeta: Array<[string, string, string, string, string]> = [
-    ["base", "Base", "eip155:8453", "0x2105", "USDC (PayAI/Dexter/Daydreams/Mogami/OpenX402)"],
-    ["ethereum", "Ethereum", "eip155:1", "0x1", "USDC (Daydreams/Ultravioleta)"],
-    ["arbitrum", "Arbitrum", "eip155:42161", "0xa4b1", "USDC (PayAI/Dexter/Ultravioleta)"],
+    ["base", "Base", "eip155:8453", "0x2105", "USDC (PayAI/Kobaru/Dexter/Ultravioleta)"],
+    ["ethereum", "Ethereum", "eip155:1", "0x1", "USDC (Ultravioleta) + Zero-SDK ETH/USDC/USDT"],
+    ["arbitrum", "Arbitrum", "eip155:42161", "0xa4b1", "USDC (Dexter/Ultravioleta)"],
     ["optimism", "Optimism", "eip155:10", "0xa", "USDC (Dexter/Ultravioleta)"],
     ["polygon", "Polygon", "eip155:137", "0x89", "USDC (PayAI/Dexter/Ultravioleta)"],
     ["avalanche", "Avalanche", "eip155:43114", "0xa86a", "USDC (PayAI/Ultravioleta)"],
-    ["bnb", "BNB Chain", "eip155:56", "0x38", "USDC 18-dec (PayAI)"],
-    ["monad", "Monad", "eip155:143", "0x8f", "USDC (Dexter/Ultravioleta)"],
+    ["bnb", "BNB Chain", "eip155:56", "0x38", "USDC 18-dec Permit2 (PayAI)"],
+    ["monad", "Monad", "eip155:143", "0x8f", "USDC (Ultravioleta/Dexter)"],
     ["sei", "Sei", "eip155:1329", "0x531", "USDC (PayAI)"],
     ["xlayer", "X Layer", "eip155:196", "0xc4", "USDC (PayAI)"],
     ["hyperevm", "HyperEVM", "eip155:999", "0x3e7", "Multi-chain USDC/SOL/NOFLOWERS"],
@@ -1489,8 +1492,8 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
   for (const [slug, name, caip, hexId, rail] of evmMeta) {
     const url = `https://holosol.xyz/evm/${slug}`;
     out[slug] = {
-      c1: `curl -i ${url} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1000000","toBlock":"0x10061a7"}]}'`,
-      c2: `import { createPublicClient, http } from 'viem';\nconst client = createPublicClient({ transport: http('${url}', { fetchFn: x402Fetch }) });`,
+      c1: `curl -s ${url} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}'`,
+      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node\n// point viem/ethers at http://127.0.0.1:8545/${slug} or import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
       c3: `Chain: ${name} (${caip} · eth_chainId ${hexId} FREE)\nAccepts #1 (affinity): ${rail} · Auto-chunked eth_getLogs 500k blks (50x vs 10k)`,
     };
   }
@@ -1891,11 +1894,11 @@ curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/jso
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s2-title">2. Local Proxy · SDK Drop-In</span>
-        <button id="s2-btn" class="copy-mini" type="button" data-copy="node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai">Copy</button>
+        <span id="s2-title">2. Zero-Install Proxy · ESM Fetch</span>
+        <button id="s2-btn" class="copy-mini" type="button" data-copy="curl -fsSL https://holosol.xyz/proxy.mjs | node">Copy</button>
       </div>
-      <pre id="s2-code" class="setup-code">node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai
-// or createHolosolFetch() / &lt;script src="https://rpc.holosol.xyz/x402.js"&gt;</pre>
+      <pre id="s2-code" class="setup-code">curl -fsSL https://holosol.xyz/proxy.mjs | node
+// Solana :8899 + 13 EVMs :8545/:chain · or import { createHolosolFetch } from "https://holosol.xyz/fetch.mjs"</pre>
     </div>
     <div class="setup-card">
       <div class="setup-top">
@@ -1932,6 +1935,8 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       <a class="d-link" href="/.well-known/agent-card.json">agent-card.json</a>
       <a class="d-link" href="/openapi.json">openapi.json</a>
       <a class="d-link" href="/x402/claim">Zero-SDK: /x402/claim &rarr; /s/&lt;tok&gt;</a>
+      <a class="d-link" href="/proxy.mjs">proxy.mjs</a>
+      <a class="d-link" href="/fetch.mjs">fetch.mjs</a>
       <a class="d-link" href="/llms.txt">llms.txt</a>
       <a class="d-link" href="/llms-full.txt">llms-full.txt</a>
       <a class="d-link" href="https://www.x402scan.com/server/ae55301d-d896-4e4d-a738-12a731d73def" target="_blank" rel="noopener">x402scan (25 routes) &#8599;</a>
@@ -2270,7 +2275,7 @@ async function routeRequest(
         "access-control-allow-headers":
           "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Source",
         "access-control-expose-headers":
-          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
+          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
         "access-control-max-age": "86400",
       },
     });
@@ -2495,6 +2500,8 @@ async function routeRequest(
       url.pathname === "/api/stream-info" ||
       url.pathname === "/og.png" ||
       url.pathname === "/og.svg" ||
+      url.pathname === "/proxy.mjs" ||
+      url.pathname === "/fetch.mjs" ||
       url.pathname.startsWith("/.well-known/");
     if (isPostOnly || isReadOrPost || isGetOnly) {
       const allow = isPostOnly
@@ -2654,10 +2661,32 @@ async function routeRequest(
     );
   }
 
+  if (url.pathname === "/proxy.mjs") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(request.method === "HEAD" ? null : HOSTED_PROXY_MJS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/fetch.mjs") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(request.method === "HEAD" ? null : HOSTED_FETCH_MJS, {
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
   if (url.pathname === "/api/fleet-stats") {
-    const allowCache = url.searchParams.get("fresh") !== "1";
-    const stats = await computeFleetStats(env, allowCache);
-    schedulePersist(false);
+    const isFresh = url.searchParams.get("fresh") === "1";
+    const stats = await computeFleetStats(env, !isFresh);
+    schedulePersist(isFresh);
     return new Response(JSON.stringify(stats, null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -2668,8 +2697,9 @@ async function routeRequest(
   }
 
   if (url.pathname === "/api/funnel") {
-    const allowCache = url.searchParams.get("fresh") !== "1";
-    const stats = await computeFleetStats(env, allowCache);
+    const isFresh = url.searchParams.get("fresh") === "1";
+    const stats = await computeFleetStats(env, !isFresh);
+    if (isFresh) schedulePersist(true);
     return new Response(
       JSON.stringify(
         {
@@ -2749,7 +2779,7 @@ async function routeRequest(
       {
         status: edgeHealth.healthy ? "ok" : "degraded",
         service: "holosol-xyz",
-        activeBackend: "cherry-lt1+helius-edge",
+        activeBackend: "cherry-chi1+cherry-lt1+helius-edge",
         heliusEdge: {
           healthy: edgeHealth.healthy,
           configured: edgeHealth.configured,
