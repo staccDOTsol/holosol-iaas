@@ -448,7 +448,7 @@ export const FREE_TRIAL_READ_METHODS = new Set<string>([
 export const SESSION_KV_PREFIX = "session:";
 export const CLAIMED_TX_KV_PREFIX = "claimed:";
 export const TRIAL_KV_PREFIX = "trial:";
-export const SESSION_KV_TTL_SECS = 90 * 24 * 3600;
+export const SESSION_KV_TTL_SECS = 365 * 24 * 3600; // 365d sliding TTL for funded /s/<token> sessions (#775)
 export const CLAIMED_TX_KV_TTL_SECS = 90 * 24 * 3600;
 export const TRIAL_KV_TTL_SECS = 660;
 export const ZERO_SDK_EVM_SLUGS = [
@@ -1444,7 +1444,7 @@ export async function persistTelemetryToKv(
       lastUpstreamRaw: runtime.funnel.lastUpstreamRaw ?? prev.lastUpstreamRaw ?? null,
     };
     await env.HOLOSOL_TELEMETRY_KV.put(TELEMETRY_KV_KEY, JSON.stringify(blob), {
-      expirationTtl: 604_800,
+      expirationTtl: 30 * 24 * 3600,
     });
   } catch {
     // Best-effort KV persistence
@@ -1608,7 +1608,7 @@ export async function probeTreasuryOnchainSettlements(
       runtime.metrics.treasuryOnchainCache = snap;
       if (env.HOLOSOL_TELEMETRY_KV) {
         await env.HOLOSOL_TELEMETRY_KV.put(TREASURY_LKG_KV_KEY, JSON.stringify(snap), {
-          expirationTtl: 604_800,
+          expirationTtl: 30 * 24 * 3600,
         }).catch(() => {});
       }
       return snap;

@@ -13,7 +13,7 @@ export const GAME_SCHEMA_VERSION = "holosol.game.v1";
 export const ARENA_CACHE_TTL_MS = 15_000;
 export const WARES_CACHE_TTL_MS = 30_000;
 export const SIBLING_FETCH_TIMEOUT_MS = 5_000;
-export const SIBLING_LKG_TTL_MS = 5 * 60_000;
+export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
 
 export interface SiblingOriginConfig {
