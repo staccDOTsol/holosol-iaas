@@ -1,10 +1,27 @@
 import {
+  CallFeeQuote,
+  CallerUsageStats,
   DEFAULT_PRICING_CONFIG,
   DynamicPricingSnapshot,
+  EMPTY_CALLER_USAGE,
+  EMPTY_METHOD_USAGE,
   HELIUS_EDGE_BURN_USD_PER_HR,
+  MAX_ETH_GET_LOGS_SPAN,
+  MAX_GET_BLOCKS_SPAN,
+  MAX_GET_MULTIPLE_ACCOUNTS_KEYS,
+  MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT,
+  MAX_GET_SIGNATURE_STATUSES_SIGS,
+  MAX_JSONRPC_BATCH_SIZE,
   METHOD_CREDIT_WEIGHTS,
+  MethodUsageStats,
   NOFLOWERS_WEI_PER_USD,
-  classifyMethodWeight,
+  SOL_USD_REF,
+  UPSTREAM_ETH_GET_LOGS_CHUNK,
+  UPSTREAM_GET_BLOCKS_WINDOW,
+  UPSTREAM_GMA_CHUNK_SIZE,
+  UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE,
+  UPSTREAM_SIG_STATUS_CHUNK_SIZE,
+  computeFeePerCall,
   computePricingSnapshot,
   updateEwmaCreditsPerHr,
 } from "./pricing";
@@ -23,7 +40,70 @@ export const ESCROW_PROGRAM_ID = "HoLoEscrow111111111111111111111111111111111";
 export const TREASURY_EVM_DEFAULT = "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1";
 export const ERC20_TRANSFER_TOPIC0 =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+export const UNCAPPED_GMA_DISCOVERY = {
+  maxKeys: MAX_GET_MULTIPLE_ACCOUNTS_KEYS,
+  upstreamChunkSize: UPSTREAM_GMA_CHUNK_SIZE,
+  autoChunked: true,
+  pricingModel: "proportional-by-key-count",
+  creditFormula: "1 + ceil(keyCount / 10)",
+  maxJsonRpcBatchSize: MAX_JSONRPC_BATCH_SIZE,
+};
 
+export const UNCAPPED_METHODS_DISCOVERY = {
+  noArtificialPaidRpsCap: true,
+  congestionPricing: "methodUsageMult [0.85x..3.0x] replaces hard RPS walls for paying callers",
+  getMultipleAccounts: {
+    maxKeys: MAX_GET_MULTIPLE_ACCOUNTS_KEYS,
+    upstreamChunkSize: UPSTREAM_GMA_CHUNK_SIZE,
+    autoChunked: true,
+    pricingModel: "proportional-by-key-count",
+    creditFormula: "1 + ceil(keyCount / 10)",
+  },
+  getSignatureStatuses: {
+    maxSignatures: MAX_GET_SIGNATURE_STATUSES_SIGS,
+    upstreamChunkSize: UPSTREAM_SIG_STATUS_CHUNK_SIZE,
+    autoChunked: true,
+    pricingModel: "proportional-by-signature-count",
+    creditFormula: "1 + ceil(sigCount / 32)",
+  },
+  getSignaturesForAddress: {
+    maxLimit: MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT,
+    upstreamPageSize: UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE,
+    autoPaginated: true,
+    pricingModel: "proportional-by-page",
+    creditFormula: "3 * ceil(limit / 1000)",
+  },
+  getBlocks: {
+    maxSlotSpan: MAX_GET_BLOCKS_SPAN,
+    upstreamWindowSlots: UPSTREAM_GET_BLOCKS_WINDOW,
+    autoSplit: true,
+    pricingModel: "proportional-by-slot-window",
+    creditFormula: "5 * ceil(slotSpan / 500000)",
+  },
+  eth_getLogs: {
+    endpointTemplate: "https://holosol.xyz/evm/{chain}",
+    supportedChains: ["base", "ethereum", "arbitrum", "hyperevm", "elysium"],
+    maxBlockSpan: MAX_ETH_GET_LOGS_SPAN,
+    upstreamChunkBlocks: UPSTREAM_ETH_GET_LOGS_CHUNK,
+    autoSplit: true,
+    pricingModel: "proportional-by-block-chunk",
+    creditFormula: "3 * ceil(blockSpan / 5000)",
+  },
+  jsonRpcBatch: {
+    maxItems: MAX_JSONRPC_BATCH_SIZE,
+    pricingModel: "sum-of-uncapped-item-credits",
+  },
+};
+
+export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
+  base: "https://mainnet.base.org",
+  ethereum: "https://ethereum-rpc.publicnode.com",
+  arbitrum: "https://arb1.arbitrum.io/rpc",
+  hyperevm: "https://rpc.hyperliquid.xyz/evm",
+  elysium: "https://rpc.montramarkets.xyz",
+};
+
+const MAX_CHUNK_CONCURRENCY = 6;
 const VOUCHER_DOMAIN_PREFIX = new TextEncoder().encode("holosol-x402-voucher-v1");
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE58_MAP = (() => {
@@ -51,6 +131,16 @@ export interface JsonRpcRequest {
   id?: unknown;
   method: string;
   params?: unknown;
+}
+
+export interface MethodUsageEntry extends MethodUsageStats {
+  lastUpdatedMs: number;
+  totalCalls: number;
+}
+
+export interface CallerUsageEntry extends CallerUsageStats {
+  lastUpdatedMs: number;
+  totalCalls: number;
 }
 
 export interface EdgeMetricsState {
@@ -93,6 +183,8 @@ export interface EdgeRuntime {
   voucherSeqByChannel: Map<string, { seq: bigint; cumulative: bigint }>;
   settledTxs: Set<string>;
   rpcCache: Map<string, CacheEntry>;
+  methodUsage: Map<string, MethodUsageEntry>;
+  callerUsage: Map<string, CallerUsageEntry>;
 }
 
 export function createEdgeRuntime(nowMs = Date.now()): EdgeRuntime {
@@ -116,6 +208,8 @@ export function createEdgeRuntime(nowMs = Date.now()): EdgeRuntime {
     voucherSeqByChannel: new Map(),
     settledTxs: new Set(),
     rpcCache: new Map(),
+    methodUsage: new Map(),
+    callerUsage: new Map(),
   };
 }
 
@@ -257,10 +351,217 @@ export function cacheTtlMsForRpc(req: JsonRpcRequest): number | null {
   }
 }
 
+export function parseHexOrIntBlock(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v) && v >= 0) return Math.trunc(v);
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase();
+    if (/^0x[0-9a-f]+$/.test(s)) {
+      const n = Number.parseInt(s, 16);
+      return Number.isSafeInteger(n) && n >= 0 ? n : null;
+    }
+    if (/^\d+$/.test(s)) {
+      const n = Number.parseInt(s, 10);
+      return Number.isSafeInteger(n) && n >= 0 ? n : null;
+    }
+  }
+  return null;
+}
+
+export function extractWorkUnits(req: JsonRpcRequest): { units?: number; validationError?: string } {
+  const params = Array.isArray(req.params) ? req.params : [];
+  switch (req.method) {
+    case "getMultipleAccounts": {
+      const n = Array.isArray(params[0]) ? params[0].length : 1;
+      if (n > MAX_GET_MULTIPLE_ACCOUNTS_KEYS) {
+        return { validationError: `getMultipleAccounts exceeds max ${MAX_GET_MULTIPLE_ACCOUNTS_KEYS} keys (received ${n})` };
+      }
+      return { units: Math.max(1, n) };
+    }
+    case "getSignatureStatuses": {
+      const n = Array.isArray(params[0]) ? params[0].length : 1;
+      if (n > MAX_GET_SIGNATURE_STATUSES_SIGS) {
+        return { validationError: `getSignatureStatuses exceeds max ${MAX_GET_SIGNATURE_STATUSES_SIGS} signatures (received ${n})` };
+      }
+      return { units: Math.max(1, n) };
+    }
+    case "getSignaturesForAddress": {
+      const cfg = params[1] && typeof params[1] === "object" ? (params[1] as Record<string, unknown>) : null;
+      const lim = cfg && cfg.limit !== undefined ? Number(cfg.limit) : UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE;
+      const n = Number.isFinite(lim) && lim > 0 ? Math.trunc(lim) : UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE;
+      if (n > MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT) {
+        return { validationError: `getSignaturesForAddress limit exceeds max ${MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT} (received ${n})` };
+      }
+      return { units: n };
+    }
+    case "getBlocks": {
+      const startSlot = Number(params[0]);
+      const endSlot = params[1] !== undefined && typeof params[1] === "number" ? Number(params[1]) : NaN;
+      if (Number.isFinite(startSlot) && Number.isFinite(endSlot) && endSlot >= startSlot) {
+        const span = Math.trunc(endSlot - startSlot) + 1;
+        if (span > MAX_GET_BLOCKS_SPAN) {
+          return { validationError: `getBlocks slot span exceeds max ${MAX_GET_BLOCKS_SPAN} (received ${span})` };
+        }
+        return { units: span };
+      }
+      return { units: 1 };
+    }
+    case "eth_getLogs": {
+      const filter = params[0] && typeof params[0] === "object" ? (params[0] as Record<string, unknown>) : null;
+      const fromB = filter ? parseHexOrIntBlock(filter.fromBlock) : null;
+      const toB = filter ? parseHexOrIntBlock(filter.toBlock) : null;
+      if (fromB !== null && toB !== null && toB >= fromB) {
+        const span = toB - fromB + 1;
+        if (span > MAX_ETH_GET_LOGS_SPAN) {
+          return { validationError: `eth_getLogs block span exceeds max ${MAX_ETH_GET_LOGS_SPAN} (received ${span})` };
+        }
+        return { units: span };
+      }
+      return { units: 1 };
+    }
+    default:
+      return {};
+  }
+}
+
+export function needsUncappedExecution(req: JsonRpcRequest): boolean {
+  const { units } = extractWorkUnits(req);
+  if (units === undefined) return false;
+  switch (req.method) {
+    case "getMultipleAccounts":
+      return units > UPSTREAM_GMA_CHUNK_SIZE;
+    case "getSignatureStatuses":
+      return units > UPSTREAM_SIG_STATUS_CHUNK_SIZE;
+    case "getSignaturesForAddress":
+      return units > UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE;
+    case "getBlocks":
+      return units > UPSTREAM_GET_BLOCKS_WINDOW;
+    case "eth_getLogs":
+      return units > UPSTREAM_ETH_GET_LOGS_CHUNK;
+    default:
+      return false;
+  }
+}
+
+export function extractGmaKeyCount(req: JsonRpcRequest): number | undefined {
+  if (req.method !== "getMultipleAccounts") return undefined;
+  return extractWorkUnits(req).units;
+}
+
 export function getLiveEwmaCreditsPerHr(runtime: EdgeRuntime, nowMs = Date.now()): number {
   const dtSecs = Math.max(0, (nowMs - runtime.metrics.lastEwmaUpdateMs) / 1000);
   if (dtSecs <= 0) return runtime.metrics.ewmaCreditsPerHr;
   return updateEwmaCreditsPerHr(runtime.metrics.ewmaCreditsPerHr, 0, dtSecs, 300);
+}
+
+export function getLiveMethodUsage(
+  runtime: EdgeRuntime,
+  method: string,
+  nowMs = Date.now()
+): MethodUsageStats {
+  const entry = runtime.methodUsage.get(method);
+  if (!entry) return EMPTY_METHOD_USAGE;
+  const dtSecs = Math.max(0, (nowMs - entry.lastUpdatedMs) / 1000);
+  const decay = Math.pow(0.5, dtSecs / 120);
+  return {
+    callsPerMin: entry.callsPerMin * decay,
+    ewmaExecMs: entry.ewmaExecMs,
+    ewmaRespBytes: entry.ewmaRespBytes,
+    cacheHitRate: entry.cacheHitRate,
+    upstream429Rate: entry.upstream429Rate * decay,
+  };
+}
+
+export function recordMethodUsage(
+  runtime: EdgeRuntime,
+  method: string,
+  obs: {
+    execMs?: number;
+    respBytes?: number;
+    cacheHit?: boolean;
+    upstream429?: boolean;
+    callWeight?: number;
+  },
+  nowMs = Date.now()
+): void {
+  const prev = runtime.methodUsage.get(method);
+  const weight = obs.callWeight ?? 1;
+  if (!prev) {
+    runtime.methodUsage.set(method, {
+      callsPerMin: weight,
+      ewmaExecMs: obs.execMs ?? 0,
+      ewmaRespBytes: obs.respBytes ?? 0,
+      cacheHitRate: obs.cacheHit === undefined ? 0 : obs.cacheHit ? 1 : 0,
+      upstream429Rate: obs.upstream429 ? 1 : 0,
+      lastUpdatedMs: nowMs,
+      totalCalls: 1,
+    });
+    return;
+  }
+  const dtSecs = Math.max(0.05, (nowMs - prev.lastUpdatedMs) / 1000);
+  const decay = Math.pow(0.5, dtSecs / 120);
+  const instantCpm = (weight / dtSecs) * 60;
+  const alpha = 0.25;
+  prev.callsPerMin = prev.callsPerMin * decay + instantCpm * (1 - decay);
+  if (obs.execMs !== undefined) {
+    prev.ewmaExecMs = prev.ewmaExecMs === 0 ? obs.execMs : prev.ewmaExecMs * (1 - alpha) + obs.execMs * alpha;
+  }
+  if (obs.respBytes !== undefined) {
+    prev.ewmaRespBytes =
+      prev.ewmaRespBytes === 0 ? obs.respBytes : prev.ewmaRespBytes * (1 - alpha) + obs.respBytes * alpha;
+  }
+  if (obs.cacheHit !== undefined) {
+    prev.cacheHitRate = prev.cacheHitRate * (1 - alpha) + (obs.cacheHit ? 1 : 0) * alpha;
+  }
+  if (obs.upstream429 !== undefined) {
+    prev.upstream429Rate = prev.upstream429Rate * (1 - alpha) + (obs.upstream429 ? 1 : 0) * alpha;
+  }
+  prev.lastUpdatedMs = nowMs;
+  prev.totalCalls += 1;
+}
+
+export function getLiveCallerUsage(
+  runtime: EdgeRuntime,
+  callerId: string | null | undefined,
+  nowMs = Date.now()
+): CallerUsageStats {
+  if (!callerId) return EMPTY_CALLER_USAGE;
+  const entry = runtime.callerUsage.get(callerId);
+  if (!entry) return EMPTY_CALLER_USAGE;
+  const dtSecs = Math.max(0, (nowMs - entry.lastUpdatedMs) / 1000);
+  const decay = Math.pow(0.5, dtSecs / 300);
+  return {
+    ewmaCreditsPerHr: entry.ewmaCreditsPerHr * decay,
+    ewmaCallsPerMin: entry.ewmaCallsPerMin * Math.pow(0.5, dtSecs / 120),
+    ewmaCacheHitRate: entry.ewmaCacheHitRate,
+  };
+}
+
+export function recordCallerUsage(
+  runtime: EdgeRuntime,
+  callerId: string,
+  credits: number,
+  cacheHit: boolean,
+  nowMs = Date.now()
+): void {
+  const prev = runtime.callerUsage.get(callerId);
+  if (!prev) {
+    runtime.callerUsage.set(callerId, {
+      ewmaCreditsPerHr: Math.max(0, credits * 12), // warm start contribution
+      ewmaCallsPerMin: 1,
+      ewmaCacheHitRate: cacheHit ? 1 : 0,
+      lastUpdatedMs: nowMs,
+      totalCalls: 1,
+    });
+    return;
+  }
+  const dtSecs = Math.max(0.05, (nowMs - prev.lastUpdatedMs) / 1000);
+  const alpha = 0.25;
+  prev.ewmaCreditsPerHr = updateEwmaCreditsPerHr(prev.ewmaCreditsPerHr, credits, dtSecs, 300);
+  const decayMin = Math.pow(0.5, dtSecs / 120);
+  prev.ewmaCallsPerMin = prev.ewmaCallsPerMin * decayMin + (60 / dtSecs) * (1 - decayMin);
+  prev.ewmaCacheHitRate = prev.ewmaCacheHitRate * (1 - alpha) + (cacheHit ? 1 : 0) * alpha;
+  prev.lastUpdatedMs = nowMs;
+  prev.totalCalls += 1;
 }
 
 export function recordPaidCredits(
@@ -300,12 +601,154 @@ export function getCurrentPricingSnapshot(
   );
 }
 
-export function buildAgentGuide(env: GatewayEnv, pricing: DynamicPricingSnapshot, publicBase = "https://holosol.xyz") {
+export interface LiveMethodFeeRow {
+  method: string;
+  label: string;
+  credits: number;
+  callsPerMin: number;
+  ewmaExecMs: number;
+  ewmaRespBytes: number;
+  cacheHitRatePct: number;
+  upstream429RatePct: number;
+  methodUsageMult: number;
+  feePerCallUsd: number;
+  feePer1kCallsUsd: number;
+  usdcMicroAmount: number;
+}
+
+export function getMethodFeesSnapshot(
+  runtime: EdgeRuntime,
+  pricing: DynamicPricingSnapshot,
+  nowMs = Date.now()
+): LiveMethodFeeRow[] {
+  const rows: Array<{ method: string; label: string; cacheHit: boolean; workUnits?: number }> = [
+    { method: "getSlot", label: "cache_hit (edge)", cacheHit: true },
+    { method: "getSlot", label: "standard_read (getSlot)", cacheHit: false },
+    { method: "getMultipleAccounts", label: "getMultipleAccounts (500 keys, auto-chunked)", cacheHit: false, workUnits: 500 },
+    { method: "getSignatureStatuses", label: "getSignatureStatuses (1,000 sigs, auto-chunked)", cacheHit: false, workUnits: 1000 },
+    { method: "getSignaturesForAddress", label: "getSignaturesForAddress (limit=3,000, auto-paged)", cacheHit: false, workUnits: 3000 },
+    { method: "getBlocks", label: "getBlocks (1.2M slots, auto-split)", cacheHit: false, workUnits: 1_200_000 },
+    { method: "eth_getLogs", label: "eth_getLogs (25k blocks, auto-split)", cacheHit: false, workUnits: 25_000 },
+    { method: "getTokenAccountsByOwner", label: "getTokenAccountsByOwner", cacheHit: false },
+    { method: "sendTransaction", label: "sendTransaction", cacheHit: false },
+    { method: "getProgramAccounts", label: "getProgramAccounts", cacheHit: false },
+  ];
+
+  return rows.map((r) => {
+    const mStats = r.cacheHit
+      ? { ...EMPTY_METHOD_USAGE, cacheHitRate: 1 }
+      : getLiveMethodUsage(runtime, r.method, nowMs);
+    const quote = computeFeePerCall(
+      r.method,
+      r.cacheHit,
+      pricing.liveUsdPerCredit,
+      mStats,
+      EMPTY_CALLER_USAGE,
+      DEFAULT_PRICING_CONFIG,
+      r.workUnits
+    );
+    return {
+      method: r.method,
+      label: r.label,
+      credits: quote.effectiveCredits,
+      callsPerMin: Number(mStats.callsPerMin.toFixed(2)),
+      ewmaExecMs: Number(mStats.ewmaExecMs.toFixed(1)),
+      ewmaRespBytes: Math.round(mStats.ewmaRespBytes),
+      cacheHitRatePct: Number((mStats.cacheHitRate * 100).toFixed(1)),
+      upstream429RatePct: Number((mStats.upstream429Rate * 100).toFixed(1)),
+      methodUsageMult: quote.methodUsageMult,
+      feePerCallUsd: quote.feePerCallUsd,
+      feePer1kCallsUsd: quote.feePer1kCallsUsd,
+      usdcMicroAmount: quote.usdcMicroAmount,
+    };
+  });
+}
+
+export interface BatchFeeQuote {
+  totalCredits: number;
+  feePerCallUsd: number;
+  methodUsageMult: number;
+  callerTierMult: number;
+  usdcMicroAmount: number;
+  solLamportsAmount: number;
+  noflowersWeiAmount: string;
+  itemCount: number;
+  gmaKeyCount: number;
+  items: CallFeeQuote[];
+}
+
+export function quoteRpcPayload(
+  reqs: JsonRpcRequest[],
+  singleCacheHit: boolean,
+  runtime: EdgeRuntime,
+  pricing: DynamicPricingSnapshot,
+  callerId?: string | null,
+  nowMs = Date.now()
+): BatchFeeQuote {
+  const cStats = getLiveCallerUsage(runtime, callerId, nowMs);
+  const items: CallFeeQuote[] = [];
+  let totalCredits = 0;
+  let totalFeeUsd = 0;
+  let weightedMultSum = 0;
+  let totalGmaKeys = 0;
+
+  for (let i = 0; i < reqs.length; i++) {
+    const r = reqs[i];
+    const cacheHit = singleCacheHit && reqs.length === 1;
+    const { units } = extractWorkUnits(r);
+    if (r.method === "getMultipleAccounts" && units !== undefined) totalGmaKeys += units;
+    const mStats = cacheHit
+      ? { ...EMPTY_METHOD_USAGE, cacheHitRate: 1 }
+      : getLiveMethodUsage(runtime, r.method, nowMs);
+    const q = computeFeePerCall(
+      r.method,
+      cacheHit,
+      pricing.liveUsdPerCredit,
+      mStats,
+      cStats,
+      DEFAULT_PRICING_CONFIG,
+      units
+    );
+    items.push(q);
+    totalCredits += q.effectiveCredits;
+    totalFeeUsd += q.feePerCallUsd;
+    weightedMultSum += q.methodUsageMult * q.effectiveCredits;
+  }
+
+  const avgMethodUsageMult =
+    totalCredits > 0 ? Number((weightedMultSum / totalCredits).toFixed(4)) : 1.0;
+  const callerTierMult = items.length > 0 ? items[0].callerTierMult : 1.0;
+  const usdcMicroAmount = Math.max(1, Math.ceil(totalFeeUsd * 1_000_000));
+  const solLamportsAmount = Math.max(1, Math.ceil((totalFeeUsd / SOL_USD_REF) * 1e9));
+  const noflowersWeiAmount = BigInt(
+    Math.max(1, Math.ceil(totalFeeUsd * NOFLOWERS_WEI_PER_USD))
+  ).toString();
+
+  return {
+    totalCredits,
+    feePerCallUsd: Number(totalFeeUsd.toFixed(9)),
+    methodUsageMult: avgMethodUsageMult,
+    callerTierMult,
+    usdcMicroAmount,
+    solLamportsAmount,
+    noflowersWeiAmount,
+    itemCount: reqs.length,
+    gmaKeyCount: totalGmaKeys,
+    items,
+  };
+}
+
+export function buildAgentGuide(
+  env: GatewayEnv,
+  pricing: DynamicPricingSnapshot,
+  runtime?: EdgeRuntime,
+  publicBase = "https://holosol.xyz"
+) {
   const base = publicBase.replace(/\/$/, "");
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
   return {
     summary:
-      "Holosol x402 v2 Real-Time Break-Even Solana JSON-RPC Edge Gateway (Helius-backed; bare-metal promotes at 100% break-even). Zero signup required.",
+      "Holosol x402 v2 Real-Time Break-Even & Live Usage-Adjusted Solana JSON-RPC Edge Gateway (uncapped auto-chunked getMultipleAccounts up to 10,000 keys; batches up to 500 items). Zero signup required.",
     discoveryUrls: {
       manifest: `${base}/.well-known/x402.json`,
       pricing: `${base}/x402/pricing`,
@@ -316,6 +759,10 @@ export function buildAgentGuide(env: GatewayEnv, pricing: DynamicPricingSnapshot
     },
     dynamicPricingFormula:
       "usdPerCredit = clamp(floorUsdPerCredit, (burnUsdPerHr * targetMargin) / max(ewmaCreditsPerHr, minTargetCreditsPerHr), ceilingUsdPerCredit)",
+    feePerCallFormula:
+      "feePerCallUsd = max(effectiveCredits * floorUsdPerCredit, effectiveCredits * liveUsdPerCredit * methodUsageMult[0.85..3.0] * callerTierMult[0.55..1.35])",
+    uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
+    uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
     livePricing: {
       liveUsdPerCredit: pricing.liveUsdPerCredit,
       microUsdcPerCredit: pricing.microUsdcPerCredit,
@@ -324,12 +771,13 @@ export function buildAgentGuide(env: GatewayEnv, pricing: DynamicPricingSnapshot
       vsHeliusLowUtilMultiplier: pricing.vsHeliusLowUtilMultiplier,
       sessionCreditsPerUsd: pricing.sessionCreditsPerUsd,
       methodWeights: METHOD_CREDIT_WEIGHTS,
+      ...(runtime ? { methodFees: getMethodFeesSnapshot(runtime, pricing) } : {}),
     },
     quickstartHttp: [
-      `1. POST JSON-RPC 2.0 to ${base}/rpc (or ${base}/) to read live dynamic PAYMENT-REQUIRED pricing.`,
+      `1. POST JSON-RPC 2.0 (single, batch up to 500, or getMultipleAccounts up to 10,000 keys) to ${base}/rpc to read live dynamic PAYMENT-REQUIRED pricing.`,
       "2. Pick any rail in accepts[] (Solana USDC/SOL batch-settlement voucher, Solana USDC/SOL exact tx, or Elysium 99901 NOFLOWERS ERC-20 transfer).",
       '3. Base64-encode PaymentPayload JSON { "x402Version": 2, "accepted": <entry>, "payload": <railPayload> } into header PAYMENT-SIGNATURE.',
-      "4. Retry your request; read PAYMENT-RESPONSE header for sessionToken and send Authorization: Bearer <sessionToken> on subsequent calls.",
+      "4. Retry your request; read PAYMENT-RESPONSE header for sessionToken and send Authorization: Bearer <sessionToken> on subsequent calls for volume tier discounts (1.0x -> 0.55x).",
     ],
     railPayloadFormats: {
       solana_batch_settlement_voucher: {
@@ -365,20 +813,22 @@ export function buildAgentGuide(env: GatewayEnv, pricing: DynamicPricingSnapshot
 
 export function buildPaymentRequired(
   env: GatewayEnv,
+  runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
+  quote: BatchFeeQuote,
   resourceUrl: string,
   methodsSummary: string,
-  creditsRequired: number,
   errorMsg?: string
 ) {
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
-  const usdcCallAmount = Math.max(1, creditsRequired * pricing.microUsdcPerCredit);
-  const solCallAmount = Math.max(1, creditsRequired * pricing.lamportsPerCredit);
-
-  const sessionCredits = Math.max(creditsRequired, pricing.sessionCreditsPerUsd);
-  const usdcSessionAmount = Math.max(1_000_000, sessionCredits * pricing.microUsdcPerCredit);
-  const solSessionAmount = Math.max(solCallAmount, sessionCredits * pricing.lamportsPerCredit);
-  const noflowersSessionWei = BigInt(Math.round(NOFLOWERS_WEI_PER_USD)).toString();
+  const sessionCredits = Math.max(quote.totalCredits, pricing.sessionCreditsPerUsd);
+  const usdcSessionAmount = Math.max(1_000_000, quote.usdcMicroAmount, sessionCredits * pricing.microUsdcPerCredit);
+  const solSessionAmount = Math.max(quote.solLamportsAmount, sessionCredits * pricing.lamportsPerCredit);
+  const noflowersSessionWei = (
+    BigInt(Math.round(NOFLOWERS_WEI_PER_USD)) > BigInt(quote.noflowersWeiAmount)
+      ? BigInt(Math.round(NOFLOWERS_WEI_PER_USD))
+      : BigInt(quote.noflowersWeiAmount)
+  ).toString();
 
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const issuedAt = new Date().toISOString();
@@ -388,21 +838,24 @@ export function buildPaymentRequired(
     ...(errorMsg ? { error: errorMsg } : {}),
     resource: {
       url: resourceUrl,
-      description: `Solana JSON-RPC (${methodsSummary}; ${creditsRequired} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr live dynamic)`,
+      description: `Solana JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr x ${quote.methodUsageMult}x usage x ${quote.callerTierMult}x tier = $${quote.feePerCallUsd.toFixed(6)})`,
       mimeType: "application/json",
     },
     accepts: [
       {
         scheme: "batch-settlement",
         network: SOLANA_MAINNET_CAIP2,
-        amount: String(usdcCallAmount),
+        amount: String(quote.usdcMicroAmount),
         asset: USDC_MAINNET_MINT,
         payTo: env.TREASURY_SOL,
         maxTimeoutSeconds: 30,
         extra: {
           escrowProgram: ESCROW_PROGRAM_ID,
-          credits: creditsRequired,
+          credits: quote.totalCredits,
           usdPerCredit: pricing.liveUsdPerCredit,
+          methodUsageMult: quote.methodUsageMult,
+          callerTierMult: quote.callerTierMult,
+          feePerCallUsd: quote.feePerCallUsd,
           symbol: "USDC",
           decimals: 6,
         },
@@ -410,14 +863,17 @@ export function buildPaymentRequired(
       {
         scheme: "batch-settlement",
         network: SOLANA_MAINNET_CAIP2,
-        amount: String(solCallAmount),
+        amount: String(quote.solLamportsAmount),
         asset: NATIVE_SOL_ASSET,
         payTo: env.TREASURY_SOL,
         maxTimeoutSeconds: 30,
         extra: {
           escrowProgram: ESCROW_PROGRAM_ID,
-          credits: creditsRequired,
+          credits: quote.totalCredits,
           usdPerCredit: pricing.liveUsdPerCredit,
+          methodUsageMult: quote.methodUsageMult,
+          callerTierMult: quote.callerTierMult,
+          feePerCallUsd: quote.feePerCallUsd,
           symbol: "SOL",
           decimals: 9,
         },
@@ -484,10 +940,17 @@ export function buildPaymentRequired(
       },
       dynamicPricing: {
         ...pricing,
-        creditsRequired,
-        estimatedCallUsd: Number((creditsRequired * pricing.liveUsdPerCredit).toFixed(9)),
+        creditsRequired: quote.totalCredits,
+        feePerCallUsd: quote.feePerCallUsd,
+        methodUsageMult: quote.methodUsageMult,
+        callerTierMult: quote.callerTierMult,
+        estimatedCallUsd: quote.feePerCallUsd,
+        batchItems: quote.itemCount,
+        ...(quote.gmaKeyCount > 0 ? { getMultipleAccountsKeys: quote.gmaKeyCount } : {}),
+        uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
+        uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
       },
-      agentGuide: buildAgentGuide(env, pricing),
+      agentGuide: buildAgentGuide(env, pricing, runtime),
     },
   };
 }
@@ -496,15 +959,15 @@ export function build402Response(
   env: GatewayEnv,
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
+  quote: BatchFeeQuote,
   rpcId: unknown,
   resourceUrl: string,
   methodsSummary: string,
-  creditsRequired: number,
   creditsRemaining: number,
   errorMsg?: string
 ): Response {
   runtime.metrics.x402Challenges += 1;
-  const pr = buildPaymentRequired(env, pricing, resourceUrl, methodsSummary, creditsRequired, errorMsg);
+  const pr = buildPaymentRequired(env, runtime, pricing, quote, resourceUrl, methodsSummary, errorMsg);
   const encoded = encodeHeaderJson(pr);
   const body = {
     jsonrpc: "2.0",
@@ -513,10 +976,14 @@ export function build402Response(
       code: JSONRPC_ERR_PAYMENT_REQUIRED,
       message: "Payment Required",
       data: {
-        creditsRequired,
+        creditsRequired: quote.totalCredits,
         creditsRemaining,
         liveUsdPerCredit: pricing.liveUsdPerCredit,
+        feePerCallUsd: quote.feePerCallUsd,
+        methodUsageMult: quote.methodUsageMult,
+        callerTierMult: quote.callerTierMult,
         effectiveCostPer1k: pricing.effectiveCostPer1k,
+        ...(quote.gmaKeyCount > 0 ? { getMultipleAccountsKeys: quote.gmaKeyCount } : {}),
         x402Version: X402_VERSION,
         paymentRequired: pr,
       },
@@ -528,10 +995,13 @@ export function build402Response(
       "content-type": "application/json; charset=utf-8",
       "access-control-allow-origin": "*",
       "access-control-expose-headers":
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane",
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
       [HEADER_PAYMENT_REQUIRED]: encoded,
       "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
-      "x-holosol-credits-required": String(creditsRequired),
+      "x-holosol-fee-usd": quote.feePerCallUsd.toFixed(9),
+      "x-holosol-usage-mult": quote.methodUsageMult.toFixed(4),
+      "x-holosol-caller-mult": quote.callerTierMult.toFixed(4),
+      "x-holosol-credits-required": String(quote.totalCredits),
       "cache-control": "no-store",
     },
   });
@@ -575,8 +1045,8 @@ async function verifyAndSettlePayment(
   env: GatewayEnv,
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
-  payPayload: PaymentPayloadInput,
-  creditsRequired: number
+  quote: BatchFeeQuote,
+  payPayload: PaymentPayloadInput
 ): Promise<{ ok: true; settlement: VerifiedSettlement } | { ok: false; error: string }> {
   if (payPayload.x402Version !== X402_VERSION || !payPayload.accepted || !payPayload.payload) {
     return { ok: false, error: "invalid x402 v2 PaymentPayload shape" };
@@ -608,10 +1078,10 @@ async function verifyAndSettlePayment(
       return { ok: false, error: "voucher seq must be strictly monotonic" };
     }
     const delta = prev ? cumulative - prev.cumulative : cumulative;
-    const unitPrice = vAsset === USDC_MAINNET_MINT ? BigInt(pricing.microUsdcPerCredit) : BigInt(pricing.lamportsPerCredit);
-    const minNeeded = BigInt(creditsRequired) * unitPrice;
+    const minNeeded =
+      vAsset === USDC_MAINNET_MINT ? BigInt(quote.usdcMicroAmount) : BigInt(quote.solLamportsAmount);
     if (delta < minNeeded) {
-      return { ok: false, error: "voucher delta below required live dynamic amount" };
+      return { ok: false, error: "voucher delta below required live dynamic fee" };
     }
     let validSig = false;
     try {
@@ -633,8 +1103,13 @@ async function verifyAndSettlePayment(
     }
 
     runtime.voucherSeqByChannel.set(channelPda, { seq, cumulative });
-    const creditsMinted = Number(delta / unitPrice);
-    const usdSettled = creditsMinted * pricing.liveUsdPerCredit;
+    const unitPrice =
+      vAsset === USDC_MAINNET_MINT ? BigInt(pricing.microUsdcPerCredit) : BigInt(pricing.lamportsPerCredit);
+    const creditsMinted = Math.max(quote.totalCredits, Number(delta / unitPrice));
+    const usdSettled =
+      vAsset === USDC_MAINNET_MINT
+        ? Number(delta) / 1_000_000
+        : (Number(delta) / 1e9) * SOL_USD_REF;
     if (vAsset === USDC_MAINNET_MINT) {
       runtime.metrics.usdcMicroSettled += Number(delta);
     } else {
@@ -690,7 +1165,7 @@ async function verifyAndSettlePayment(
       return { ok: false, error: "Elysium transaction not confirmed" };
     }
     const targetCa = env.NOFLOWERS_CA.toLowerCase();
-    const minWei = BigInt(Math.round(creditsRequired * pricing.liveUsdPerCredit * NOFLOWERS_WEI_PER_USD));
+    const minWei = BigInt(quote.noflowersWeiAmount);
     let matchedWei = 0n;
     for (const log of r.logs) {
       if (
@@ -710,7 +1185,7 @@ async function verifyAndSettlePayment(
     }
     runtime.settledTxs.add(txHash.toLowerCase());
     const usdSettled = Number(matchedWei) / NOFLOWERS_WEI_PER_USD;
-    const creditsMinted = Math.max(creditsRequired, Math.floor(usdSettled / pricing.liveUsdPerCredit));
+    const creditsMinted = Math.max(quote.totalCredits, Math.floor(usdSettled / pricing.liveUsdPerCredit));
     runtime.metrics.noflowersWeiSettled += matchedWei;
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.settledRevenueUsd += usdSettled;
@@ -789,24 +1264,22 @@ async function verifyAndSettlePayment(
         .filter((b) => b.owner === env.TREASURY_SOL && b.mint === USDC_MAINNET_MINT)
         .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
       const deltaMicro = post - pre;
-      const minMicro = BigInt(creditsRequired * pricing.microUsdcPerCredit);
-      if (deltaMicro < minMicro) {
+      if (deltaMicro < BigInt(quote.usdcMicroAmount)) {
         return { ok: false, error: "USDC transfer delta below required live price" };
       }
       runtime.metrics.usdcMicroSettled += Number(deltaMicro);
-      creditsMinted = Math.floor(Number(deltaMicro) / pricing.microUsdcPerCredit);
+      creditsMinted = Math.max(quote.totalCredits, Math.floor(Number(deltaMicro) / pricing.microUsdcPerCredit));
       usdSettled = Number(deltaMicro) / 1_000_000;
     } else if (asset === NATIVE_SOL_ASSET) {
       const idx = keys.indexOf(env.TREASURY_SOL);
       if (idx < 0) return { ok: false, error: "treasury not found in transaction accounts" };
       const deltaLamports = (meta.postBalances?.[idx] ?? 0) - (meta.preBalances?.[idx] ?? 0);
-      const minLamports = creditsRequired * pricing.lamportsPerCredit;
-      if (deltaLamports < minLamports) {
+      if (deltaLamports < quote.solLamportsAmount) {
         return { ok: false, error: "SOL transfer delta below required live price" };
       }
       runtime.metrics.solLamportsSettled += deltaLamports;
-      creditsMinted = Math.floor(deltaLamports / pricing.lamportsPerCredit);
-      usdSettled = creditsMinted * pricing.liveUsdPerCredit;
+      creditsMinted = Math.max(quote.totalCredits, Math.floor(deltaLamports / pricing.lamportsPerCredit));
+      usdSettled = (deltaLamports / 1e9) * SOL_USD_REF;
     } else {
       return { ok: false, error: "unsupported Solana exact asset" };
     }
@@ -881,11 +1354,450 @@ export async function probeHeliusEdgeHealth(
   }
 }
 
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, idx: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+/**
+ * Transparently auto-chunks `getMultipleAccounts` (>100 keys up to 10,000) into
+ * `<= 100`-key Helius RPC chunks with bounded concurrency and exact key-order reassembly.
+ */
+export async function executeAutoChunkedGetMultipleAccounts(
+  req: JsonRpcRequest,
+  upstreamUrl: string
+): Promise<{
+  ok: true;
+  responseObj: Record<string, unknown>;
+  chunks: number;
+  upstream429: boolean;
+} | { ok: false; status: number; message: string; upstream429: boolean }> {
+  const params = Array.isArray(req.params) ? req.params : [];
+  const allKeys = Array.isArray(params[0]) ? params[0] : [];
+  const configParam = params.length > 1 ? params[1] : undefined;
+
+  const chunks: unknown[][] = [];
+  for (let i = 0; i < allKeys.length; i += UPSTREAM_GMA_CHUNK_SIZE) {
+    chunks.push(allKeys.slice(i, i + UPSTREAM_GMA_CHUNK_SIZE));
+  }
+  if (chunks.length === 0) chunks.push([]);
+
+  let saw429 = false;
+  const chunkResults = await runWithConcurrency(chunks, MAX_CHUNK_CONCURRENCY, async (chunkKeys, idx) => {
+    const chunkParams = configParam !== undefined ? [chunkKeys, configParam] : [chunkKeys];
+    const resp = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: req.jsonrpc ?? "2.0",
+        id: `${String(req.id ?? 1)}-chunk-${idx}`,
+        method: "getMultipleAccounts",
+        params: chunkParams,
+      }),
+    });
+    if (resp.status === 429) saw429 = true;
+    const text = await resp.text();
+    if (!resp.ok) {
+      return { ok: false as const, status: resp.status, error: `Upstream helius-edge HTTP ${resp.status}` };
+    }
+    const parsed = JSON.parse(text) as {
+      result?: { context?: { slot?: number; apiVersion?: string }; value?: unknown[] };
+      error?: { code?: number; message?: string };
+    };
+    if (parsed.error) {
+      return {
+        ok: false as const,
+        status: 502,
+        error: redactSecrets(parsed.error.message ?? "Upstream JSON-RPC error", upstreamUrl),
+      };
+    }
+    const vals = Array.isArray(parsed.result?.value) ? parsed.result!.value! : [];
+    return {
+      ok: true as const,
+      slot: Number(parsed.result?.context?.slot ?? 0),
+      apiVersion: parsed.result?.context?.apiVersion,
+      values: vals,
+    };
+  });
+
+  const failed = chunkResults.find((r) => !r.ok);
+  if (failed && !failed.ok) {
+    return { ok: false, status: failed.status, message: failed.error, upstream429: saw429 };
+  }
+
+  let maxSlot = 0;
+  let apiVersion: string | undefined;
+  const mergedValues: unknown[] = [];
+  for (const r of chunkResults) {
+    if (r.ok) {
+      if (r.slot > maxSlot) maxSlot = r.slot;
+      if (!apiVersion && r.apiVersion) apiVersion = r.apiVersion;
+      for (const v of r.values) mergedValues.push(v);
+    }
+  }
+
+  return {
+    ok: true,
+    chunks: chunks.length,
+    upstream429: saw429,
+    responseObj: {
+      jsonrpc: req.jsonrpc ?? "2.0",
+      id: req.id ?? null,
+      result: {
+        context: {
+          slot: maxSlot,
+          ...(apiVersion ? { apiVersion } : {}),
+        },
+        value: mergedValues,
+      },
+    },
+  };
+}
+
+export async function executeAutoChunkedGetSignatureStatuses(
+  req: JsonRpcRequest,
+  upstreamUrl: string
+): Promise<{
+  ok: true;
+  responseObj: Record<string, unknown>;
+  chunks: number;
+  upstream429: boolean;
+} | { ok: false; status: number; message: string; upstream429: boolean }> {
+  const params = Array.isArray(req.params) ? req.params : [];
+  const allSigs = Array.isArray(params[0]) ? params[0] : [];
+  const configParam = params.length > 1 ? params[1] : undefined;
+
+  const chunks: unknown[][] = [];
+  for (let i = 0; i < allSigs.length; i += UPSTREAM_SIG_STATUS_CHUNK_SIZE) {
+    chunks.push(allSigs.slice(i, i + UPSTREAM_SIG_STATUS_CHUNK_SIZE));
+  }
+  if (chunks.length === 0) chunks.push([]);
+
+  let saw429 = false;
+  const chunkResults = await runWithConcurrency(chunks, MAX_CHUNK_CONCURRENCY, async (chunkSigs, idx) => {
+    const chunkParams = configParam !== undefined ? [chunkSigs, configParam] : [chunkSigs];
+    const resp = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: req.jsonrpc ?? "2.0",
+        id: `${String(req.id ?? 1)}-sigchunk-${idx}`,
+        method: "getSignatureStatuses",
+        params: chunkParams,
+      }),
+    });
+    if (resp.status === 429) saw429 = true;
+    const text = await resp.text();
+    if (!resp.ok) {
+      return { ok: false as const, status: resp.status, error: `Upstream HTTP ${resp.status}` };
+    }
+    const parsed = JSON.parse(text) as {
+      result?: { context?: { slot?: number; apiVersion?: string }; value?: unknown[] };
+      error?: { message?: string };
+    };
+    if (parsed.error) {
+      return { ok: false as const, status: 502, error: redactSecrets(parsed.error.message ?? "Upstream RPC error", upstreamUrl) };
+    }
+    return {
+      ok: true as const,
+      slot: Number(parsed.result?.context?.slot ?? 0),
+      apiVersion: parsed.result?.context?.apiVersion,
+      values: Array.isArray(parsed.result?.value) ? parsed.result!.value! : [],
+    };
+  });
+
+  const failed = chunkResults.find((r) => !r.ok);
+  if (failed && !failed.ok) {
+    return { ok: false, status: failed.status, message: failed.error, upstream429: saw429 };
+  }
+  let maxSlot = 0;
+  let apiVersion: string | undefined;
+  const mergedValues: unknown[] = [];
+  for (const r of chunkResults) {
+    if (r.ok) {
+      if (r.slot > maxSlot) maxSlot = r.slot;
+      if (!apiVersion && r.apiVersion) apiVersion = r.apiVersion;
+      for (const v of r.values) mergedValues.push(v);
+    }
+  }
+  return {
+    ok: true,
+    chunks: chunks.length,
+    upstream429: saw429,
+    responseObj: {
+      jsonrpc: req.jsonrpc ?? "2.0",
+      id: req.id ?? null,
+      result: {
+        context: { slot: maxSlot, ...(apiVersion ? { apiVersion } : {}) },
+        value: mergedValues,
+      },
+    },
+  };
+}
+
+export async function executeAutoPaginatedGetSignaturesForAddress(
+  req: JsonRpcRequest,
+  upstreamUrl: string
+): Promise<{
+  ok: true;
+  responseObj: Record<string, unknown>;
+  chunks: number;
+  upstream429: boolean;
+} | { ok: false; status: number; message: string; upstream429: boolean }> {
+  const params = Array.isArray(req.params) ? req.params : [];
+  const address = params[0];
+  const baseCfg =
+    params[1] && typeof params[1] === "object"
+      ? { ...(params[1] as Record<string, unknown>) }
+      : {};
+  const targetLimit = Math.min(
+    MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT,
+    Math.max(1, Number(baseCfg.limit ?? UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE))
+  );
+
+  const merged: Array<Record<string, unknown>> = [];
+  let cursorBefore: string | undefined =
+    typeof baseCfg.before === "string" && baseCfg.before.length > 0 ? baseCfg.before : undefined;
+  let pages = 0;
+  let saw429 = false;
+  const maxPages = Math.ceil(targetLimit / UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE);
+
+  while (merged.length < targetLimit && pages < maxPages) {
+    const remaining = targetLimit - merged.length;
+    const pageLimit = Math.min(UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE, remaining);
+    const pageCfg: Record<string, unknown> = { ...baseCfg, limit: pageLimit };
+    if (cursorBefore) pageCfg.before = cursorBefore;
+
+    pages += 1;
+    const resp = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: req.jsonrpc ?? "2.0",
+        id: `${String(req.id ?? 1)}-page-${pages}`,
+        method: "getSignaturesForAddress",
+        params: [address, pageCfg],
+      }),
+    });
+    if (resp.status === 429) saw429 = true;
+    const text = await resp.text();
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, message: `Upstream HTTP ${resp.status}`, upstream429: saw429 };
+    }
+    const parsed = JSON.parse(text) as {
+      result?: Array<Record<string, unknown>>;
+      error?: { message?: string };
+    };
+    if (parsed.error) {
+      return { ok: false, status: 502, message: redactSecrets(parsed.error.message ?? "Upstream RPC error", upstreamUrl), upstream429: saw429 };
+    }
+    const items = Array.isArray(parsed.result) ? parsed.result : [];
+    for (const item of items) {
+      if (merged.length < targetLimit) merged.push(item);
+    }
+    if (items.length < pageLimit) break;
+    const lastSig = items[items.length - 1]?.signature;
+    if (typeof lastSig !== "string" || lastSig.length === 0) break;
+    cursorBefore = lastSig;
+  }
+
+  return {
+    ok: true,
+    chunks: pages,
+    upstream429: saw429,
+    responseObj: {
+      jsonrpc: req.jsonrpc ?? "2.0",
+      id: req.id ?? null,
+      result: merged,
+    },
+  };
+}
+
+export async function executeAutoSplitGetBlocks(
+  req: JsonRpcRequest,
+  upstreamUrl: string
+): Promise<{
+  ok: true;
+  responseObj: Record<string, unknown>;
+  chunks: number;
+  upstream429: boolean;
+} | { ok: false; status: number; message: string; upstream429: boolean }> {
+  const params = Array.isArray(req.params) ? req.params : [];
+  const startSlot = Math.trunc(Number(params[0]));
+  const endSlot = Math.trunc(Number(params[1]));
+  const configParam = params.length > 2 ? params[2] : undefined;
+
+  const windows: Array<[number, number]> = [];
+  for (let s = startSlot; s <= endSlot; s += UPSTREAM_GET_BLOCKS_WINDOW) {
+    windows.push([s, Math.min(s + UPSTREAM_GET_BLOCKS_WINDOW - 1, endSlot)]);
+  }
+
+  let saw429 = false;
+  const winResults = await runWithConcurrency(windows, MAX_CHUNK_CONCURRENCY, async ([s, e], idx) => {
+    const winParams = configParam !== undefined ? [s, e, configParam] : [s, e];
+    const resp = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: req.jsonrpc ?? "2.0",
+        id: `${String(req.id ?? 1)}-blkwin-${idx}`,
+        method: "getBlocks",
+        params: winParams,
+      }),
+    });
+    if (resp.status === 429) saw429 = true;
+    const text = await resp.text();
+    if (!resp.ok) {
+      return { ok: false as const, status: resp.status, error: `Upstream HTTP ${resp.status}` };
+    }
+    const parsed = JSON.parse(text) as { result?: number[]; error?: { message?: string } };
+    if (parsed.error) {
+      return { ok: false as const, status: 502, error: redactSecrets(parsed.error.message ?? "Upstream RPC error", upstreamUrl) };
+    }
+    return { ok: true as const, slots: Array.isArray(parsed.result) ? parsed.result : [] };
+  });
+
+  const failed = winResults.find((r) => !r.ok);
+  if (failed && !failed.ok) {
+    return { ok: false, status: failed.status, message: failed.error, upstream429: saw429 };
+  }
+  const slotSet = new Set<number>();
+  for (const r of winResults) {
+    if (r.ok) {
+      for (const sl of r.slots) slotSet.add(Number(sl));
+    }
+  }
+  const sorted = Array.from(slotSet).sort((a, b) => a - b);
+  return {
+    ok: true,
+    chunks: windows.length,
+    upstream429: saw429,
+    responseObj: {
+      jsonrpc: req.jsonrpc ?? "2.0",
+      id: req.id ?? null,
+      result: sorted,
+    },
+  };
+}
+
+export async function executeAutoSplitEthGetLogs(
+  req: JsonRpcRequest,
+  upstreamUrl: string
+): Promise<{
+  ok: true;
+  responseObj: Record<string, unknown>;
+  chunks: number;
+  upstream429: boolean;
+} | { ok: false; status: number; message: string; upstream429: boolean }> {
+  const params = Array.isArray(req.params) ? req.params : [];
+  const filter =
+    params[0] && typeof params[0] === "object" ? (params[0] as Record<string, unknown>) : {};
+  const fromB = parseHexOrIntBlock(filter.fromBlock);
+  const toB = parseHexOrIntBlock(filter.toBlock);
+  if (fromB === null || toB === null || toB < fromB) {
+    return { ok: false, status: 400, message: "invalid eth_getLogs block range", upstream429: false };
+  }
+
+  const windows: Array<[number, number]> = [];
+  for (let b = fromB; b <= toB; b += UPSTREAM_ETH_GET_LOGS_CHUNK) {
+    windows.push([b, Math.min(b + UPSTREAM_ETH_GET_LOGS_CHUNK - 1, toB)]);
+  }
+
+  let saw429 = false;
+  const winResults = await runWithConcurrency(windows, MAX_CHUNK_CONCURRENCY, async ([s, e], idx) => {
+    const chunkFilter = {
+      ...filter,
+      fromBlock: `0x${s.toString(16)}`,
+      toBlock: `0x${e.toString(16)}`,
+    };
+    const resp = await fetch(upstreamUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: req.jsonrpc ?? "2.0",
+        id: `${String(req.id ?? 1)}-logwin-${idx}`,
+        method: "eth_getLogs",
+        params: [chunkFilter],
+      }),
+    });
+    if (resp.status === 429) saw429 = true;
+    const text = await resp.text();
+    if (!resp.ok) {
+      return { ok: false as const, status: resp.status, error: `Upstream HTTP ${resp.status}` };
+    }
+    const parsed = JSON.parse(text) as { result?: unknown[]; error?: { message?: string } };
+    if (parsed.error) {
+      return { ok: false as const, status: 502, error: redactSecrets(parsed.error.message ?? "Upstream RPC error", upstreamUrl) };
+    }
+    return { ok: true as const, logs: Array.isArray(parsed.result) ? parsed.result : [] };
+  });
+
+  const failed = winResults.find((r) => !r.ok);
+  if (failed && !failed.ok) {
+    return { ok: false, status: failed.status, message: failed.error, upstream429: saw429 };
+  }
+  const mergedLogs: unknown[] = [];
+  for (const r of winResults) {
+    if (r.ok) {
+      for (const l of r.logs) mergedLogs.push(l);
+    }
+  }
+  return {
+    ok: true,
+    chunks: windows.length,
+    upstream429: saw429,
+    responseObj: {
+      jsonrpc: req.jsonrpc ?? "2.0",
+      id: req.id ?? null,
+      result: mergedLogs,
+    },
+  };
+}
+
+export async function executeUncappedItem(
+  req: JsonRpcRequest,
+  upstreamUrl: string
+): Promise<{
+  ok: true;
+  responseObj: Record<string, unknown>;
+  chunks: number;
+  upstream429: boolean;
+} | { ok: false; status: number; message: string; upstream429: boolean }> {
+  switch (req.method) {
+    case "getMultipleAccounts":
+      return executeAutoChunkedGetMultipleAccounts(req, upstreamUrl);
+    case "getSignatureStatuses":
+      return executeAutoChunkedGetSignatureStatuses(req, upstreamUrl);
+    case "getSignaturesForAddress":
+      return executeAutoPaginatedGetSignaturesForAddress(req, upstreamUrl);
+    case "getBlocks":
+      return executeAutoSplitGetBlocks(req, upstreamUrl);
+    case "eth_getLogs":
+      return executeAutoSplitEthGetLogs(req, upstreamUrl);
+    default:
+      return { ok: false, status: 400, message: `method ${req.method} is not auto-chunked`, upstream429: false };
+  }
+}
+
 export async function handleRpcPost(
   request: Request,
   env: GatewayEnv,
   runtime: EdgeRuntime,
-  activeBurnUsdPerHr = HELIUS_EDGE_BURN_USD_PER_HR
+  activeBurnUsdPerHr = HELIUS_EDGE_BURN_USD_PER_HR,
+  upstreamOverride?: { url: string; planeLabel: string }
 ): Promise<Response> {
   runtime.metrics.httpRequests += 1;
   const url = new URL(request.url);
@@ -903,7 +1815,8 @@ export async function handleRpcPost(
     );
   }
 
-  const reqs: JsonRpcRequest[] = Array.isArray(parsed)
+  const isBatch = Array.isArray(parsed);
+  const reqs: JsonRpcRequest[] = isBatch
     ? parsed.filter((x): x is JsonRpcRequest => Boolean(x && typeof x === "object" && typeof (x as JsonRpcRequest).method === "string"))
     : parsed && typeof parsed === "object" && typeof (parsed as JsonRpcRequest).method === "string"
       ? [parsed as JsonRpcRequest]
@@ -916,15 +1829,99 @@ export async function handleRpcPost(
     );
   }
 
+  if (reqs.length > MAX_JSONRPC_BATCH_SIZE) {
+    return Response.json(
+      {
+        jsonrpc: "2.0",
+        id: reqs[0].id ?? null,
+        error: {
+          code: -32602,
+          message: `JSON-RPC batch exceeds max ${MAX_JSONRPC_BATCH_SIZE} items`,
+        },
+      },
+      { status: 400, headers: { "access-control-allow-origin": "*" } }
+    );
+  }
+
+  for (const r of reqs) {
+    const { validationError } = extractWorkUnits(r);
+    if (validationError) {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: r.id ?? null,
+          error: {
+            code: -32602,
+            message: validationError,
+          },
+        },
+        { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+  }
+
+  const nowMs = Date.now();
   const firstId = reqs[0].id ?? null;
+
+  // Free healthcheck / Chainlist / x402scan probes (getHealth, getVersion, eth_chainId)
+  if (!isBatch && reqs.length === 1) {
+    const m = reqs[0].method;
+    const freeHeaders = {
+      "content-type": "application/json; charset=utf-8",
+      "access-control-allow-origin": "*",
+      "x-holosol-plane": "free-probe",
+      "x-holosol-credits-charged": "0",
+      "x-holosol-fee-usd": "0.000000000",
+      "cache-control": "no-store",
+    };
+    if (m === "getHealth") {
+      const h = await probeHeliusEdgeHealth(env, runtime, nowMs);
+      return new Response(
+        JSON.stringify(
+          h.healthy
+            ? { jsonrpc: "2.0", id: firstId, result: "ok" }
+            : { jsonrpc: "2.0", id: firstId, error: { code: -32005, message: "Node is unhealthy" } }
+        ),
+        { status: 200, headers: freeHeaders }
+      );
+    }
+    if (m === "getVersion") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: firstId,
+          result: { "solana-core": "2.2.0-holosol-x402", "feature-set": 3241752014 },
+        }),
+        { status: 200, headers: freeHeaders }
+      );
+    }
+    if (m === "eth_chainId") {
+      const evmChainIds: Record<string, string> = {
+        base: "0x2105",
+        ethereum: "0x1",
+        arbitrum: "0xa4b1",
+        hyperevm: "0x3e7",
+        elysium: "0x1863d",
+      };
+      const chainSlug = upstreamOverride?.planeLabel?.replace(/^evm-/, "") ?? "ethereum";
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: firstId,
+          result: evmChainIds[chainSlug] ?? "0x1",
+        }),
+        { status: 200, headers: freeHeaders }
+      );
+    }
+  }
+
   const methodsSummary = Array.from(new Set(reqs.map((r) => r.method))).sort().join(",");
-  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr);
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
 
   // Check cache eligibility for single read-only request
-  const singleReq = reqs.length === 1 ? reqs[0] : null;
+  const singleReq = !isBatch && reqs.length === 1 ? reqs[0] : null;
   const cacheTtl = singleReq ? cacheTtlMsForRpc(singleReq) : null;
   const cacheKey = singleReq && cacheTtl ? `${singleReq.method}:${JSON.stringify(singleReq.params ?? [])}` : null;
-  const nowMs = Date.now();
   let cachedBody: string | null = null;
   if (cacheKey) {
     const hit = runtime.rpcCache.get(cacheKey);
@@ -935,35 +1932,43 @@ export async function handleRpcPost(
     }
   }
 
-  const creditsRequired = cachedBody
-    ? METHOD_CREDIT_WEIGHTS.cache_hit
-    : reqs.reduce((sum, r) => sum + classifyMethodWeight(r.method, false).credits, 0);
-
+  // Resolve caller identity early so caller volume tier applies to both 402 quotes and paid calls
   let activeSession: SessionLedgerEntry | null = null;
   let paymentResponseObj: Record<string, unknown> | null = null;
   let authorizedByInternalKey = false;
+  let callerId: string | null = null;
 
   const apiKey = extractApiKey(request, url);
   if (apiKey && env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY) {
     authorizedByInternalKey = true;
+    callerId = "internal";
   } else if (apiKey) {
     const sess = runtime.sessions.get(apiKey);
     if (sess) {
-      if (sess.credits < creditsRequired) {
-        return build402Response(
-          env,
-          runtime,
-          pricing,
-          firstId,
-          resourceUrl,
-          methodsSummary,
-          creditsRequired,
-          sess.credits,
-          `insufficient credits (${sess.credits} < ${creditsRequired})`
-        );
-      }
       activeSession = sess;
+      callerId = sess.payer;
     }
+  }
+
+  // Record incoming demand in per-method EWMA (light weight so real bursts surge methodUsageMult)
+  for (const r of reqs) {
+    recordMethodUsage(runtime, r.method, { callWeight: 1 }, nowMs);
+  }
+
+  const quote = quoteRpcPayload(reqs, cachedBody !== null, runtime, pricing, callerId, nowMs);
+
+  if (activeSession && activeSession.credits < quote.totalCredits) {
+    return build402Response(
+      env,
+      runtime,
+      pricing,
+      quote,
+      firstId,
+      resourceUrl,
+      methodsSummary,
+      activeSession.credits,
+      `insufficient credits (${activeSession.credits} < ${quote.totalCredits})`
+    );
   }
 
   const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE);
@@ -976,29 +1981,30 @@ export async function handleRpcPost(
         env,
         runtime,
         pricing,
+        quote,
         firstId,
         resourceUrl,
         methodsSummary,
-        creditsRequired,
         0,
         "invalid base64 JSON in PAYMENT-SIGNATURE"
       );
     }
-    const res = await verifyAndSettlePayment(env, runtime, pricing, payPayload, creditsRequired);
+    const res = await verifyAndSettlePayment(env, runtime, pricing, quote, payPayload);
     if (!res.ok) {
       return build402Response(
         env,
         runtime,
         pricing,
+        quote,
         firstId,
         resourceUrl,
         methodsSummary,
-        creditsRequired,
         0,
         res.error
       );
     }
     activeSession = runtime.sessions.get(res.settlement.sessionToken) ?? null;
+    callerId = res.settlement.payer;
     paymentResponseObj = {
       success: true,
       transaction: res.settlement.transaction,
@@ -1013,22 +2019,28 @@ export async function handleRpcPost(
       env,
       runtime,
       pricing,
+      quote,
       firstId,
       resourceUrl,
       methodsSummary,
-      creditsRequired,
       0,
       "PAYMENT-SIGNATURE header or funded session token required"
     );
   }
 
-  // Forward or serve from short-TTL edge cache
+  // Execute: cache hit, auto-chunked getMultipleAccounts, batch with auto-chunking, or direct upstream forward
+  const execStarted = Date.now();
   let responseBody: string;
   let cacheHit = false;
+  let autoChunks = 0;
+  let upstream429 = false;
+
+  const upstreamUrl = upstreamOverride?.url ?? env.HELIUS_RPC_URL;
+  const planeLabel = upstreamOverride?.planeLabel ?? "helius-edge";
+
   if (cachedBody !== null) {
     cacheHit = true;
     runtime.metrics.cacheHits += 1;
-    // Rewrite JSON-RPC id to match caller id
     try {
       const parsedHit = JSON.parse(cachedBody) as Record<string, unknown>;
       parsedHit.id = firstId;
@@ -1037,56 +2049,112 @@ export async function handleRpcPost(
       responseBody = cachedBody;
     }
   } else {
-    if (!env.HELIUS_RPC_URL) {
+    if (!upstreamUrl) {
       return Response.json(
         {
           jsonrpc: "2.0",
           id: firstId,
-          error: { code: -32005, message: "Upstream helius-edge RPC not configured" },
+          error: { code: -32005, message: "Upstream RPC not configured" },
         },
         { status: 503, headers: { "access-control-allow-origin": "*" } }
       );
     }
+
+    const needsBatchDecomposition = isBatch && reqs.some((r) => needsUncappedExecution(r));
+    const singleNeedsAutoChunk = !isBatch && reqs.length === 1 && needsUncappedExecution(reqs[0]);
+
     try {
-      const upstream = await fetch(env.HELIUS_RPC_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: rawBody,
-      });
-      responseBody = await upstream.text();
-      if (!upstream.ok) {
-        return Response.json(
-          {
-            jsonrpc: "2.0",
-            id: firstId,
-            error: {
-              code: -32005,
-              message: `Upstream helius-edge HTTP ${upstream.status}`,
-            },
-          },
-          { status: 502, headers: { "access-control-allow-origin": "*" } }
-        );
-      }
-      if (cacheKey && cacheTtl) {
-        // Only cache non-error JSON-RPC responses
-        try {
-          const obj = JSON.parse(responseBody) as { error?: unknown; result?: unknown };
-          if (!obj.error && obj.result !== null && obj.result !== undefined) {
-            if (runtime.rpcCache.size > 512) {
-              const firstKey = runtime.rpcCache.keys().next().value;
-              if (firstKey) runtime.rpcCache.delete(firstKey);
+      if (singleNeedsAutoChunk) {
+        const res = await executeUncappedItem(reqs[0], upstreamUrl);
+        upstream429 = res.upstream429;
+        if (!res.ok) {
+          recordMethodUsage(runtime, reqs[0].method, {
+            execMs: Date.now() - execStarted,
+            cacheHit: false,
+            upstream429,
+          });
+          return Response.json(
+            { jsonrpc: "2.0", id: firstId, error: { code: -32005, message: res.message } },
+            { status: res.status === 429 ? 429 : 502, headers: { "access-control-allow-origin": "*" } }
+          );
+        }
+        autoChunks = res.chunks;
+        responseBody = JSON.stringify(res.responseObj);
+      } else if (needsBatchDecomposition) {
+        const batchOut = await runWithConcurrency(reqs, MAX_CHUNK_CONCURRENCY, async (item) => {
+          if (needsUncappedExecution(item)) {
+            const res = await executeUncappedItem(item, upstreamUrl);
+            if (res.upstream429) upstream429 = true;
+            if (!res.ok) {
+              return { jsonrpc: "2.0", id: item.id ?? null, error: { code: -32005, message: res.message } };
             }
-            runtime.rpcCache.set(cacheKey, {
-              body: responseBody,
-              expiresAtMs: Date.now() + cacheTtl,
+            autoChunks += res.chunks;
+            return res.responseObj;
+          }
+          const resp = await fetch(upstreamUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(item),
+          });
+          if (resp.status === 429) upstream429 = true;
+          if (!resp.ok) {
+            return {
+              jsonrpc: "2.0",
+              id: item.id ?? null,
+              error: { code: -32005, message: `Upstream HTTP ${resp.status}` },
+            };
+          }
+          return (await resp.json()) as Record<string, unknown>;
+        });
+        responseBody = JSON.stringify(batchOut);
+      } else {
+        const upstream = await fetch(upstreamUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: rawBody,
+        });
+        upstream429 = upstream.status === 429;
+        responseBody = await upstream.text();
+        if (!upstream.ok) {
+          for (const r of reqs) {
+            recordMethodUsage(runtime, r.method, {
+              execMs: Date.now() - execStarted,
+              cacheHit: false,
+              upstream429,
             });
           }
-        } catch {
-          // skip caching unparseable upstream response
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: firstId,
+              error: {
+                code: -32005,
+                message: `Upstream HTTP ${upstream.status}`,
+              },
+            },
+            { status: upstream.status === 429 ? 429 : 502, headers: { "access-control-allow-origin": "*" } }
+          );
+        }
+        if (cacheKey && cacheTtl) {
+          try {
+            const obj = JSON.parse(responseBody) as { error?: unknown; result?: unknown };
+            if (!obj.error && obj.result !== null && obj.result !== undefined) {
+              if (runtime.rpcCache.size > 512) {
+                const firstKey = runtime.rpcCache.keys().next().value;
+                if (firstKey) runtime.rpcCache.delete(firstKey);
+              }
+              runtime.rpcCache.set(cacheKey, {
+                body: responseBody,
+                expiresAtMs: Date.now() + cacheTtl,
+              });
+            }
+          } catch {
+            // skip caching unparseable upstream response
+          }
         }
       }
     } catch (err) {
-      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), env.HELIUS_RPC_URL);
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), upstreamUrl);
       return Response.json(
         {
           jsonrpc: "2.0",
@@ -1098,12 +2166,31 @@ export async function handleRpcPost(
     }
   }
 
-  const creditsCharged = cacheHit ? METHOD_CREDIT_WEIGHTS.cache_hit : creditsRequired;
+  const execMs = Date.now() - execStarted;
+  const respBytes = responseBody.length;
+  const finishMs = Date.now();
+  for (const r of reqs) {
+    recordMethodUsage(
+      runtime,
+      r.method,
+      {
+        execMs,
+        respBytes: Math.round(respBytes / reqs.length),
+        cacheHit,
+        upstream429,
+        callWeight: 0, // already counted arrival
+      },
+      finishMs
+    );
+  }
+
+  const creditsCharged = cacheHit ? METHOD_CREDIT_WEIGHTS.cache_hit : quote.totalCredits;
   let creditsRemaining = 0;
   if (activeSession) {
     activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
     creditsRemaining = activeSession.credits;
-    recordPaidCredits(runtime, creditsCharged, 0, Date.now());
+    recordPaidCredits(runtime, creditsCharged, 0, finishMs);
+    recordCallerUsage(runtime, activeSession.payer, creditsCharged, cacheHit, finishMs);
   }
 
   const payResp = paymentResponseObj
@@ -1112,6 +2199,9 @@ export async function handleRpcPost(
         creditsCharged,
         creditsRemaining,
         usdPerCredit: pricing.liveUsdPerCredit,
+        feePerCallUsd: quote.feePerCallUsd,
+        methodUsageMult: quote.methodUsageMult,
+        callerTierMult: quote.callerTierMult,
       }
     : {
         success: true,
@@ -1121,22 +2211,30 @@ export async function handleRpcPost(
         creditsCharged,
         creditsRemaining,
         usdPerCredit: pricing.liveUsdPerCredit,
+        feePerCallUsd: quote.feePerCallUsd,
+        methodUsageMult: quote.methodUsageMult,
+        callerTierMult: quote.callerTierMult,
         ...(activeSession ? { sessionToken: activeSession.token } : {}),
       };
 
-  return new Response(responseBody, {
-    status: 200,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "access-control-allow-origin": "*",
-      "access-control-expose-headers":
-        "PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane",
-      [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
-      "x-holosol-plane": cacheHit ? "edge-cache" : "helius-edge",
-      "x-holosol-cache": cacheHit ? "HIT" : "MISS",
-      "x-holosol-credits-charged": String(creditsCharged),
-      "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
-      "cache-control": "no-store",
-    },
-  });
+  const outHeaders: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-expose-headers":
+      "PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
+    [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
+    "x-holosol-plane": cacheHit ? "edge-cache" : planeLabel,
+    "x-holosol-cache": cacheHit ? "HIT" : "MISS",
+    "x-holosol-credits-charged": String(creditsCharged),
+    "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
+    "x-holosol-fee-usd": quote.feePerCallUsd.toFixed(9),
+    "x-holosol-usage-mult": quote.methodUsageMult.toFixed(4),
+    "x-holosol-caller-mult": quote.callerTierMult.toFixed(4),
+    "cache-control": "no-store",
+  };
+  if (autoChunks > 0) {
+    outHeaders["x-holosol-auto-chunks"] = String(autoChunks);
+  }
+
+  return new Response(responseBody, { status: 200, headers: outHeaders });
 }

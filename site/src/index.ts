@@ -8,12 +8,26 @@ import {
   computePricingSnapshot,
 } from "./pricing";
 import {
+  buildAgentCard,
+  buildLlmsTxt,
+  buildMcpManifest,
+  buildOpenApiSpec,
+  buildRobotsTxt,
+  handleMcpPost,
+  withDiscoveryHeaders,
+} from "./discovery";
+import {
+  DEFAULT_EVM_UPSTREAMS,
   GatewayEnv,
+  LiveMethodFeeRow,
   TREASURY_EVM_DEFAULT,
+  UNCAPPED_GMA_DISCOVERY,
+  UNCAPPED_METHODS_DISCOVERY,
   buildAgentGuide,
   createEdgeRuntime,
   getCurrentPricingSnapshot,
   getLiveEwmaCreditsPerHr,
+  getMethodFeesSnapshot,
   handleRpcPost,
   probeHeliusEdgeHealth,
   redactSecrets,
@@ -36,7 +50,7 @@ export interface Env extends GatewayEnv {
 const EUR_TO_USD = 1.08;
 const LAMPORTS_PER_CREDIT_STATIC = 35;
 const USD_PER_CREDIT_STATIC = 0.000005;
-const ACTIVE_NODE_TIMEOUT_MS = 1800;
+const ACTIVE_NODE_TIMEOUT_MS = 1500;
 
 const runtime = createEdgeRuntime();
 
@@ -45,8 +59,8 @@ const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
     name: "holosol-eu-1",
     region: "SE-Stockholm",
     url: "https://eu1.holosol.xyz",
-    hourlyBurnEur: 2.011,
-    mode: "standby",
+    hourlyBurnEur: 0.06,
+    mode: "active",
   },
   {
     name: "holosol-fra-1",
@@ -76,9 +90,20 @@ function parseFleetNodes(env: Env): FleetNodeConfig[] {
       if (valid.length > 0) return valid;
     }
   } catch {
-    // fall through to defaults
+    // fall through
   }
   return DEFAULT_FLEET_NODES;
+}
+
+function getActiveBurnUsdPerHr(env: Env): number {
+  const configs = parseFleetNodes(env);
+  let burn = HELIUS_EDGE_BURN_USD_PER_HR;
+  for (const c of configs) {
+    if (c.mode === "active") {
+      burn += c.hourlyBurnUsd !== undefined ? c.hourlyBurnUsd : c.hourlyBurnEur * EUR_TO_USD;
+    }
+  }
+  return burn;
 }
 
 function asNum(v: unknown): number {
@@ -128,11 +153,7 @@ interface NodeHealthPayload {
   tenants?: number;
   dedicatedNodes?: number;
   openVoucherChannels?: number;
-  leaves?: Array<{
-    healthy?: boolean;
-    slot?: number;
-    rttMs?: number;
-  }>;
+  leaves?: Array<{ healthy?: boolean; slot?: number; rttMs?: number }>;
 }
 
 interface NodeMetricsPayload {
@@ -176,10 +197,6 @@ interface StreamInfoUpstream {
   first_available_replay_slot?: number | null;
   headSlot?: number | null;
   head_slot?: number | null;
-  e8ArchiveFirstSlot?: number | null;
-  e8_archive_first_slot?: number | null;
-  e8ArchiveLastSlot?: number | null;
-  e8_archive_last_slot?: number | null;
   e8ArchiveSlots?: number | null;
   e8_archive_slots?: number | null;
   peerRegions?: string[];
@@ -192,10 +209,6 @@ interface StreamInfoUpstream {
   active_sse_streams?: number | null;
   activeWsConnections?: number | null;
   active_ws_connections?: number | null;
-  firstSeenDedupedCount?: number | null;
-  first_seen_deduped_count?: number | null;
-  replayedEventsTotal?: number | null;
-  replayed_events_total?: number | null;
 }
 
 async function fetchStreamInfo(env: Env) {
@@ -204,107 +217,63 @@ async function fetchStreamInfo(env: Env) {
   const bareMetalOrigin = (env.BARE_METAL_RPC_ORIGIN ?? "https://rpc.holosol.xyz").replace(/\/$/, "");
   const wsFallback = `${bareMetalOrigin.replace(/^https?:\/\//, "wss://")}/ws`;
 
-  if (activeConfigs.length === 0) {
-    const edgeHealth = await probeHeliusEdgeHealth(env, runtime);
-    return {
-      available: edgeHealth.healthy,
-      mode: "helius-edge",
-      bareMetalStatus: "STANDBY: bare-metal promotes at 100% break-even",
-      updatedAt: new Date().toISOString(),
-      upstream: "helius-edge (CF Worker)",
-      rttMs: edgeHealth.rttMs,
-      nodesOnline: edgeHealth.healthy ? 1 : 0,
-      nodesTotal: 1 + configs.length,
-      grpcEndpoint: "https://grpc.holosol.xyz",
-      wsEndpoint: wsFallback,
-      streamEndpoint: `${bareMetalOrigin}/x402/stream`,
-      headSlot: edgeHealth.slot > 0 ? edgeHealth.slot : null,
-      firstAvailableReplaySlot: null,
-      ramRingCapacitySlots: 4096,
-      ramRingBufferedSlots: null,
-      e8ArchiveFirstSlot: null,
-      e8ArchiveLastSlot: null,
-      e8ArchiveSlots: null,
-      activeGrpcStreams: 0,
-      activeSseStreams: 0,
-      activeWsConnections: 0,
-      firstSeenDedupedCount: 0,
-      replayedEventsTotal: 0,
-      peerRegions: ["global-cf-edge"],
-      peerFailoverActive: false,
-      nodeId: "helius-edge",
-      nodeRegion: "Global-CF-Edge",
-      nodes: [
-        {
-          name: "helius-edge",
-          status: edgeHealth.healthy ? "LIVE" : "DEGRADED",
-          healthy: edgeHealth.healthy,
-          rttMs: edgeHealth.rttMs,
-          headSlot: edgeHealth.slot > 0 ? edgeHealth.slot : null,
-        },
-        ...configs.map((c) => ({
+  const [edgeHealth, probes] = await Promise.all([
+    probeHeliusEdgeHealth(env, runtime),
+    Promise.all(
+      activeConfigs.map(async (cfg) => {
+        const res = await fetchJsonWithTimeout<StreamInfoUpstream>(`${cfg.url}/stream/info`, ACTIVE_NODE_TIMEOUT_MS);
+        return { cfg, res };
+      })
+    ),
+  ]);
+
+  const ok = probes.filter((p) => p.res.ok && p.res.data);
+  const first = ok[0]?.res.data;
+  const headSlot = Math.max(edgeHealth.slot, asNum(first?.headSlot ?? first?.head_slot));
+
+  return {
+    available: edgeHealth.healthy || ok.length > 0,
+    mode: ok.length > 0 ? "cherry+helius-edge" : "helius-edge",
+    updatedAt: new Date().toISOString(),
+    upstream: ok.length > 0 ? ok.map((p) => p.cfg.name).join(", ") : "helius-edge (CF Worker)",
+    rttMs: edgeHealth.rttMs,
+    nodesOnline: (edgeHealth.healthy ? 1 : 0) + ok.length,
+    nodesTotal: 1 + configs.length,
+    grpcEndpoint: String(first?.grpcEndpoint ?? first?.grpc_endpoint ?? "https://grpc.holosol.xyz"),
+    wsEndpoint: String(first?.wsEndpoint ?? first?.ws_endpoint ?? wsFallback),
+    streamEndpoint: String(first?.streamEndpoint ?? first?.stream_endpoint ?? `${bareMetalOrigin}/x402/stream`),
+    headSlot: headSlot > 0 ? headSlot : null,
+    ramRingCapacitySlots: asNum(first?.ramRingCapacitySlots ?? first?.ram_ring_capacity_slots) || 4096,
+    e8ArchiveSlots: asNum(first?.e8ArchiveSlots ?? first?.e8_archive_slots) || null,
+    activeGrpcStreams: asNum(first?.activeGrpcStreams ?? first?.active_grpc_streams),
+    activeSseStreams: asNum(first?.activeSseStreams ?? first?.active_sse_streams),
+    activeWsConnections: asNum(first?.activeWsConnections ?? first?.active_ws_connections),
+    peerRegions: ["global-cf-edge", ...ok.map((p) => p.cfg.region)],
+    peerFailoverActive: ok.length === 0,
+    nodes: [
+      {
+        name: "helius-edge",
+        status: edgeHealth.healthy ? "LIVE" : "DEGRADED",
+        healthy: edgeHealth.healthy,
+        rttMs: edgeHealth.rttMs,
+        headSlot: edgeHealth.slot > 0 ? edgeHealth.slot : null,
+      },
+      ...probes.map((p) => ({
+        name: p.cfg.name,
+        status: p.res.ok ? "LIVE" : "WARMING",
+        healthy: p.res.ok,
+        rttMs: p.res.rttMs,
+      })),
+      ...configs
+        .filter((c) => c.mode !== "active")
+        .map((c) => ({
           name: c.name,
           status: "STANDBY",
           statusDetail: "STANDBY: bare-metal promotes at 100% break-even",
           healthy: false,
           rttMs: 0,
         })),
-      ],
-    };
-  }
-
-  const probes = await Promise.all(
-    activeConfigs.map(async (cfg) => {
-      const base = cfg.url.replace(/\/$/, "");
-      const res = await fetchJsonWithTimeout<StreamInfoUpstream>(`${base}/stream/info`, ACTIVE_NODE_TIMEOUT_MS);
-      return { cfg, res };
-    })
-  );
-  const ok = probes.filter((p) => p.res.ok && p.res.data);
-  if (ok.length === 0) {
-    const edgeHealth = await probeHeliusEdgeHealth(env, runtime);
-    return {
-      available: edgeHealth.healthy,
-      mode: "helius-edge-fallback",
-      updatedAt: new Date().toISOString(),
-      upstream: "helius-edge (CF Worker)",
-      rttMs: edgeHealth.rttMs,
-      nodesOnline: edgeHealth.healthy ? 1 : 0,
-      nodesTotal: 1 + configs.length,
-      grpcEndpoint: "https://grpc.holosol.xyz",
-      wsEndpoint: wsFallback,
-      streamEndpoint: `${bareMetalOrigin}/x402/stream`,
-      headSlot: edgeHealth.slot > 0 ? edgeHealth.slot : null,
-      peerRegions: ["global-cf-edge"],
-      peerFailoverActive: true,
-      nodes: probes.map((p) => ({ name: p.cfg.name, healthy: false, rttMs: p.res.rttMs, error: p.res.error })),
-    };
-  }
-  const first = ok[0].res.data!;
-  return {
-    available: true,
-    mode: "bare-metal",
-    updatedAt: new Date().toISOString(),
-    upstream: ok.map((p) => `${p.cfg.url}/stream/info`).join(", "),
-    rttMs: Math.max(...ok.map((p) => p.res.rttMs)),
-    nodesOnline: ok.length,
-    nodesTotal: configs.length,
-    grpcEndpoint: String(first.grpcEndpoint ?? first.grpc_endpoint ?? "https://grpc.holosol.xyz"),
-    wsEndpoint: String(first.wsEndpoint ?? first.ws_endpoint ?? wsFallback),
-    streamEndpoint: String(first.streamEndpoint ?? first.stream_endpoint ?? `${bareMetalOrigin}/x402/stream`),
-    headSlot: asNum(first.headSlot ?? first.head_slot) || null,
-    firstAvailableReplaySlot: asNum(first.firstAvailableReplaySlot ?? first.first_available_replay_slot) || null,
-    ramRingCapacitySlots: asNum(first.ramRingCapacitySlots ?? first.ram_ring_capacity_slots) || 4096,
-    ramRingBufferedSlots: asNum(first.ramRingBufferedSlots ?? first.ram_ring_buffered_slots) || null,
-    e8ArchiveSlots: asNum(first.e8ArchiveSlots ?? first.e8_archive_slots) || null,
-    activeGrpcStreams: asNum(first.activeGrpcStreams ?? first.active_grpc_streams),
-    activeSseStreams: asNum(first.activeSseStreams ?? first.active_sse_streams),
-    activeWsConnections: asNum(first.activeWsConnections ?? first.active_ws_connections),
-    peerRegions: Array.isArray(first.peerRegions ?? first.peer_regions)
-      ? (first.peerRegions ?? first.peer_regions)
-      : activeConfigs.map((c) => c.region),
-    peerFailoverActive: Boolean(first.peerFailoverActive ?? first.peer_failover_active ?? false),
-    nodes: probes.map((p) => ({ name: p.cfg.name, healthy: p.res.ok, rttMs: p.res.rttMs })),
+    ],
   };
 }
 
@@ -313,15 +282,11 @@ async function computeFleetStats(env: Env) {
   const nowMs = Date.now();
   const nowUnix = Math.floor(nowMs / 1000);
 
-  // Always probe Helius Edge (cached 5s in isolate, 0 key leaks)
-  const edgeHealthPromise = probeHeliusEdgeHealth(env, runtime, nowMs);
-
-  // Only poll bare-metal nodes explicitly marked active; standby nodes incur 0ms overhead!
   const activeConfigs = configs.filter((c) => c.mode === "active");
   const standbyConfigs = configs.filter((c) => c.mode !== "active");
 
   const [edgeHealth, activeProbes] = await Promise.all([
-    edgeHealthPromise,
+    probeHeliusEdgeHealth(env, runtime, nowMs),
     Promise.all(
       activeConfigs.map(async (cfg) => {
         const base = cfg.url.replace(/\/$/, "");
@@ -358,16 +323,16 @@ async function computeFleetStats(env: Env) {
   let dedicatedNodesRevenueMicroUsdc = 0;
   let tipCreditsMinted = 0;
   let pendingVoucherMicroUsdc = 0;
-  let bareMetalBurnUsdPerHr = 0;
-  let bareMetalRevRateUsdPerHr = 0;
-  let bareMetalHealthyCount = 0;
+  let activeInfraBurnUsdPerHr = 0;
+  let activeRevRateUsdPerHr = 0;
+  let activeNodesHealthyExtra = 0;
   let leavesHealthy = edgeHealth.healthy ? 1 : 0;
 
-  const bareMetalNodes = activeProbes.map(({ cfg, healthRes, metricsRes }) => {
+  const extraNodes = activeProbes.map(({ cfg, healthRes, metricsRes }) => {
     const h = healthRes.data;
     const m = metricsRes.data;
     const healthy = healthRes.ok && h?.status === "ok";
-    if (healthy) bareMetalHealthyCount += 1;
+    if (healthy) activeNodesHealthyExtra += 1;
 
     const leaves = Array.isArray(h?.leaves) ? h.leaves : [];
     const leafHealthy = leaves.some((l) => Boolean(l?.healthy));
@@ -381,7 +346,7 @@ async function computeFleetStats(env: Env) {
     const hourlyBurnUsd =
       cfg.hourlyBurnUsd !== undefined ? cfg.hourlyBurnUsd : hourlyBurnEur * EUR_TO_USD;
 
-    bareMetalBurnUsdPerHr += hourlyBurnUsd;
+    activeInfraBurnUsdPerHr += hourlyBurnUsd;
 
     const nodeHttpRequests = asNum(m?.httpRequests);
     const nodeX402Challenges = asNum(m?.x402Challenges);
@@ -426,7 +391,7 @@ async function computeFleetStats(env: Env) {
     const startedAtUnix = asNum(m?.startedAtUnix);
     if (nodeSettledRevUsd > 0 && startedAtUnix > 0 && nowUnix > startedAtUnix) {
       const uptimeHours = Math.max(nowUnix - startedAtUnix, 60) / 3600;
-      bareMetalRevRateUsdPerHr += nodeSettledRevUsd / uptimeHours;
+      activeRevRateUsdPerHr += nodeSettledRevUsd / uptimeHours;
     }
 
     return {
@@ -434,12 +399,14 @@ async function computeFleetStats(env: Env) {
       region: cfg.region,
       url: cfg.url,
       mode: "active" as const,
-      status: healthy ? "LIVE" : "DEGRADED",
-      statusDetail: healthy ? "ACTIVE BARE METAL" : "DEGRADED",
+      status: healthy ? "LIVE" : "WARMING",
+      statusDetail: healthy
+        ? `LIVE · Cherry €${hourlyBurnEur.toFixed(2)}/hr`
+        : "WARMING · awaiting DNS/TLS cutover",
       healthy,
       leafHealthy,
       slot,
-      rttMs,
+      rttMs: healthy ? rttMs || gatewayRttMs : 0,
       gatewayRttMs,
       hourlyBurnEur: Number(hourlyBurnEur.toFixed(3)),
       hourlyBurnUsd: Number(hourlyBurnUsd.toFixed(4)),
@@ -473,15 +440,16 @@ async function computeFleetStats(env: Env) {
     cacheHits: 0,
   }));
 
-  const liveBurnUsdPerHr = HELIUS_EDGE_BURN_USD_PER_HR + bareMetalBurnUsdPerHr;
+  const liveBurnUsdPerHr = HELIUS_EDGE_BURN_USD_PER_HR + activeInfraBurnUsdPerHr;
   const ewmaCreditsPerHr = getLiveEwmaCreditsPerHr(runtime, nowMs);
   const pricing: DynamicPricingSnapshot = computePricingSnapshot(
     liveBurnUsdPerHr,
     ewmaCreditsPerHr,
-    bareMetalRevRateUsdPerHr,
-    bareMetalHealthyCount > 0,
+    activeRevRateUsdPerHr,
+    false,
     DEFAULT_PRICING_CONFIG
   );
+  const methodFees = getMethodFeesSnapshot(runtime, pricing, nowMs);
 
   const edgeNode = {
     name: "helius-edge",
@@ -490,8 +458,8 @@ async function computeFleetStats(env: Env) {
     mode: "active" as const,
     status: edgeHealth.healthy ? "LIVE" : "DEGRADED",
     statusDetail: edgeHealth.healthy
-      ? `LIVE · Helius Edge ($${HELIUS_EDGE_MONTHLY_USD}/mo baseline)`
-      : edgeHealth.error ?? "upstream degraded",
+      ? `LIVE · $${HELIUS_EDGE_MONTHLY_USD}/mo baseline`
+      : edgeHealth.error ?? "degraded",
     healthy: edgeHealth.healthy,
     leafHealthy: edgeHealth.healthy,
     slot: edgeHealth.slot,
@@ -506,21 +474,24 @@ async function computeFleetStats(env: Env) {
     cacheHits: runtime.metrics.cacheHits,
   };
 
-  const nodes = [edgeNode, ...bareMetalNodes, ...standbyNodes];
-  const activeNodesTotal = 1 + bareMetalNodes.length;
-  const activeNodesHealthy = (edgeHealth.healthy ? 1 : 0) + bareMetalHealthyCount;
+  const nodes = [edgeNode, ...extraNodes, ...standbyNodes];
+  const activeNodesTotal = 1 + extraNodes.length;
+  const activeNodesHealthy = (edgeHealth.healthy ? 1 : 0) + activeNodesHealthyExtra;
   const cacheHitRatePct =
     totalHttpRequests > 0 ? Number(((totalCacheHits / totalHttpRequests) * 100).toFixed(2)) : 0;
 
   return {
     updatedAt: new Date(nowMs).toISOString(),
-    activeBackend: bareMetalHealthyCount > 0 ? "bare-metal+helius-edge" : "helius-edge",
+    activeBackend: activeNodesHealthyExtra > 0 ? "cherry-eu1+helius-edge" : "helius-edge",
     nodesTotal: nodes.length,
     nodesActive: activeNodesTotal,
     nodesHealthy: activeNodesHealthy,
     nodesStandby: standbyNodes.length,
     leavesHealthy,
     pricing,
+    methodFees,
+    uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
+    uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
     liveUsdPerCredit: pricing.liveUsdPerCredit,
     effectiveCostPer1k: pricing.effectiveCostPer1k,
     liveBurnUsdPerHr: pricing.liveBurnUsdPerHr,
@@ -570,7 +541,7 @@ async function computeFleetStats(env: Env) {
   };
 }
 
-function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot) {
+function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: LiveMethodFeeRow[]) {
   const edgeOrigin = "https://holosol.xyz";
   const bareMetalOrigin = (env.BARE_METAL_RPC_ORIGIN ?? "https://rpc.holosol.xyz").replace(/\/$/, "");
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
@@ -579,16 +550,33 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot) {
     brand: "Holosol",
     site: edgeOrigin,
     activeBackend: "helius-edge",
-    bareMetalStatus: "STANDBY: bare-metal promotes at 100% break-even",
     rpcEndpoint: `${edgeOrigin}/rpc`,
     rpcPostRoot: `${edgeOrigin}/`,
+    evmEndpoints: {
+      base: `${edgeOrigin}/evm/base`,
+      ethereum: `${edgeOrigin}/evm/ethereum`,
+      arbitrum: `${edgeOrigin}/evm/arbitrum`,
+      hyperevm: `${edgeOrigin}/evm/hyperevm`,
+      elysium: `${edgeOrigin}/evm/elysium`,
+    },
     bareMetalRpcOrigin: `${bareMetalOrigin}/`,
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
     streamInfoEndpoint: `${edgeOrigin}/api/stream-info`,
+    discovery: {
+      agentCard: `${edgeOrigin}/.well-known/agent.json`,
+      mcpManifest: `${edgeOrigin}/.well-known/mcp.json`,
+      mcpEndpoint: `${edgeOrigin}/mcp`,
+      llmsTxt: `${edgeOrigin}/llms.txt`,
+      openapi: `${edgeOrigin}/openapi.json`,
+    },
+    freeProbes: ["getHealth", "getVersion", "eth_chainId"],
     pricing,
     methodWeights: METHOD_CREDIT_WEIGHTS,
-    agentGuide: buildAgentGuide(env, pricing, edgeOrigin),
+    methodFees,
+    uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
+    uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
+    agentGuide: buildAgentGuide(env, pricing, runtime, edgeOrigin),
     source: {
       validatorFork: env.REPO_AGAVE,
       iaasStack: env.REPO_IAAS,
@@ -601,7 +589,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot) {
         payTo: env.TREASURY_SOL,
         symbol: "USDC",
         liveMicroUsdcPerCredit: pricing.microUsdcPerCredit,
-        notes: "Zero-gas 175-byte Ed25519 monotonic vouchers verified at edge in sub-ms.",
+        notes: "Zero-gas 175B Ed25519 monotonic vouchers verified at edge.",
       },
       {
         scheme: "exact",
@@ -610,7 +598,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot) {
         payTo: env.TREASURY_SOL,
         symbol: "USDC",
         sessionCreditsPerUsd: pricing.sessionCreditsPerUsd,
-        notes: "On-chain USDC transfer verified against Solana mainnet; mints live dynamic credits.",
+        notes: "On-chain USDC transfer; mints live dynamic credits + volume tier discounts.",
       },
       {
         scheme: "exact",
@@ -619,7 +607,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot) {
         payTo: env.TREASURY_SOL,
         symbol: "SOL",
         liveLamportsPerCredit: pricing.lamportsPerCredit,
-        notes: "Direct SOL transfer verified on Solana mainnet; mints live dynamic credits.",
+        notes: "Direct SOL transfer verified on Solana mainnet.",
       },
       {
         scheme: "exact",
@@ -628,7 +616,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot) {
         symbol: "NOFLOWERS",
         payTo: payToEvm,
         rpcUrl: env.ELYSIUM_RPC,
-        notes: "Immutable ERC-20 on Elysium (99901 / Montra Markets). Direct Transfer receipt verified on-chain.",
+        notes: "Immutable ERC-20 on Elysium 99901.",
       },
     ],
   };
@@ -640,267 +628,195 @@ function renderOgSvg(env: Env, pricing: DynamicPricingSnapshot): string {
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#07080b"/>
-      <stop offset="55%" stop-color="#0e1420"/>
       <stop offset="100%" stop-color="#07120e"/>
     </linearGradient>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#52ffa8"/>
-      <stop offset="55%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#6ea8fe"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
   </defs>
   <rect width="1200" height="630" fill="url(#bg)"/>
   <rect x="28" y="28" width="1144" height="574" rx="22" fill="#0d1118" stroke="#222836" stroke-width="2"/>
   <rect x="28" y="28" width="1144" height="6" rx="3" fill="url(#accent)"/>
-  <rect x="72" y="78" width="690" height="36" rx="18" fill="#0b1a14" stroke="#52ffa8" stroke-width="1.5"/>
-  <text x="94" y="102" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700">HOLOSOL · x402 v2 · REAL-TIME BREAK-EVEN EDGE GATEWAY</text>
-  <text x="72" y="198" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="60" font-weight="800">holosol.xyz</text>
-  <text x="72" y="252" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="21">Pay-per-credit Solana RPC · Auto-scales price down with volume · Bare metal promotes at 100%</text>
-  <rect x="72" y="294" width="330" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
-  <text x="96" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">LIVE DYNAMIC RATE</text>
-  <text x="96" y="378" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="34" font-weight="800">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k</text>
-  <text x="96" y="406" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">${pricing.vsHeliusLowUtilMultiplier.toFixed(0)}x cheaper than Helius $8.54/1k</text>
-  <rect x="424" y="294" width="340" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
-  <text x="448" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">BREAK-EVEN RPS (HELIUS EDGE)</text>
-  <text x="448" y="378" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="34" font-weight="800">${heliusTier.breakEvenRps.toFixed(2)} RPS</text>
-  <text x="448" y="406" fill="#6ea8fe" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">${heliusTier.speedupVsStatic.toFixed(1)}x lower than static $0.000005/cr</text>
-  <rect x="786" y="294" width="342" height="128" rx="14" fill="#0b0d13" stroke="#222836" stroke-width="1.5"/>
-  <text x="810" y="330" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15">3 NATIVE x402 v2 RAILS</text>
-  <text x="810" y="374" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">USDC · SOL · NOFLOWERS</text>
-  <text x="810" y="406" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14">CA: ${env.NOFLOWERS_CA.slice(0, 14)}...${env.NOFLOWERS_CA.slice(-6)}</text>
-  <rect x="72" y="458" width="1056" height="96" rx="14" fill="#091314" stroke="#1f3b36" stroke-width="1.5"/>
-  <text x="98" y="498" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="20" font-weight="700">POST https://holosol.xyz/rpc  |  GET /.well-known/x402.json</text>
-  <text x="98" y="532" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16">Burn: $${pricing.liveBurnUsdPerHr.toFixed(3)}/hr ($49/mo) · Cherry 9900X &amp; 7965WX on standby until 100% funded</text>
+  <text x="72" y="130" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">HOLOSOL x402 v2 · LIVE · UNCAPPED</text>
+  <text x="72" y="245" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="78" font-weight="800">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k</text>
+  <text x="72" y="305" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="28" font-weight="700">${pricing.vsHeliusLowUtilMultiplier.toFixed(0)}x cheaper than Helius $8.54/1k · ${heliusTier.breakEvenRps.toFixed(2)} RPS break-even</text>
+  <text x="72" y="390" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22">10k getMultipleAccounts · 10k sigs · 5M getBlocks · 500k eth_getLogs · 500 batch</text>
+  <text x="72" y="495" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="24" font-weight="700">POST https://holosol.xyz/rpc  |  USDC · SOL · NOFLOWERS</text>
+  <text x="72" y="545" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="18">NOFLOWERS CA ${env.NOFLOWERS_CA} · /.well-known/x402.json</text>
 </svg>`;
 }
 
-function renderHtml(env: Env, initialPricing: DynamicPricingSnapshot): string {
-  const ogTitle = "Holosol x402 v2: Real-Time Break-Even Solana RPC Gateway";
-  const ogDesc = `Live pay-per-credit Solana RPC at $${initialPricing.effectiveCostPer1k.toFixed(2)}/1k reqs (${initialPricing.vsHeliusLowUtilMultiplier.toFixed(0)}x cheaper than Helius $8.54/1k). Dynamic break-even curve scales down automatically with volume; Cherry bare metal promotes at 100% funded.`;
-  const heliusTier = initialPricing.tiers[0];
-  const cherry9900x = initialPricing.tiers[1];
-  const cherry7965wx = initialPricing.tiers[2];
+function renderHtml(
+  env: Env,
+  initialPricing: DynamicPricingSnapshot,
+  initialMethodFees: LiveMethodFeeRow[]
+): string {
+  const ogTitle = `Holosol x402: $${initialPricing.effectiveCostPer1k.toFixed(2)}/1k Uncapped Solana & EVM RPC`;
+  const ogDesc = `Live pay-per-credit RPC (${initialPricing.vsHeliusLowUtilMultiplier.toFixed(0)}x cheaper than Helius). 10k auto-chunked getMultipleAccounts, 10k sigs, 5M getBlocks, 500k eth_getLogs.`;
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
+  const tiers = initialPricing.tiers;
+
+  const tierRowsHtml = tiers
+    .map((t) => {
+      const pct = t.promotionProgressPct;
+      const isLive = t.status === "LIVE";
+      return `<div class="tier-pill">
+        <div class="tier-top">
+          <b>${t.label.replace(" ($", " · $").replace(")", "")}</b>
+          <span class="hi">${t.breakEvenRps.toFixed(2)} RPS</span>
+          <span class="pill ${isLive ? "" : "standby"}">${isLive ? "LIVE" : "STANDBY"} ${pct.toFixed(0)}%</span>
+        </div>
+        <div class="track"><div class="fill" style="width:${Math.max(pct, isLive ? 2 : 0)}%"></div></div>
+      </div>`;
+    })
+    .join("");
+
+  const methodBadgesHtml = initialMethodFees
+    .map(
+      (m) => `<div class="m-badge">
+        <span class="m-name">${m.label}</span>
+        <span class="m-nums"><b class="hi">$${m.feePerCallUsd.toFixed(5)}</b> <span class="pill ${m.methodUsageMult > 1.05 ? "standby" : ""}">${m.methodUsageMult.toFixed(2)}x</span> <span class="mut">${m.credits}cr</span></span>
+      </div>`
+    )
+    .join("");
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Holosol x402 v2 | Real-Time Break-Even Solana RPC</title>
+<title>Holosol x402 · $${initialPricing.effectiveCostPer1k.toFixed(2)}/1k Uncapped RPC</title>
 <meta name="description" content="${ogDesc}" />
 <link rel="canonical" href="https://holosol.xyz/" />
 <link rel="icon" type="image/svg+xml" href="/og.svg" />
-<meta property="og:type" content="website" />
-<meta property="og:site_name" content="Holosol" />
 <meta property="og:title" content="${ogTitle}" />
 <meta property="og:description" content="${ogDesc}" />
-<meta property="og:url" content="https://holosol.xyz/" />
 <meta property="og:image" content="https://holosol.xyz/og.svg" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="${ogTitle}" />
-<meta name="twitter:description" content="${ogDesc}" />
-<meta name="twitter:image" content="https://holosol.xyz/og.svg" />
 <style>
-  :root { --bg:#07080b; --card:#10131a; --line:#222836; --fg:#e8edf7; --mut:#8b95ab; --acc:#52ffa8; --acc2:#6ea8fe; --warn:#ffd166; --bad:#ff6b6b; }
+  :root { --bg:#06080c; --card:#0e121a; --line:#1e2636; --fg:#edf2fc; --mut:#8794ac; --acc:#52ffa8; --cyan:#22d3ee; --warn:#ffd166; --bad:#ff6b6b; }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; }
-  .wrap { max-width:980px; margin:0 auto; padding:28px 18px 64px; }
-  h1 { font-size:28px; margin:0 0 8px; letter-spacing:-0.02em; }
-  h2 { font-size:15px; margin:28px 0 10px; color:var(--acc); text-transform:uppercase; letter-spacing:0.06em; }
-  p { color:var(--mut); margin:0 0 12px; }
-  a { color:var(--acc2); text-decoration:none; }
-  a:hover { text-decoration:underline; }
-  .top-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
-  .badge { display:inline-flex; align-items:center; gap:7px; padding:4px 10px; border:1px solid #265f4b; background:#091813; color:var(--acc); border-radius:999px; font-size:11.5px; font-weight:700; }
-  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--acc); box-shadow:0 0 8px var(--acc); }
-  .dot.warn { background:var(--warn); box-shadow:0 0 8px var(--warn); }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; }
+  .wrap { max-width:960px; margin:0 auto; padding:22px 16px 48px; }
+  .hero { background:linear-gradient(135deg,#0b1613 0%,#0d111a 60%,#0a121b 100%); border:1px solid #224a3c; border-radius:14px; padding:18px 20px; }
+  .status-line { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }
+  .badge { display:inline-flex; align-items:center; gap:7px; padding:3px 10px; border:1px solid #265f4b; background:#091813; color:var(--acc); border-radius:999px; font-size:11px; font-weight:800; letter-spacing:0.04em; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--acc); box-shadow:0 0 8px var(--acc); display:inline-block; }
   .dot.bad { background:var(--bad); box-shadow:0 0 8px var(--bad); }
-  .cta-strip { display:flex; flex-wrap:wrap; align-items:center; gap:10px; background:var(--card); border:1px solid #265f4b; border-radius:10px; padding:12px 14px; margin:14px 0 18px; }
-  .btn-primary { background:var(--acc); color:#05130c; font-weight:800; padding:10px 16px; border-radius:7px; cursor:pointer; border:0; font:800 13px inherit; }
-  .btn-primary:hover { filter:brightness(1.06); }
-  .btn-sec { background:#0b0d13; color:var(--fg); border:1px solid var(--line); padding:8px 12px; border-radius:7px; font:600 12px inherit; cursor:pointer; display:inline-block; }
-  .btn-sec:hover { border-color:var(--acc); color:var(--acc); text-decoration:none; }
-  .code-pill { background:#0b0d13; border:1px solid var(--line); border-radius:6px; padding:6px 10px; color:#d8e6ff; font-size:12px; overflow-wrap:anywhere; }
-  .viz { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin:14px 0; }
-  .viz-top { display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center; margin-bottom:12px; }
-  .kpi-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:10px; margin:10px 0 14px; }
-  .kpi { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:10px 12px; min-width:0; }
-  .kpi .lbl { font-size:10.5px; color:var(--mut); text-transform:uppercase; letter-spacing:0.04em; }
-  .kpi .val { font-size:21px; font-weight:800; margin-top:2px; }
-  .kpi .sub { font-size:11px; color:var(--mut); margin-top:3px; }
-  .hi { color:var(--acc); }
-  .warn { color:var(--warn); }
-  .bad { color:var(--bad); }
-  .pill { display:inline-block; padding:2px 7px; border:1px solid #265f4b; background:#091813; color:var(--acc); border-radius:5px; font-size:10.5px; font-weight:700; white-space:nowrap; }
+  .hero-main { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:14px; }
+  .hero-num { font-size:44px; font-weight:900; letter-spacing:-0.03em; line-height:1.05; color:var(--acc); }
+  .hero-sub { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; }
+  .delta { background:#0b1f17; border:1px solid var(--acc); color:var(--acc); padding:3px 9px; border-radius:6px; font-weight:800; font-size:12px; }
+  .cta-bar { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:16px; padding-top:14px; border-top:1px solid #1b2833; }
+  .btn-primary { background:var(--acc); color:#04120b; border:0; border-radius:8px; padding:11px 18px; font:900 13.5px inherit; cursor:pointer; transition:transform .08s ease; }
+  .btn-primary:active { transform:scale(0.98); }
+  .btn-probe { background:#0c1420; color:var(--cyan); border:1px solid #1e4b5a; border-radius:8px; padding:10px 14px; font:700 12.5px inherit; cursor:pointer; }
+  .btn-probe:hover { border-color:var(--cyan); }
+  .url-chip { background:#070a0f; border:1px solid var(--line); border-radius:7px; padding:9px 11px; color:#d8e6ff; font-size:12px; }
+  .disc-line { font-size:11px; color:var(--mut); margin-top:8px; display:flex; flex-wrap:wrap; gap:10px; }
+  .disc-line b { color:var(--fg); }
+  #probe-res { display:none; margin-top:10px; background:#070a0f; border:1px solid #1e4b5a; border-radius:8px; padding:10px 12px; font-size:12px; color:#d8e6ff; }
+  .sec-title { font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:0.08em; color:var(--mut); margin:18px 0 8px; display:flex; justify-content:space-between; align-items:center; }
+  .tier-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:8px; }
+  .tier-pill { background:var(--card); border:1px solid var(--line); border-radius:9px; padding:10px 12px; }
+  .tier-top { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11.5px; margin-bottom:6px; }
+  .track { height:7px; background:#06080c; border-radius:999px; overflow:hidden; }
+  .fill { height:100%; background:linear-gradient(90deg,var(--acc),var(--cyan)); }
+  .pill { display:inline-block; padding:2px 6px; border:1px solid #265f4b; background:#091813; color:var(--acc); border-radius:5px; font-size:10.5px; font-weight:700; white-space:nowrap; }
   .pill.standby { color:var(--warn); border-color:#4d3f1a; background:#191407; }
   .pill.bad { color:var(--bad); border-color:#4a1d1d; background:#1a0909; }
-  .tier-row { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:11px 12px; margin:8px 0; }
-  .tier-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; font-size:12.5px; }
-  .track { height:12px; background:#07080b; border:1px solid var(--line); border-radius:999px; overflow:hidden; }
-  .fill { height:100%; background:linear-gradient(90deg,#52ffa8,#22d3ee); min-width:2px; transition:width .25s ease; }
-  .chip-strip { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; font-size:11.5px; }
-  .chip { background:#0b0d13; border:1px solid var(--line); border-radius:6px; padding:4px 9px; color:var(--mut); }
-  .chip b { color:var(--fg); }
-  table { width:100%; border-collapse:collapse; font-size:12px; margin:8px 0 0; }
-  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { color:var(--mut); font-weight:600; }
-  pre { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:12px; overflow-x:auto; color:#d8e6ff; font-size:12px; margin:10px 0 0; max-height:260px; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:10px; margin:10px 0; }
-  .card { background:#0b0d13; border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; overflow-wrap:anywhere; }
-  .card b { display:block; margin-bottom:4px; color:var(--fg); }
-  footer { margin-top:34px; padding-top:16px; border-top:1px solid var(--line); color:var(--mut); font-size:11.5px; display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; }
+  .uncap-strip { display:flex; flex-wrap:wrap; gap:7px; margin:8px 0 10px; }
+  .u-chip { background:#0a131c; border:1px solid #1c3647; color:#bfefff; border-radius:6px; padding:4px 9px; font-size:11px; font-weight:700; }
+  .m-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:7px; }
+  .m-badge { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; }
+  .m-name { color:#d0dbee; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .m-nums { display:flex; align-items:center; gap:5px; white-space:nowrap; }
+  .hi { color:var(--acc); }
+  .mut { color:var(--mut); }
+  .fleet-strip { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:8px; }
+  .node-card { background:var(--card); border:1px solid var(--line); border-radius:9px; padding:9px 11px; font-size:11.5px; display:flex; flex-direction:column; gap:4px; }
+  .node-top { display:flex; justify-content:space-between; align-items:center; }
+  .disc-pills { display:flex; flex-wrap:wrap; gap:7px; margin-top:16px; padding-top:14px; border-top:1px solid var(--line); align-items:center; }
+  .d-link { background:var(--card); border:1px solid var(--line); color:#c5d4ec; padding:5px 10px; border-radius:6px; font-size:11.5px; text-decoration:none; font-weight:700; }
+  .d-link:hover { border-color:var(--acc); color:var(--acc); }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="top-bar">
-    <span class="badge"><span id="fl-dot" class="dot"></span>HELIUS-EDGE LIVE · x402 v2 DYNAMIC PRICING</span>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <a class="btn-sec" href="/.well-known/x402.json">x402.json</a>
-      <a class="btn-sec" href="/x402/pricing">/x402/pricing</a>
-      <a class="btn-sec" href="/api/fleet-stats">/api/fleet-stats</a>
-      <a class="btn-sec" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a>
-    </div>
-  </div>
-
-  <h1>holosol.xyz: real-time break-even Solana x402 RPC</h1>
-  <p>Zero signup. Zero idle bare-metal burn. Price auto-drops from <b class="hi">$0.00005/cr</b> to <b class="hi">$0.000005/cr</b> as paid RPS scales, and Cherry metal promotes only when funded to 100%.</p>
-
-  <div class="cta-strip">
-    <button id="probe-btn" class="btn-primary" type="button">Test Live 402 Pricing Now</button>
-    <code class="code-pill">POST https://holosol.xyz/rpc</code>
-    <button class="btn-sec copy-btn" type="button" data-copy="curl -i https://holosol.xyz/rpc -H 'Content-Type: application/json' -d '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;getSlot&quot;,&quot;params&quot;:[]}'">Copy curl</button>
-    <span id="probe-status" style="font-size:12px;color:var(--mut);">Returns live HTTP 402 + PAYMENT-REQUIRED + agentGuide</span>
-  </div>
-  <pre id="probe-out" style="display:none;"></pre>
-
-  <div class="viz">
-    <div class="viz-top">
-      <b style="font-size:15px;">Real-Time Break-Even Optimizer</b>
-      <span id="fl-meta" style="font-size:11.5px;color:var(--mut);">Live SSR snapshot · hydrating 10s poll...</span>
+  <section class="hero">
+    <div class="status-line">
+      <span class="badge"><span id="fl-dot" class="dot"></span><span id="live-pill">LIVE · EDGE · UNCAPPED</span></span>
+      <span id="fl-meta" class="mut" style="font-size:11px;">Burn $${initialPricing.liveBurnUsdPerHr.toFixed(3)}/hr · Rev $${initialPricing.liveRevUsdPerHr.toFixed(4)}/hr · Margin 1.35x</span>
     </div>
 
-    <div class="kpi-row">
-      <div class="kpi">
-        <div class="lbl">Live Price / Credit</div>
-        <div class="val hi" id="p-usd">$${initialPricing.liveUsdPerCredit.toFixed(6)}</div>
-        <div class="sub" id="p-units">${initialPricing.microUsdcPerCredit} &#181;USDC · ${initialPricing.lamportsPerCredit} lamports</div>
-      </div>
-      <div class="kpi">
-        <div class="lbl">Effective Cost / 1k Reqs</div>
-        <div class="val hi" id="p-1k">$${initialPricing.effectiveCostPer1k.toFixed(3)}</div>
-        <div class="sub" id="p-vs-helius">${initialPricing.vsHeliusLowUtilMultiplier.toFixed(1)}x cheaper than Helius $8.54/1k</div>
-      </div>
-      <div class="kpi">
-        <div class="lbl">Active Burn / Live Rev</div>
-        <div class="val warn" id="p-burn">$${initialPricing.liveBurnUsdPerHr.toFixed(3)}/hr</div>
-        <div class="sub" id="p-rev">Rev: $${initialPricing.liveRevUsdPerHr.toFixed(4)}/hr · EWMA ${Math.round(initialPricing.ewmaCreditsPerHr)} cr/hr</div>
-      </div>
-      <div class="kpi">
-        <div class="lbl">Helius Break-Even RPS</div>
-        <div class="val hi" id="p-be-rps">${heliusTier.breakEvenRps.toFixed(2)} RPS</div>
-        <div class="sub" id="p-be-speedup">${heliusTier.speedupVsStatic.toFixed(1)}x lower vs static (${heliusTier.staticBreakEvenRps.toFixed(2)} RPS)</div>
-      </div>
-    </div>
-
-    <div class="chip-strip">
-      <span class="chip">Margin: <b>${initialPricing.targetMargin}x</b></span>
-      <span class="chip">cache_hit: <b>${METHOD_CREDIT_WEIGHTS.cache_hit} cr</b></span>
-      <span class="chip">standard_read: <b>${METHOD_CREDIT_WEIGHTS.standard_read} cr</b></span>
-      <span class="chip">getTokenAccountsByOwner: <b>${METHOD_CREDIT_WEIGHTS.getTokenAccountsByOwner} cr</b></span>
-      <span class="chip">sendTransaction: <b>${METHOD_CREDIT_WEIGHTS.sendTransaction} cr</b></span>
-      <span class="chip">getProgramAccounts: <b>${METHOD_CREDIT_WEIGHTS.getProgramAccounts} cr</b></span>
-    </div>
-
-    <div id="tiers-box">
-      <div class="tier-row">
-        <div class="tier-head">
-          <span><b>${heliusTier.label}</b> · $${heliusTier.hourlyBurnUsd.toFixed(3)}/hr · Break-even <b class="hi">${heliusTier.breakEvenRps.toFixed(2)} RPS</b></span>
-          <span><span class="pill">LIVE</span> <b id="t-helius-pct">${heliusTier.promotionProgressPct.toFixed(1)}%</b></span>
+    <div class="hero-main">
+      <div>
+        <div class="hero-num" id="hero-1k">$${initialPricing.effectiveCostPer1k.toFixed(2)} <span style="font-size:18px;color:var(--mut);font-weight:700;">/ 1k calls</span></div>
+        <div class="hero-sub">
+          <span class="delta" id="hero-mult">${initialPricing.vsHeliusLowUtilMultiplier.toFixed(0)}x cheaper vs Helius $8.54/1k</span>
+          <span class="pill" id="hero-cr">$${initialPricing.liveUsdPerCredit.toFixed(6)}/cr · ${initialPricing.microUsdcPerCredit} &#181;USDC</span>
+          <span class="pill">0 RPS wall</span>
         </div>
-        <div class="track"><div class="fill" id="t-helius-bar" style="width:${Math.max(heliusTier.promotionProgressPct, 1)}%"></div></div>
       </div>
-      <div class="tier-row">
-        <div class="tier-head">
-          <span><b>${cherry9900x.label}</b> · $${cherry9900x.hourlyBurnUsd.toFixed(3)}/hr · Break-even <b class="hi">${cherry9900x.breakEvenRps.toFixed(2)} RPS</b></span>
-          <span><span class="pill standby">STANDBY · promotes at 100%</span> <b id="t-9900x-pct">${cherry9900x.promotionProgressPct.toFixed(1)}%</b></span>
-        </div>
-        <div class="track"><div class="fill" id="t-9900x-bar" style="width:${cherry9900x.promotionProgressPct}%"></div></div>
-      </div>
-      <div class="tier-row">
-        <div class="tier-head">
-          <span><b>${cherry7965wx.label}</b> · $${cherry7965wx.hourlyBurnUsd.toFixed(3)}/hr · Break-even <b class="hi">${cherry7965wx.breakEvenRps.toFixed(2)} RPS</b></span>
-          <span><span class="pill standby">STANDBY · promotes at 100%</span> <b id="t-7965wx-pct">${cherry7965wx.promotionProgressPct.toFixed(1)}%</b></span>
-        </div>
-        <div class="track"><div class="fill" id="t-7965wx-bar" style="width:${cherry7965wx.promotionProgressPct}%"></div></div>
+      <div style="text-align:right;">
+        <div class="mut" style="font-size:10.5px;">SOLANA TIP</div>
+        <div id="hero-slot" style="font-size:20px;font-weight:800;color:#d8e6ff;">hydrating...</div>
       </div>
     </div>
-  </div>
 
-  <div class="viz">
-    <div class="viz-top">
-      <b style="font-size:15px;">Live Fleet &amp; Promotion Status</b>
-      <span id="fl-usage-meta" style="font-size:11.5px;color:var(--mut);">Reqs: 0 · 402s: 0 · Paid: 0 · Cache: 0%</span>
+    <div class="cta-bar">
+      <button id="copy-rpc-btn" class="btn-primary" type="button">Copy RPC Endpoint</button>
+      <code class="url-chip">https://holosol.xyz/rpc</code>
+      <button id="probe-500-btn" class="btn-probe" type="button">Test 500-Key Quote</button>
     </div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr><th>Node</th><th>Region</th><th>Status</th><th>Solana Tip</th><th>Latency</th><th>Active Burn</th><th>Notes</th></tr>
-        </thead>
-        <tbody id="fl-nodes">
-          <tr>
-            <td><b>helius-edge</b></td>
-            <td>Global-CF-Edge</td>
-            <td><span class="pill">LIVE</span></td>
-            <td>hydrating...</td>
-            <td>-</td>
-            <td class="hi">$0.068/hr</td>
-            <td>$49/mo baseline · edge-cached</td>
-          </tr>
-          <tr>
-            <td>holosol-eu-1</td>
-            <td>SE-Stockholm</td>
-            <td><span class="pill standby">STANDBY</span></td>
-            <td>-</td>
-            <td>0ms (parked)</td>
-            <td>$0.000/hr</td>
-            <td>STANDBY: bare-metal promotes at 100% break-even</td>
-          </tr>
-          <tr>
-            <td>holosol-fra-1</td>
-            <td>DE-Frankfurt</td>
-            <td><span class="pill standby">STANDBY</span></td>
-            <td>-</td>
-            <td>0ms (parked)</td>
-            <td>$0.000/hr</td>
-            <td>STANDBY: bare-metal promotes at 100% break-even</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
 
-  <h2>3 Native x402 v2 Rails</h2>
-  <div class="grid">
-    <div class="card">
-      <b>Solana USDC</b>
-      <p style="margin:0;"><code>batch-settlement</code> 175B Ed25519 voucher or <code>exact</code> transfer to <code>${env.TREASURY_SOL}</code>.</p>
+    <div class="disc-line">
+      <span>Rails: <b>USDC</b> / <b>SOL</b> (<code>${env.TREASURY_SOL.slice(0, 8)}...${env.TREASURY_SOL.slice(-6)}</code>) · <b>NOFLOWERS</b> Elysium 99901 (<code>${payToEvm.slice(0, 8)}...${payToEvm.slice(-4)}</code>)</span>
+      <span>Volume tier: <b>1.0x &rarr; 0.55x</b></span>
+      <span>Free: <b>getHealth · getVersion · eth_chainId</b></span>
     </div>
-    <div class="card">
-      <b>Solana Native SOL</b>
-      <p style="margin:0;"><code>batch-settlement</code> voucher or <code>exact</code> SOL transfer to <code>${env.TREASURY_SOL}</code>.</p>
-    </div>
-    <div class="card">
-      <b>$NOFLOWERS (Elysium 99901)</b>
-      <p style="margin:0;">ERC-20 <code>${env.NOFLOWERS_CA}</code> to <code>${payToEvm}</code> via <code>${env.ELYSIUM_RPC}</code>.</p>
-    </div>
-  </div>
 
-  <footer>
-    <span>Holosol x402 v2 · Live Edge Gateway: <code>https://holosol.xyz/rpc</code></span>
-    <span><a href="https://noflowers.fyi" target="_blank" rel="noopener noreferrer">noflowers.fyi</a> · <a href="https://torosol.fun" target="_blank" rel="noopener noreferrer">torosol.fun</a> · <a href="${env.REPO_AGAVE}" target="_blank" rel="noopener noreferrer">agave</a></span>
-  </footer>
+    <div id="probe-res"></div>
+  </section>
+
+  <div class="sec-title">
+    <span>Real-Time Break-Even Promotion</span>
+    <span id="be-meta">10x faster break-even at cold start</span>
+  </div>
+  <div class="tier-grid" id="tiers-grid">${tierRowsHtml}</div>
+
+  <div class="sec-title">
+    <span>Live Per-Method Fees &amp; Uncapped Auto-Chunking</span>
+    <span>No 100-key / 256-sig / 1k-log caps</span>
+  </div>
+  <div class="uncap-strip">
+    <span class="u-chip">getMultipleAccounts: 10k keys</span>
+    <span class="u-chip">getSignatureStatuses: 10k sigs</span>
+    <span class="u-chip">getSignaturesForAddress: 10k history</span>
+    <span class="u-chip">getBlocks: 5M slots</span>
+    <span class="u-chip">eth_getLogs: 500k blocks (/evm/{chain})</span>
+    <span class="u-chip">Batch: 500 calls</span>
+  </div>
+  <div class="m-grid" id="methods-grid">${methodBadgesHtml}</div>
+
+  <div class="sec-title">
+    <span>Live Fleet</span>
+    <span id="usage-meta">Reqs 0 · 402s 0 · Paid 0 · Cache 0%</span>
+  </div>
+  <div class="fleet-strip" id="fleet-grid"></div>
+
+  <div class="disc-pills">
+    <span class="mut" style="font-size:11px;font-weight:700;">DISCOVERY:</span>
+    <a class="d-link" href="/.well-known/x402.json">x402.json</a>
+    <a class="d-link" href="/.well-known/agent.json">agent.json</a>
+    <a class="d-link" href="/.well-known/mcp.json">mcp</a>
+    <a class="d-link" href="/llms.txt">llms.txt</a>
+    <a class="d-link" href="/openapi.json">openapi</a>
+    <a class="d-link" href="/x402/pricing">pricing</a>
+    <a class="d-link" href="/api/fleet-stats">fleet-stats</a>
+    <a class="d-link" href="${env.REPO_IAAS}" target="_blank" rel="noopener noreferrer">github &#8599;</a>
+  </div>
 </div>
 
 <script>
@@ -908,46 +824,41 @@ function renderHtml(env: Env, initialPricing: DynamicPricingSnapshot): string {
   function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
   function setTxt(id, v){ var el = document.getElementById(id); if (el) el.textContent = v; }
 
-  document.addEventListener("click", function(ev){
-    var btn = ev.target && ev.target.closest ? ev.target.closest(".copy-btn") : null;
-    if (!btn) return;
-    var txt = btn.getAttribute("data-copy") || "";
-    if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(function(){});
-    var prev = btn.textContent;
-    btn.textContent = "Copied!";
-    setTimeout(function(){ btn.textContent = prev; }, 1200);
-  });
+  var copyBtn = document.getElementById("copy-rpc-btn");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", function(){
+      if (navigator.clipboard) navigator.clipboard.writeText("https://holosol.xyz/rpc").catch(function(){});
+      copyBtn.textContent = "Copied \\u2713";
+      setTimeout(function(){ copyBtn.textContent = "Copy RPC Endpoint"; }, 1400);
+    });
+  }
 
-  var probeBtn = document.getElementById("probe-btn");
+  var probeBtn = document.getElementById("probe-500-btn");
   if (probeBtn) {
     probeBtn.addEventListener("click", async function(){
-      var out = document.getElementById("probe-out");
-      setTxt("probe-status", "Probing POST /rpc...");
+      var box = document.getElementById("probe-res");
+      probeBtn.textContent = "Quoting 500 keys...";
       try {
+        var keys = [];
+        for (var i = 0; i < 500; i++) keys.push("11111111111111111111111111111111");
         var t0 = performance.now();
         var r = await fetch("/rpc", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] })
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getMultipleAccounts", params: [keys] })
         });
-        var dt = Math.round(performance.now() - t0);
+        var ms = Math.round(performance.now() - t0);
         var j = await r.json();
-        var p = j && j.error && j.error.data && j.error.data.paymentRequired && j.error.data.paymentRequired.extensions && j.error.data.paymentRequired.extensions.dynamicPricing;
-        setTxt("probe-status", "HTTP " + r.status + " in " + dt + "ms · live $" + (p ? Number(p.liveUsdPerCredit).toFixed(6) : "?") + "/cr · PAYMENT-REQUIRED header attached");
-        if (out) {
-          out.style.display = "block";
-          out.textContent = JSON.stringify({
-            httpStatus: r.status,
-            rttMs: dt,
-            liveUsdPerCredit: p ? p.liveUsdPerCredit : null,
-            effectiveCostPer1k: p ? p.effectiveCostPer1k : null,
-            creditsRequired: j && j.error && j.error.data ? j.error.data.creditsRequired : null,
-            rails: j && j.error && j.error.data && j.error.data.paymentRequired ? j.error.data.paymentRequired.accepts.map(function(a){ return a.scheme + ":" + (a.extra && a.extra.symbol ? a.extra.symbol : a.asset) + "=" + a.amount; }) : [],
-            agentGuideSummary: j && j.error && j.error.data && j.error.data.paymentRequired && j.error.data.paymentRequired.extensions && j.error.data.paymentRequired.extensions.agentGuide ? j.error.data.paymentRequired.extensions.agentGuide.summary : ""
-          }, null, 2);
+        var d = j && j.error && j.error.data ? j.error.data : {};
+        var usdc = d.paymentRequired && d.paymentRequired.accepts && d.paymentRequired.accepts[0] ? d.paymentRequired.accepts[0].amount : "?";
+        if (box) {
+          box.style.display = "block";
+          box.innerHTML = '<b class="hi">HTTP ' + r.status + ' (' + ms + 'ms)</b> · 500-key <code>getMultipleAccounts</code> -> <b>' + esc(d.creditsRequired) + ' cr</b> · <b class="hi">$' + Number(d.feePerCallUsd || 0).toFixed(5) + '</b> (' + esc(usdc) + ' &#181;USDC) · usage mult <b>' + Number(d.methodUsageMult || 1).toFixed(2) + 'x</b> · auto-chunked &lt;=100';
         }
       } catch (e) {
-        setTxt("probe-status", "Probe failed: " + (e && e.message ? e.message : "error"));
+        if (box) { box.style.display = "block"; box.textContent = "Probe failed"; }
+      } finally {
+        probeBtn.textContent = "Test 500-Key Quote";
       }
     });
   }
@@ -955,76 +866,58 @@ function renderHtml(env: Env, initialPricing: DynamicPricingSnapshot): string {
   async function refresh(){
     try {
       var res = await fetch("/api/fleet-stats", { cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
+      if (!res.ok) return;
       var d = await res.json();
       var p = d.pricing || {};
       var u = d.usage || {};
-      var tiers = Array.isArray(p.tiers) ? p.tiers : [];
+      var nodes = Array.isArray(d.nodes) ? d.nodes : [];
+      var edge = nodes[0] || {};
 
       var dot = document.getElementById("fl-dot");
       if (dot) dot.className = "dot" + (d.nodesHealthy > 0 ? "" : " bad");
-      var ts = d.updatedAt ? new Date(d.updatedAt).toISOString().slice(11, 19) + " UTC" : "";
-      setTxt("fl-meta", d.activeBackend + " · " + d.nodesHealthy + "/" + d.nodesActive + " active healthy · " + d.nodesStandby + " standby · " + ts);
+      setTxt("live-pill", "LIVE · " + Number(edge.rttMs || 0) + "ms · UNCAPPED");
+      setTxt("fl-meta", "Burn $" + Number(p.liveBurnUsdPerHr || 0).toFixed(3) + "/hr · Rev $" + Number(p.liveRevUsdPerHr || 0).toFixed(4) + "/hr · EWMA " + Math.round(Number(p.ewmaCreditsPerHr || 0)).toLocaleString() + " cr/hr");
+      var h1k = document.getElementById("hero-1k");
+      if (h1k) h1k.innerHTML = '$' + Number(p.effectiveCostPer1k || 0).toFixed(2) + ' <span style="font-size:18px;color:var(--mut);font-weight:700;">/ 1k calls</span>';
+      setTxt("hero-mult", Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x cheaper vs Helius $8.54/1k");
+      setTxt("hero-cr", "$" + Number(p.liveUsdPerCredit || 0).toFixed(6) + "/cr · " + Number(p.microUsdcPerCredit || 0) + " \\u00b5USDC");
+      setTxt("hero-slot", edge.slot > 0 ? "#" + Number(edge.slot).toLocaleString() : "n/a");
 
-      setTxt("p-usd", "$" + Number(p.liveUsdPerCredit || 0).toFixed(6));
-      setTxt("p-units", Number(p.microUsdcPerCredit || 0) + " \\u00b5USDC · " + Number(p.lamportsPerCredit || 0) + " lamports");
-      setTxt("p-1k", "$" + Number(p.effectiveCostPer1k || 0).toFixed(3));
-      setTxt("p-vs-helius", Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(1) + "x cheaper than Helius $8.54/1k");
-      setTxt("p-burn", "$" + Number(p.liveBurnUsdPerHr || 0).toFixed(3) + "/hr");
-      setTxt("p-rev", "Rev: $" + Number(p.liveRevUsdPerHr || 0).toFixed(4) + "/hr · EWMA " + Math.round(Number(p.ewmaCreditsPerHr || 0)).toLocaleString() + " cr/hr");
-
-      if (tiers[0]) {
-        setTxt("p-be-rps", Number(tiers[0].breakEvenRps || 0).toFixed(2) + " RPS");
-        setTxt("p-be-speedup", Number(tiers[0].speedupVsStatic || 0).toFixed(1) + "x lower vs static (" + Number(tiers[0].staticBreakEvenRps || 0).toFixed(2) + " RPS)");
-      }
-
-      var tiersBox = document.getElementById("tiers-box");
-      if (tiersBox && tiers.length > 0) {
-        tiersBox.innerHTML = tiers.map(function(t){
-          var pill = t.status === "LIVE"
-            ? '<span class="pill">LIVE</span>'
-            : '<span class="pill standby">' + esc(t.status) + '</span>';
+      var tGrid = document.getElementById("tiers-grid");
+      if (tGrid && Array.isArray(p.tiers)) {
+        tGrid.innerHTML = p.tiers.map(function(t){
+          var isLive = t.status === "LIVE";
           var pct = Number(t.promotionProgressPct || 0);
-          return '<div class="tier-row">' +
-            '<div class="tier-head">' +
-              '<span><b>' + esc(t.label) + '</b> · $' + Number(t.hourlyBurnUsd || 0).toFixed(3) + '/hr · Break-even <b class="hi">' + Number(t.breakEvenRps || 0).toFixed(2) + ' RPS</b></span>' +
-              '<span>' + pill + ' <b>' + pct.toFixed(1) + '%</b></span>' +
-            '</div>' +
-            '<div class="track"><div class="fill" style="width:' + Math.max(pct, t.status === "LIVE" ? 1 : 0) + '%"></div></div>' +
+          return '<div class="tier-pill">' +
+            '<div class="tier-top"><b>' + esc(t.label.replace(" ($", " · $").replace(")", "")) + '</b><span class="hi">' + Number(t.breakEvenRps || 0).toFixed(2) + ' RPS</span><span class="pill ' + (isLive ? '' : 'standby') + '">' + (isLive ? 'LIVE' : 'STANDBY') + ' ' + pct.toFixed(0) + '%</span></div>' +
+            '<div class="track"><div class="fill" style="width:' + Math.max(pct, isLive ? 2 : 0) + '%"></div></div>' +
           '</div>';
         }).join("");
       }
 
-      setTxt(
-        "fl-usage-meta",
-        "Reqs: " + Number(u.totalHttpRequests || 0).toLocaleString() +
-        " · 402s: " + Number(u.totalX402Challenges || 0).toLocaleString() +
-        " · Paid: " + Number(u.totalX402Settlements || 0).toLocaleString() +
-        " · Cache: " + Number(u.cacheHitRatePct || 0).toFixed(1) + "%"
-      );
-
-      var tbody = document.getElementById("fl-nodes");
-      if (tbody && Array.isArray(d.nodes)) {
-        tbody.innerHTML = d.nodes.map(function(n){
-          var pill = n.status === "LIVE"
-            ? '<span class="pill">LIVE</span>'
-            : (n.status === "STANDBY" ? '<span class="pill standby">STANDBY</span>' : '<span class="pill bad">DEGRADED</span>');
-          var tip = n.slot > 0 ? '<span class="hi">#' + Number(n.slot).toLocaleString() + '</span>' : '-';
-          var lat = n.status === "STANDBY" ? '0ms (parked)' : (Number(n.rttMs || 0) + 'ms');
-          return '<tr>' +
-            '<td><b>' + esc(n.name) + '</b></td>' +
-            '<td>' + esc(n.region) + '</td>' +
-            '<td>' + pill + '</td>' +
-            '<td>' + tip + '</td>' +
-            '<td>' + lat + '</td>' +
-            '<td>$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</td>' +
-            '<td>' + esc(n.statusDetail || "") + '</td>' +
-          '</tr>';
+      var mGrid = document.getElementById("methods-grid");
+      if (mGrid && Array.isArray(d.methodFees)) {
+        mGrid.innerHTML = d.methodFees.map(function(m){
+          return '<div class="m-badge">' +
+            '<span class="m-name">' + esc(m.label) + '</span>' +
+            '<span class="m-nums"><b class="hi">$' + Number(m.feePerCallUsd || 0).toFixed(5) + '</b> <span class="pill ' + (Number(m.methodUsageMult || 1) > 1.05 ? 'standby' : '') + '">' + Number(m.methodUsageMult || 1).toFixed(2) + 'x</span> <span class="mut">' + Number(m.credits || 0) + 'cr</span></span>' +
+          '</div>';
         }).join("");
       }
-    } catch (e) {
-      setTxt("fl-meta", "Telemetry refresh error: retrying in 10s");
-    }
+
+      setTxt("usage-meta", "Reqs " + Number(u.totalHttpRequests || 0).toLocaleString() + " · 402s " + Number(u.totalX402Challenges || 0).toLocaleString() + " · Paid " + Number(u.totalX402Settlements || 0).toLocaleString() + " · Cache " + Number(u.cacheHitRatePct || 0).toFixed(1) + "%");
+
+      var fGrid = document.getElementById("fleet-grid");
+      if (fGrid) {
+        fGrid.innerHTML = nodes.map(function(n){
+          var cls = n.status === "LIVE" ? "" : (n.status === "DEGRADED" ? "bad" : "standby");
+          return '<div class="node-card">' +
+            '<div class="node-top"><b>' + esc(n.name) + ' <span class="mut">(' + esc(n.region) + ')</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div>' +
+            '<div class="mut">' + (n.slot > 0 ? 'Tip #' + Number(n.slot).toLocaleString() + ' · ' + Number(n.rttMs || 0) + 'ms · ' : '') + '$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr · ' + esc(n.statusDetail || '') + '</div>' +
+          '</div>';
+        }).join("");
+      }
+    } catch (e) {}
   }
 
   refresh();
@@ -1035,123 +928,216 @@ function renderHtml(env: Env, initialPricing: DynamicPricingSnapshot): string {
 </html>`;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
+async function routeRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const activeBurn = getActiveBurnUsdPerHr(env);
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: {
-          "access-control-allow-origin": "*",
-          "access-control-allow-methods": "GET, POST, OPTIONS",
-          "access-control-allow-headers":
-            "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, SIGN-IN-WITH-X",
-          "access-control-expose-headers":
-            "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane",
-          "access-control-max-age": "86400",
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers":
+          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, SIGN-IN-WITH-X",
+        "access-control-expose-headers":
+          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
+        "access-control-max-age": "86400",
+      },
+    });
+  }
+
+  if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
+    return handleRpcPost(request, env, runtime, activeBurn);
+  }
+
+  if (request.method === "POST" && url.pathname.startsWith("/evm/")) {
+    const chain = url.pathname.slice("/evm/".length).split("/")[0].toLowerCase();
+    const evmUrl = chain === "elysium" ? env.ELYSIUM_RPC : DEFAULT_EVM_UPSTREAMS[chain];
+    if (!evmUrl) {
+      return Response.json(
+        { error: `unsupported EVM chain '${chain}'; supported: base, ethereum, arbitrum, hyperevm, elysium` },
+        { status: 404, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+    return handleRpcPost(request, env, runtime, activeBurn, {
+      url: evmUrl,
+      planeLabel: `evm-${chain}`,
+    });
+  }
+
+  if (request.method === "POST" && url.pathname === "/mcp") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return handleMcpPost(request, runtime, pricing, () => computeFleetStats(env));
+  }
+
+  if (url.pathname === "/.well-known/x402.json") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    const methodFees = getMethodFeesSnapshot(runtime, pricing);
+    return new Response(JSON.stringify(wellKnownX402(env, pricing, methodFees), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/agent.json") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return new Response(JSON.stringify(buildAgentCard(env, pricing), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/mcp.json") {
+    return new Response(JSON.stringify(buildMcpManifest(), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/llms.txt") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return new Response(buildLlmsTxt(pricing), {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  if (url.pathname === "/openapi.json") {
+    return new Response(JSON.stringify(buildOpenApiSpec(), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/robots.txt") {
+    return new Response(buildRobotsTxt(), {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/x402/pricing") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    const methodFees = getMethodFeesSnapshot(runtime, pricing);
+    return new Response(
+      JSON.stringify(
+        {
+          x402Version: 2,
+          updatedAt: new Date().toISOString(),
+          pricing,
+          methodFees,
+          uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
+          uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
+          agentGuide: buildAgentGuide(env, pricing, runtime),
         },
-      });
-    }
-
-    if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
-      return handleRpcPost(request, env, runtime);
-    }
-
-    if (url.pathname === "/.well-known/x402.json") {
-      const pricing = getCurrentPricingSnapshot(runtime);
-      return new Response(JSON.stringify(wellKnownX402(env, pricing), null, 2), {
+        null,
+        2
+      ),
+      {
         headers: {
           "content-type": "application/json; charset=utf-8",
           "access-control-allow-origin": "*",
           "cache-control": "no-store",
         },
-      });
-    }
+      }
+    );
+  }
 
-    if (url.pathname === "/x402/pricing") {
-      const pricing = getCurrentPricingSnapshot(runtime);
-      return new Response(
-        JSON.stringify(
-          {
-            x402Version: 2,
-            updatedAt: new Date().toISOString(),
-            pricing,
-            agentGuide: buildAgentGuide(env, pricing),
-          },
-          null,
-          2
-        ),
-        {
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "access-control-allow-origin": "*",
-            "cache-control": "no-store",
-          },
-        }
-      );
-    }
+  if (url.pathname === "/api/fleet-stats") {
+    const stats = await computeFleetStats(env);
+    return new Response(JSON.stringify(stats, null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store, max-age=0",
+      },
+    });
+  }
 
-    if (url.pathname === "/api/fleet-stats") {
-      const stats = await computeFleetStats(env);
-      return new Response(JSON.stringify(stats, null, 2), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "access-control-allow-origin": "*",
-          "cache-control": "no-store, max-age=0",
+  if (url.pathname === "/api/stream-info") {
+    const info = await fetchStreamInfo(env);
+    return new Response(JSON.stringify(info, null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "no-store, max-age=0",
+      },
+    });
+  }
+
+  if (url.pathname === "/og.svg") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return new Response(renderOgSvg(env, pricing), {
+      headers: {
+        "content-type": "image/svg+xml; charset=utf-8",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/health") {
+    const edgeHealth = await probeHeliusEdgeHealth(env, runtime);
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return Response.json(
+      {
+        status: edgeHealth.healthy ? "ok" : "degraded",
+        service: "holosol-xyz",
+        activeBackend: "helius-edge",
+        heliusEdge: {
+          healthy: edgeHealth.healthy,
+          configured: edgeHealth.configured,
+          slot: edgeHealth.slot,
+          rttMs: edgeHealth.rttMs,
+          ...(edgeHealth.error ? { error: redactSecrets(edgeHealth.error, env.HELIUS_RPC_URL) } : {}),
         },
-      });
-    }
+        liveUsdPerCredit: pricing.liveUsdPerCredit,
+        effectiveCostPer1k: pricing.effectiveCostPer1k,
+      },
+      { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } }
+    );
+  }
 
-    if (url.pathname === "/api/stream-info") {
-      const info = await fetchStreamInfo(env);
-      return new Response(JSON.stringify(info, null, 2), {
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "access-control-allow-origin": "*",
-          "cache-control": "no-store, max-age=0",
-        },
-      });
-    }
-
-    if (url.pathname === "/og.svg") {
-      const pricing = getCurrentPricingSnapshot(runtime);
-      return new Response(renderOgSvg(env, pricing), {
-        headers: {
-          "content-type": "image/svg+xml; charset=utf-8",
-          "cache-control": "public, max-age=300",
-        },
-      });
-    }
-
-    if (url.pathname === "/health") {
-      const edgeHealth = await probeHeliusEdgeHealth(env, runtime);
-      const pricing = getCurrentPricingSnapshot(runtime);
-      return Response.json(
-        {
-          status: edgeHealth.healthy ? "ok" : "degraded",
-          service: "holosol-xyz",
-          activeBackend: "helius-edge",
-          heliusEdge: {
-            healthy: edgeHealth.healthy,
-            configured: edgeHealth.configured,
-            slot: edgeHealth.slot,
-            rttMs: edgeHealth.rttMs,
-            ...(edgeHealth.error ? { error: redactSecrets(edgeHealth.error, env.HELIUS_RPC_URL) } : {}),
-          },
-          liveUsdPerCredit: pricing.liveUsdPerCredit,
-          effectiveCostPer1k: pricing.effectiveCostPer1k,
-        },
-        { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } }
-      );
-    }
-
-    const pricing = getCurrentPricingSnapshot(runtime);
-    return new Response(renderHtml(env, pricing), {
+  if (url.pathname === "/" || url.pathname === "/index.html") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    const methodFees = getMethodFeesSnapshot(runtime, pricing);
+    return new Response(renderHtml(env, pricing, methodFees), {
       headers: {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
       },
     });
+  }
+
+  return Response.json(
+    {
+      error: "Not Found",
+      discovery: "https://holosol.xyz/.well-known/x402.json",
+    },
+    { status: 404, headers: { "access-control-allow-origin": "*" } }
+  );
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const resp = await routeRequest(request, env);
+    return withDiscoveryHeaders(resp);
   },
 };

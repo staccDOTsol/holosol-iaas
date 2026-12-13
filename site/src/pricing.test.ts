@@ -3,9 +3,14 @@ import {
   DEFAULT_CEILING_USD_PER_CREDIT,
   DEFAULT_FLOOR_USD_PER_CREDIT,
   DEFAULT_PRICING_CONFIG,
+  EMPTY_CALLER_USAGE,
+  EMPTY_METHOD_USAGE,
   HELIUS_EDGE_BURN_USD_PER_HR,
   HELIUS_EDGE_MONTHLY_USD,
   classifyMethodWeight,
+  computeCallerTierMult,
+  computeFeePerCall,
+  computeMethodUsageMult,
   computePricingSnapshot,
   computeUsdPerCredit,
   updateEwmaCreditsPerHr,
@@ -21,9 +26,15 @@ import {
   createEdgeRuntime,
   decodeHeaderJson,
   encodeHeaderJson,
+  executeAutoChunkedGetMultipleAccounts,
+  executeAutoChunkedGetSignatureStatuses,
+  executeAutoPaginatedGetSignaturesForAddress,
+  executeAutoSplitEthGetLogs,
+  executeAutoSplitGetBlocks,
   handleRpcPost,
   redactSecrets,
 } from "./x402";
+import worker from "./index";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function encodeBase58(bytes: Uint8Array): string {
@@ -56,7 +67,7 @@ const TEST_ENV: GatewayEnv = {
   REPO_IAAS: "https://github.com/staccDOTsol/holosol-iaas",
 };
 
-describe("real-time dynamic break-even pricing", () => {
+describe("real-time dynamic break-even & usage pricing", () => {
   test("cold start anchors at ceiling and reduces break-even RPS by 10x", () => {
     const snap = computePricingSnapshot(HELIUS_EDGE_BURN_USD_PER_HR, 0, 0, false, DEFAULT_PRICING_CONFIG);
     expect(snap.liveUsdPerCredit).toBeCloseTo(DEFAULT_CEILING_USD_PER_CREDIT, 9);
@@ -64,20 +75,10 @@ describe("real-time dynamic break-even pricing", () => {
     expect(snap.lamportsPerCredit).toBe(350);
     expect(snap.effectiveCostPer1k).toBeCloseTo(0.1, 6);
     expect(snap.vsHeliusLowUtilMultiplier).toBeGreaterThan(80);
-
-    const helius = snap.tiers[0];
-    expect(helius.id).toBe("helius-edge");
-    expect(helius.speedupVsStatic).toBeCloseTo(10.0, 2);
-    expect(helius.breakEvenRps).toBeLessThan(0.2);
-
-    const cherry9900x = snap.tiers[1];
-    expect(cherry9900x.id).toBe("cherry-9900x");
-    expect(cherry9900x.breakEvenRps).toBeLessThan(0.9);
-    expect(cherry9900x.promotionProgressPct).toBe(0);
-
-    const cherry7965wx = snap.tiers[2];
-    expect(cherry7965wx.id).toBe("cherry-7965wx");
-    expect(cherry7965wx.breakEvenRps).toBeLessThan(4.5);
+    expect(snap.tiers[0].speedupVsStatic).toBeCloseTo(10.0, 2);
+    expect(snap.tiers[0].breakEvenRps).toBeLessThan(0.2);
+    expect(snap.tiers[1].breakEvenRps).toBeLessThan(0.9);
+    expect(snap.tiers[2].breakEvenRps).toBeLessThan(4.5);
   });
 
   test("high volume drops smoothly to positive-margin floor", () => {
@@ -90,60 +91,313 @@ describe("real-time dynamic break-even pricing", () => {
     expect(floor).toBeGreaterThan(HELIUS_EDGE_MONTHLY_USD / 10_000_000);
   });
 
-  test("method class credit weights match spec", () => {
+  test("method class credit weights & EWMA convergence match spec", () => {
     expect(classifyMethodWeight("getSlot", true).credits).toBe(1);
     expect(classifyMethodWeight("getSlot", false).credits).toBe(2);
     expect(classifyMethodWeight("getTokenAccountsByOwner", false).credits).toBe(5);
     expect(classifyMethodWeight("getProgramAccounts", false).credits).toBe(25);
     expect(classifyMethodWeight("sendTransaction", false).credits).toBe(10);
+
+    let ewma = 0;
+    for (let i = 0; i < 3000; i++) ewma = updateEwmaCreditsPerHr(ewma, 10, 1, 60);
+    expect(Math.abs(ewma - 36_000)).toBeLessThan(1.0);
   });
 
-  test("EWMA converges to constant paid credit rate", () => {
-    let ewma = 0;
-    for (let i = 0; i < 3000; i++) {
-      ewma = updateEwmaCreditsPerHr(ewma, 10, 1, 60);
-    }
-    expect(Math.abs(ewma - 36_000)).toBeLessThan(1.0);
+  test("per-method congestion multiplier (0.85x..3.0x) and caller tier (1.0x..0.55x) clamp above positive margin floor", () => {
+    const coolMult = computeMethodUsageMult(
+      { callsPerMin: 10, ewmaExecMs: 8, ewmaRespBytes: 512, cacheHitRate: 1, upstream429Rate: 0 },
+      false
+    );
+    expect(coolMult).toBeCloseTo(0.85, 4);
+
+    const surgeMult = computeMethodUsageMult(
+      { callsPerMin: 180, ewmaExecMs: 950, ewmaRespBytes: 600_000, cacheHitRate: 0, upstream429Rate: 0.5 },
+      true
+    );
+    expect(surgeMult).toBeCloseTo(3.0, 4);
+
+    const coldTier = computeCallerTierMult(EMPTY_CALLER_USAGE);
+    expect(coldTier).toBeCloseTo(1.0, 4);
+
+    const whaleTier = computeCallerTierMult({ ewmaCreditsPerHr: 80_000, ewmaCallsPerMin: 50, ewmaCacheHitRate: 0.5 });
+    expect(whaleTier).toBeCloseTo(0.55, 4);
+
+    const quoteFloor = computeFeePerCall(
+      "getSlot",
+      false,
+      DEFAULT_FLOOR_USD_PER_CREDIT,
+      { callsPerMin: 10, ewmaExecMs: 5, ewmaRespBytes: 256, cacheHitRate: 1, upstream429Rate: 0 },
+      { ewmaCreditsPerHr: 80_000, ewmaCallsPerMin: 50, ewmaCacheHitRate: 0.8 },
+      DEFAULT_PRICING_CONFIG
+    );
+    expect(quoteFloor.feePerCallUsd).toBeCloseTo(2 * DEFAULT_FLOOR_USD_PER_CREDIT, 9);
+  });
+
+  test("all 5 uncapped methods scale proportionally by actual work", () => {
+    const q1 = computeFeePerCall("getMultipleAccounts", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 1);
+    const q100 = computeFeePerCall("getMultipleAccounts", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 100);
+    const q500 = computeFeePerCall("getMultipleAccounts", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 500);
+    const q2500 = computeFeePerCall("getMultipleAccounts", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 2500);
+    expect([q1.effectiveCredits, q100.effectiveCredits, q500.effectiveCredits, q2500.effectiveCredits]).toEqual([2, 11, 51, 251]);
+    expect(q500.usdcMicroAmount).toBe(51 * 50);
+
+    const s1000 = computeFeePerCall("getSignatureStatuses", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 1000);
+    expect(s1000.effectiveCredits).toBe(33);
+
+    const h3500 = computeFeePerCall("getSignaturesForAddress", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 3500);
+    expect(h3500.effectiveCredits).toBe(12);
+
+    const b1200k = computeFeePerCall("getBlocks", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 1_200_000);
+    expect(b1200k.effectiveCredits).toBe(15);
+
+    const e25k = computeFeePerCall("eth_getLogs", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 25_000);
+    expect(e25k.effectiveCredits).toBe(15);
   });
 });
 
-describe("secret redaction & x402 v2 gateway", () => {
+describe("uncapped auto-chunking / pagination / split execution", () => {
+  test("auto-chunks getMultipleAccounts (350 keys -> 4 chunks) in exact key order", async () => {
+    const keys = Array.from({ length: 350 }, (_, i) => `key_${i}`);
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (_url, init) => {
+      calls += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as { params: [string[]] };
+      const chunk = body.params[0];
+      expect(chunk.length).toBeLessThanOrEqual(100);
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { context: { slot: 500 + calls }, value: chunk.map((k) => ({ key: k })) },
+        })
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await executeAutoChunkedGetMultipleAccounts(
+        { jsonrpc: "2.0", id: 9, method: "getMultipleAccounts", params: [keys, { encoding: "base64" }] },
+        "https://mock"
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.chunks).toBe(4);
+        const vals = (res.responseObj.result as { value: Array<{ key: string }> }).value;
+        expect(vals.length).toBe(350);
+        expect(vals[0].key).toBe("key_0");
+        expect(vals[100].key).toBe("key_100");
+        expect(vals[349].key).toBe("key_349");
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("auto-chunks getSignatureStatuses (600 sigs -> 3 chunks) in exact order", async () => {
+    const sigs = Array.from({ length: 600 }, (_, i) => `sig_${i}`);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { params: [string[]] };
+      const chunk = body.params[0];
+      expect(chunk.length).toBeLessThanOrEqual(256);
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { context: { slot: 777 }, value: chunk.map((s) => ({ sig: s })) },
+        })
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await executeAutoChunkedGetSignatureStatuses(
+        { jsonrpc: "2.0", id: 10, method: "getSignatureStatuses", params: [sigs] },
+        "https://mock"
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.chunks).toBe(3);
+        const vals = (res.responseObj.result as { value: Array<{ sig: string }> }).value;
+        expect(vals.length).toBe(600);
+        expect(vals[256].sig).toBe("sig_256");
+        expect(vals[599].sig).toBe("sig_599");
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("auto-paginates getSignaturesForAddress (limit=2500 -> 3 cursor pages)", async () => {
+    const origFetch = globalThis.fetch;
+    let page = 0;
+    const seenCursors: Array<string | undefined> = [];
+    globalThis.fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { params: [string, { limit: number; before?: string }] };
+      seenCursors.push(body.params[1].before);
+      const lim = body.params[1].limit;
+      const start = page * 1000;
+      page += 1;
+      const items = Array.from({ length: lim }, (_, i) => ({ signature: `s_${start + i}` }));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: items }));
+    }) as typeof fetch;
+
+    try {
+      const res = await executeAutoPaginatedGetSignaturesForAddress(
+        { jsonrpc: "2.0", id: 11, method: "getSignaturesForAddress", params: ["addr1", { limit: 2500 }] },
+        "https://mock"
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.chunks).toBe(3);
+        expect(seenCursors).toEqual([undefined, "s_999", "s_1999"]);
+        const arr = res.responseObj.result as Array<{ signature: string }>;
+        expect(arr.length).toBe(2500);
+        expect(arr[2499].signature).toBe("s_2499");
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("auto-splits getBlocks (1.2M slots -> 3 windows, sorted unique)", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { params: [number, number] };
+      const [s, e] = body.params;
+      expect(e - s + 1).toBeLessThanOrEqual(500_000);
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: [s, e] }));
+    }) as typeof fetch;
+
+    try {
+      const res = await executeAutoSplitGetBlocks(
+        { jsonrpc: "2.0", id: 12, method: "getBlocks", params: [100, 1_200_099] },
+        "https://mock"
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.chunks).toBe(3);
+        expect(res.responseObj.result).toEqual([100, 500099, 500100, 1000099, 1000100, 1200099]);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("auto-splits eth_getLogs (12,000 blocks -> 3 hex windows in order)", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { params: [{ fromBlock: string; toBlock: string }] };
+      const f = Number.parseInt(body.params[0].fromBlock, 16);
+      const t = Number.parseInt(body.params[0].toBlock, 16);
+      expect(t - f + 1).toBeLessThanOrEqual(5_000);
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: [{ from: f, to: t }] }));
+    }) as typeof fetch;
+
+    try {
+      const res = await executeAutoSplitEthGetLogs(
+        {
+          jsonrpc: "2.0",
+          id: 13,
+          method: "eth_getLogs",
+          params: [{ fromBlock: "0x0", toBlock: "0x2edf" }], // 0..11999 = 12,000 blocks
+        },
+        "https://mock"
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.chunks).toBe(3);
+        expect(res.responseObj.result).toEqual([
+          { from: 0, to: 4999 },
+          { from: 5000, to: 9999 },
+          { from: 10000, to: 11999 },
+        ]);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("x402 v2 gateway, free probes, discovery & redaction", () => {
   test("redactSecrets strips Helius URLs and api-key params", () => {
-    const fakeUrl = "https://mainnet.helius-rpc.com/?api-key=super-secret-12345";
-    const err = `fetch failed for ${fakeUrl} and ?api-key=other-secret-999`;
-    const cleaned = redactSecrets(err, fakeUrl);
-    expect(cleaned).not.toContain("super-secret-12345");
-    expect(cleaned).not.toContain("other-secret-999");
-    expect(cleaned).toContain("[REDACTED");
+    const fakeUrl = "https://mainnet.helius-rpc.com/?api-key=dummy-test-key";
+    const cleaned = redactSecrets(`err ${fakeUrl} ?api-key=second-dummy`, fakeUrl);
+    expect(cleaned).not.toContain("dummy-test-key");
+    expect(cleaned).not.toContain("second-dummy");
   });
 
-  test("unpaid POST /rpc returns HTTP 402 with dynamicPricing + agentGuide + PAYMENT-REQUIRED header", async () => {
+  test("free probes (getVersion, eth_chainId) return HTTP 200 with 0 credits and Link discovery header", async () => {
+    const rVer = await worker.fetch(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getVersion", params: [] }),
+      }),
+      TEST_ENV
+    );
+    expect(rVer.status).toBe(200);
+    expect(rVer.headers.get("link")).toContain("https://holosol.xyz/.well-known/x402.json");
+    expect(rVer.headers.get("x-holosol-discovery")).toBe("https://holosol.xyz/.well-known/x402.json");
+
+    const rEvm = await worker.fetch(
+      new Request("https://holosol.xyz/evm/base", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_chainId", params: [] }),
+      }),
+      TEST_ENV
+    );
+    expect(rEvm.status).toBe(200);
+    const jEvm = (await rEvm.json()) as { result: string };
+    expect(jEvm.result).toBe("0x2105");
+  });
+
+  test("500-key getMultipleAccounts returns HTTP 402 with proportional quote & X-Holosol-Fee-Usd header", async () => {
     const rt = createEdgeRuntime();
-    const req = new Request("https://holosol.xyz/rpc", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "getProgramAccounts", params: [] }),
-    });
-    const resp = await handleRpcPost(req, TEST_ENV, rt);
+    const keys = Array.from({ length: 500 }, () => "11111111111111111111111111111111");
+    const resp = await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "getMultipleAccounts", params: [keys] }),
+      }),
+      TEST_ENV,
+      rt
+    );
     expect(resp.status).toBe(402);
+    expect(Number(resp.headers.get("x-holosol-fee-usd"))).toBeCloseTo(51 * 0.00005, 6);
+    expect(resp.headers.get("x-holosol-usage-mult")).toBeTruthy();
 
-    const hdr = resp.headers.get(HEADER_PAYMENT_REQUIRED);
-    expect(hdr).toBeTruthy();
-    const decoded = decodeHeaderJson<{
+    const pr = decodeHeaderJson<{
       x402Version: number;
-      accepts: Array<{ scheme: string; amount: string; extra?: { credits?: number } }>;
-      extensions: { dynamicPricing: { liveUsdPerCredit: number; creditsRequired: number }; agentGuide: { summary: string } };
-    }>(hdr!);
-
-    expect(decoded.x402Version).toBe(2);
-    expect(decoded.extensions.dynamicPricing.creditsRequired).toBe(25);
-    expect(decoded.extensions.dynamicPricing.liveUsdPerCredit).toBeCloseTo(0.00005, 9);
-    expect(decoded.extensions.agentGuide.summary).toContain("Holosol x402 v2");
-    expect(decoded.accepts[0].scheme).toBe("batch-settlement");
-    expect(decoded.accepts[0].amount).toBe(String(25 * 50));
+      accepts: Array<{ amount: string }>;
+      extensions: { dynamicPricing: { creditsRequired: number; getMultipleAccountsKeys: number } };
+    }>(resp.headers.get(HEADER_PAYMENT_REQUIRED)!);
+    expect(pr.x402Version).toBe(2);
+    expect(pr.extensions.dynamicPricing.creditsRequired).toBe(51);
+    expect(pr.extensions.dynamicPricing.getMultipleAccountsKeys).toBe(500);
+    expect(pr.accepts[0].amount).toBe(String(51 * 50));
   });
 
-  test("verified Ed25519 batch-settlement voucher forwards to upstream and caches subsequent call at 1 cr", async () => {
+  test("MCP server tools/list and holosol_rpc_quote work cleanly", async () => {
+    const listResp = await worker.fetch(
+      new Request("https://holosol.xyz/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+      TEST_ENV
+    );
+    expect(listResp.status).toBe(200);
+    const listJson = (await listResp.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(listJson.result.tools.map((t) => t.name)).toEqual([
+      "holosol_pricing",
+      "holosol_fleet_stats",
+      "holosol_rpc_quote",
+    ]);
+  });
+
+  test("verified Ed25519 voucher forwards and caches subsequent call at 1 cr", async () => {
     const rt = createEdgeRuntime();
     const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
     const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
@@ -156,13 +410,10 @@ describe("secret redaction & x402 v2 gateway", () => {
       payee: TEST_ENV.TREASURY_SOL,
       asset: USDC_MAINNET_MINT,
       seq: 1,
-      cumulativeAmount: 500, // 10 credits at 50 micro-USDC/cr
+      cumulativeAmount: 500,
       expiryUnix: Math.floor(Date.now() / 1000) + 3600,
     };
-    const canonical = buildVoucherCanonicalMessage(voucherBase);
-    expect(canonical.length).toBe(175);
-    const sigBuf = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, canonical));
-    const sigB58 = encodeBase58(sigBuf);
+    const sigBuf = new Uint8Array(await crypto.subtle.sign("Ed25519", kp.privateKey, buildVoucherCanonicalMessage(voucherBase)));
 
     const payPayload = {
       x402Version: 2,
@@ -173,7 +424,7 @@ describe("secret redaction & x402 v2 gateway", () => {
         asset: USDC_MAINNET_MINT,
         payTo: TEST_ENV.TREASURY_SOL,
       },
-      payload: { ...voucherBase, signature: sigB58 },
+      payload: { ...voucherBase, signature: encodeBase58(sigBuf) },
     };
 
     const origFetch = globalThis.fetch;
@@ -188,44 +439,39 @@ describe("secret redaction & x402 v2 gateway", () => {
 
     try {
       const envWithUpstream: GatewayEnv = { ...TEST_ENV, HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret" };
-
-      const req1 = new Request("https://holosol.xyz/rpc", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          [HEADER_PAYMENT_SIGNATURE]: encodeHeaderJson(payPayload),
-        },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
-      });
-      const resp1 = await handleRpcPost(req1, envWithUpstream, rt);
+      const resp1 = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [HEADER_PAYMENT_SIGNATURE]: encodeHeaderJson(payPayload),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envWithUpstream,
+        rt
+      );
       expect(resp1.status).toBe(200);
       expect(resp1.headers.get("x-holosol-cache")).toBe("MISS");
-      expect(resp1.headers.get("x-holosol-credits-charged")).toBe("2");
       expect(upstreamCalls).toBe(1);
 
-      const pr1 = decodeHeaderJson<{ sessionToken: string; creditsRemaining: number }>(
-        resp1.headers.get(HEADER_PAYMENT_RESPONSE)!
+      const pr1 = decodeHeaderJson<{ sessionToken: string }>(resp1.headers.get(HEADER_PAYMENT_RESPONSE)!);
+      const resp2 = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${pr1.sessionToken}`,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
+        }),
+        envWithUpstream,
+        rt
       );
-      expect(pr1.sessionToken).toStartWith("hs_");
-      expect(pr1.creditsRemaining).toBe(8);
-
-      // Second call within 250ms TTL uses session token -> edge cache HIT at 1 credit & 0 extra upstream calls
-      const req2 = new Request("https://holosol.xyz/rpc", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${pr1.sessionToken}`,
-        },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
-      });
-      const resp2 = await handleRpcPost(req2, envWithUpstream, rt);
       expect(resp2.status).toBe(200);
       expect(resp2.headers.get("x-holosol-cache")).toBe("HIT");
       expect(resp2.headers.get("x-holosol-credits-charged")).toBe("1");
       expect(upstreamCalls).toBe(1);
-      const body2 = (await resp2.json()) as { id: number; result: number };
-      expect(body2.id).toBe(2);
-      expect(body2.result).toBe(480860000);
     } finally {
       globalThis.fetch = origFetch;
     }

@@ -20,6 +20,256 @@ pub const HELIUS_LOW_UTIL_USD_PER_1K: f64 = 8.54;
 /// Reference SOL price used to match holo-gw's 35 lamports/cr at $0.000005/cr.
 pub const SOL_USD_REF: f64 = 1e9 * DEFAULT_FLOOR_USD_PER_CREDIT / 35.0;
 
+pub const METHOD_MULT_MIN: f64 = 0.85;
+pub const METHOD_MULT_MAX: f64 = 3.0;
+pub const CALLER_TIER_MIN: f64 = 0.55;
+pub const CALLER_TIER_MAX: f64 = 1.35;
+pub const MAX_GET_MULTIPLE_ACCOUNTS_KEYS: usize = 10_000;
+pub const UPSTREAM_GMA_CHUNK_SIZE: usize = 100;
+pub const MAX_GET_SIGNATURE_STATUSES_SIGS: usize = 10_000;
+pub const UPSTREAM_SIG_STATUS_CHUNK_SIZE: usize = 256;
+pub const MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT: usize = 10_000;
+pub const UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE: usize = 1_000;
+pub const MAX_GET_BLOCKS_SPAN: u64 = 5_000_000;
+pub const UPSTREAM_GET_BLOCKS_WINDOW: u64 = 500_000;
+pub const MAX_ETH_GET_LOGS_SPAN: u64 = 500_000;
+pub const UPSTREAM_ETH_GET_LOGS_CHUNK: u64 = 5_000;
+pub const MAX_JSONRPC_BATCH_SIZE: usize = 500;
+
+/// Proportional credit weight for uncapped `getMultipleAccounts` (up to 10,000 keys):
+/// `baseRead(1) + ceil(max(1, keyCount) / 10)`.
+pub fn get_multiple_accounts_credits(key_count: usize) -> u64 {
+    let n = key_count.max(1) as u64;
+    1 + n.div_ceil(10)
+}
+
+/// Proportional credit weight for uncapped `getSignatureStatuses` (up to 10,000 sigs):
+/// `1 + ceil(max(1, sigCount) / 32)`.
+pub fn get_signature_statuses_credits(sig_count: usize) -> u64 {
+    let n = sig_count.max(1) as u64;
+    1 + n.div_ceil(32)
+}
+
+/// Proportional credit weight for uncapped `getSignaturesForAddress` (up to limit=10,000):
+/// `3 * ceil(max(1, limit) / 1000)` (3 cr per 1,000-sig page).
+pub fn get_signatures_for_address_credits(limit: usize) -> u64 {
+    let n = limit.max(1) as u64;
+    3 * n.div_ceil(UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE as u64)
+}
+
+/// Proportional credit weight for uncapped `getBlocks` (auto-split into <= 500,000-slot windows):
+/// `5 * ceil(max(1, slotSpan) / 500_000)`.
+pub fn get_blocks_credits(slot_span: u64) -> u64 {
+    let n = slot_span.max(1);
+    5 * n.div_ceil(UPSTREAM_GET_BLOCKS_WINDOW)
+}
+
+/// Proportional credit weight for uncapped `eth_getLogs` (auto-split into <= 5,000-block chunks):
+/// `3 * ceil(max(1, blockSpan) / 5_000)`.
+pub fn eth_get_logs_credits(block_span: u64) -> u64 {
+    let n = block_span.max(1);
+    3 * n.div_ceil(UPSTREAM_ETH_GET_LOGS_CHUNK)
+}
+
+/// Effective credit weight for a method with optional uncapped work quantity
+/// (`keyCount` for `getMultipleAccounts`, `sigCount` for `getSignatureStatuses`,
+/// `limit` for `getSignaturesForAddress`, `slotSpan` for `getBlocks`, `blockSpan` for `eth_getLogs`).
+pub fn effective_method_credits(method: &str, cache_hit: bool, work_units: Option<u64>) -> (MethodClass, u64) {
+    if cache_hit {
+        return (MethodClass::CacheHit, MethodClass::CacheHit.credit_weight());
+    }
+    if let Some(n) = work_units {
+        match method {
+            "getMultipleAccounts" => return (MethodClass::StandardRead, get_multiple_accounts_credits(n as usize)),
+            "getSignatureStatuses" => return (MethodClass::StandardRead, get_signature_statuses_credits(n as usize)),
+            "getSignaturesForAddress" => {
+                return (MethodClass::StandardRead, get_signatures_for_address_credits(n as usize));
+            }
+            "getBlocks" => return (MethodClass::StandardRead, get_blocks_credits(n)),
+            "eth_getLogs" => return (MethodClass::StandardRead, eth_get_logs_credits(n)),
+            _ => {}
+        }
+    }
+    classify_method_weight(method, false)
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MethodUsageStats {
+    pub calls_per_min: f64,
+    pub ewma_exec_ms: f64,
+    pub ewma_resp_bytes: f64,
+    pub cache_hit_rate: f64,
+    pub upstream_429_rate: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallerUsageStats {
+    pub ewma_credits_per_hr: f64,
+    pub ewma_calls_per_min: f64,
+    pub ewma_cache_hit_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallFeeQuote {
+    pub method: String,
+    pub method_class: MethodClass,
+    pub effective_credits: u64,
+    pub live_usd_per_credit: f64,
+    pub method_usage_mult: f64,
+    pub caller_tier_mult: f64,
+    pub min_positive_margin_floor_usd: f64,
+    pub fee_per_call_usd: f64,
+    pub fee_per_1k_calls_usd: f64,
+    pub usdc_micro_amount: u64,
+    pub sol_lamports_amount: u64,
+}
+
+pub fn is_heavy_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getProgramAccounts"
+            | "getProgramAccountsV2"
+            | "getTokenAccountsByOwner"
+            | "getTokenAccountsByDelegate"
+            | "sendTransaction"
+            | "sendBundle"
+    )
+}
+
+/// Real-time per-method usage & congestion multiplier in `[0.85, 3.0]`.
+/// Cool/cached methods discount down to `0.85x`; spiking latency, bytes, call rate,
+/// or upstream 429 pressure surges smoothly up to `3.0x`.
+pub fn compute_method_usage_mult(stats: &MethodUsageStats, heavy_method: bool) -> f64 {
+    let cache_rate = if stats.cache_hit_rate.is_finite() {
+        stats.cache_hit_rate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let exec_ms = if stats.ewma_exec_ms.is_finite() && stats.ewma_exec_ms > 0.0 {
+        stats.ewma_exec_ms
+    } else {
+        0.0
+    };
+    let resp_bytes = if stats.ewma_resp_bytes.is_finite() && stats.ewma_resp_bytes > 0.0 {
+        stats.ewma_resp_bytes
+    } else {
+        0.0
+    };
+    let cpm = if stats.calls_per_min.is_finite() && stats.calls_per_min > 0.0 {
+        stats.calls_per_min
+    } else {
+        0.0
+    };
+    let rate_429 = if stats.upstream_429_rate.is_finite() {
+        stats.upstream_429_rate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let cache_discount = 0.15 * cache_rate;
+    let latency_surge = 0.35 * ((exec_ms - 150.0) / 500.0).clamp(0.0, 2.0);
+    let bytes_surge = 0.30 * ((resp_bytes - 32_768.0) / 262_144.0).clamp(0.0, 2.0);
+    let (cpm_base, cpm_span) = if heavy_method { (30.0, 60.0) } else { (300.0, 600.0) };
+    let rate_surge = 0.25 * ((cpm - cpm_base) / cpm_span).clamp(0.0, 2.5);
+    let throttle_surge = 1.80 * rate_429;
+
+    (1.0 - cache_discount + latency_surge + bytes_surge + rate_surge + throttle_surge)
+        .clamp(METHOD_MULT_MIN, METHOD_MULT_MAX)
+}
+
+/// Real-time caller volume tier multiplier in `[0.55, 1.35]`.
+/// Sustained paying agents step down smoothly `1.0x -> 0.55x`; uncached burst spikes pay live surge.
+pub fn compute_caller_tier_mult(stats: &CallerUsageStats) -> f64 {
+    let credits_hr = if stats.ewma_credits_per_hr.is_finite() && stats.ewma_credits_per_hr > 0.0 {
+        stats.ewma_credits_per_hr
+    } else {
+        0.0
+    };
+    let cpm = if stats.ewma_calls_per_min.is_finite() && stats.ewma_calls_per_min > 0.0 {
+        stats.ewma_calls_per_min
+    } else {
+        0.0
+    };
+    let cache_rate = if stats.ewma_cache_hit_rate.is_finite() {
+        stats.ewma_cache_hit_rate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let denom = (1.0_f64 + 50_000.0 / 250.0).log10();
+    let vol_factor = ((1.0 + credits_hr / 250.0).log10() / denom).clamp(0.0, 1.0);
+    let base_tier = 1.0 - 0.45 * vol_factor;
+
+    let uncached_burst = if cpm > 120.0 && cache_rate < 0.25 {
+        ((cpm - 120.0) / 240.0).clamp(0.0, 1.0) * (1.0 - cache_rate) * 0.35
+    } else {
+        0.0
+    };
+
+    (base_tier + uncached_burst).clamp(CALLER_TIER_MIN, CALLER_TIER_MAX)
+}
+
+/// Computes exact real-time fee-per-call in USD and payment rail base units:
+/// `max(minPositiveMarginFloor, effectiveCredits * liveUsdPerCredit * methodUsageMult * callerTierMult)`
+pub fn compute_fee_per_call(
+    method: &str,
+    cache_hit: bool,
+    live_usd_per_credit: f64,
+    method_stats: &MethodUsageStats,
+    caller_stats: &CallerUsageStats,
+    cfg: &DynamicPricingConfig,
+) -> CallFeeQuote {
+    compute_fee_per_call_with_units(
+        method,
+        cache_hit,
+        None,
+        live_usd_per_credit,
+        method_stats,
+        caller_stats,
+        cfg,
+    )
+}
+
+pub fn compute_fee_per_call_with_units(
+    method: &str,
+    cache_hit: bool,
+    work_units: Option<u64>,
+    live_usd_per_credit: f64,
+    method_stats: &MethodUsageStats,
+    caller_stats: &CallerUsageStats,
+    cfg: &DynamicPricingConfig,
+) -> CallFeeQuote {
+    let (method_class, effective_credits) = effective_method_credits(method, cache_hit, work_units);
+    let method_usage_mult = compute_method_usage_mult(method_stats, is_heavy_method(method));
+    let caller_tier_mult = compute_caller_tier_mult(caller_stats);
+
+    let min_positive_margin_floor_usd = (effective_credits as f64) * cfg.floor_usd_per_credit;
+    let raw_fee_usd =
+        (effective_credits as f64) * live_usd_per_credit * method_usage_mult * caller_tier_mult;
+    let fee_per_call_usd = raw_fee_usd.max(min_positive_margin_floor_usd);
+    let usdc_micro_amount = (fee_per_call_usd * 1_000_000.0).ceil().max(1.0) as u64;
+    let sol_lamports_amount = ((fee_per_call_usd / SOL_USD_REF) * 1e9)
+        .ceil()
+        .max(1.0) as u64;
+
+    CallFeeQuote {
+        method: method.to_string(),
+        method_class,
+        effective_credits,
+        live_usd_per_credit,
+        method_usage_mult,
+        caller_tier_mult,
+        min_positive_margin_floor_usd,
+        fee_per_call_usd,
+        fee_per_1k_calls_usd: fee_per_call_usd * 1000.0,
+        usdc_micro_amount,
+        sol_lamports_amount,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MethodClass {
@@ -384,5 +634,91 @@ mod tests {
             ewma = update_ewma_credits_per_hr(ewma, 10.0, 1.0, 60.0);
         }
         assert!((ewma - 36_000.0).abs() < 1.0, "ewma={ewma}");
+    }
+
+    #[test]
+    fn method_usage_mult_discounts_cached_and_surges_under_load() {
+        let cool = MethodUsageStats {
+            calls_per_min: 10.0,
+            ewma_exec_ms: 8.0,
+            ewma_resp_bytes: 512.0,
+            cache_hit_rate: 1.0,
+            upstream_429_rate: 0.0,
+        };
+        assert!((compute_method_usage_mult(&cool, false) - 0.85).abs() < 1e-9);
+
+        let congested = MethodUsageStats {
+            calls_per_min: 180.0,
+            ewma_exec_ms: 950.0,
+            ewma_resp_bytes: 600_000.0,
+            cache_hit_rate: 0.0,
+            upstream_429_rate: 0.5,
+        };
+        assert!((compute_method_usage_mult(&congested, true) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn caller_tier_discounts_sustained_payers_and_clamps_fee_above_floor() {
+        let cfg = DynamicPricingConfig::default();
+        let cold = CallerUsageStats::default();
+        assert!((compute_caller_tier_mult(&cold) - 1.0).abs() < 1e-9);
+
+        let whale = CallerUsageStats {
+            ewma_credits_per_hr: 80_000.0,
+            ewma_calls_per_min: 60.0,
+            ewma_cache_hit_rate: 0.6,
+        };
+        assert!((compute_caller_tier_mult(&whale) - 0.55).abs() < 1e-9);
+
+        // Even at floor usdPerCredit with 0.85x method mult and 0.55x caller mult,
+        // fee_per_call_usd MUST stay >= effective_credits * floor_usd_per_credit!
+        let cool = MethodUsageStats {
+            cache_hit_rate: 1.0,
+            ..Default::default()
+        };
+        let quote = compute_fee_per_call(
+            "getSlot",
+            false,
+            DEFAULT_FLOOR_USD_PER_CREDIT,
+            &cool,
+            &whale,
+            &cfg,
+        );
+        assert!((quote.fee_per_call_usd - 2.0 * DEFAULT_FLOOR_USD_PER_CREDIT).abs() < 1e-12);
+    }
+
+    #[test]
+    fn uncapped_methods_scale_proportionally_by_actual_work() {
+        let cfg = DynamicPricingConfig::default();
+        let m = MethodUsageStats::default();
+        let c = CallerUsageStats::default();
+
+        // 1. getMultipleAccounts
+        let q1 = compute_fee_per_call_with_units("getMultipleAccounts", false, Some(1), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let q100 = compute_fee_per_call_with_units("getMultipleAccounts", false, Some(100), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let q500 = compute_fee_per_call_with_units("getMultipleAccounts", false, Some(500), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let q2500 = compute_fee_per_call_with_units("getMultipleAccounts", false, Some(2500), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        assert_eq!((q1.effective_credits, q100.effective_credits, q500.effective_credits, q2500.effective_credits), (2, 11, 51, 251));
+        assert_eq!(q500.usdc_micro_amount, 51 * 50);
+
+        // 2. getSignatureStatuses
+        let s256 = compute_fee_per_call_with_units("getSignatureStatuses", false, Some(256), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let s1000 = compute_fee_per_call_with_units("getSignatureStatuses", false, Some(1000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        assert_eq!((s256.effective_credits, s1000.effective_credits), (9, 33));
+
+        // 3. getSignaturesForAddress
+        let a1000 = compute_fee_per_call_with_units("getSignaturesForAddress", false, Some(1000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let a3500 = compute_fee_per_call_with_units("getSignaturesForAddress", false, Some(3500), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        assert_eq!((a1000.effective_credits, a3500.effective_credits), (3, 12));
+
+        // 4. getBlocks
+        let b500k = compute_fee_per_call_with_units("getBlocks", false, Some(500_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let b1200k = compute_fee_per_call_with_units("getBlocks", false, Some(1_200_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        assert_eq!((b500k.effective_credits, b1200k.effective_credits), (5, 15));
+
+        // 5. eth_getLogs
+        let e5k = compute_fee_per_call_with_units("eth_getLogs", false, Some(5_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        let e25k = compute_fee_per_call_with_units("eth_getLogs", false, Some(25_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
+        assert_eq!((e5k.effective_credits, e25k.effective_credits), (3, 15));
     }
 }

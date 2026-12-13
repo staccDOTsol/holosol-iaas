@@ -20,6 +20,246 @@ export const SOL_USD_REF = (1e9 * DEFAULT_FLOOR_USD_PER_CREDIT) / 35;
 /** Matches holo-gw default 100 NOFLOWERS = $1 session. */
 export const NOFLOWERS_WEI_PER_USD = 1e20;
 
+export const METHOD_MULT_MIN = 0.85;
+export const METHOD_MULT_MAX = 3.0;
+export const CALLER_TIER_MIN = 0.55;
+export const CALLER_TIER_MAX = 1.35;
+export const MAX_GET_MULTIPLE_ACCOUNTS_KEYS = 10_000;
+export const UPSTREAM_GMA_CHUNK_SIZE = 100;
+export const MAX_GET_SIGNATURE_STATUSES_SIGS = 10_000;
+export const UPSTREAM_SIG_STATUS_CHUNK_SIZE = 256;
+export const MAX_GET_SIGNATURES_FOR_ADDRESS_LIMIT = 10_000;
+export const UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE = 1_000;
+export const MAX_GET_BLOCKS_SPAN = 5_000_000;
+export const UPSTREAM_GET_BLOCKS_WINDOW = 500_000;
+export const MAX_ETH_GET_LOGS_SPAN = 500_000;
+export const UPSTREAM_ETH_GET_LOGS_CHUNK = 5_000;
+export const MAX_JSONRPC_BATCH_SIZE = 500;
+
+/**
+ * Proportional credit weight for uncapped `getMultipleAccounts` (up to 10,000 keys):
+ * `baseRead(1) + ceil(max(1, keyCount) / 10)`.
+ */
+export function getMultipleAccountsCredits(keyCount: number): number {
+  const n = Math.max(1, Math.trunc(Number.isFinite(keyCount) ? keyCount : 1));
+  return 1 + Math.ceil(n / 10);
+}
+
+/**
+ * Proportional credit weight for uncapped `getSignatureStatuses` (up to 10,000 sigs):
+ * `1 + ceil(max(1, sigCount) / 32)`.
+ */
+export function getSignatureStatusesCredits(sigCount: number): number {
+  const n = Math.max(1, Math.trunc(Number.isFinite(sigCount) ? sigCount : 1));
+  return 1 + Math.ceil(n / 32);
+}
+
+/**
+ * Proportional credit weight for uncapped `getSignaturesForAddress` (up to limit=10,000):
+ * `3 * ceil(max(1, limit) / 1000)` (3 cr per 1,000-sig page).
+ */
+export function getSignaturesForAddressCredits(limit: number): number {
+  const n = Math.max(1, Math.trunc(Number.isFinite(limit) ? limit : 1));
+  return 3 * Math.ceil(n / UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE);
+}
+
+/**
+ * Proportional credit weight for uncapped `getBlocks` (auto-split into <= 500,000-slot windows):
+ * `5 * ceil(max(1, slotSpan) / 500_000)`.
+ */
+export function getBlocksCredits(slotSpan: number): number {
+  const n = Math.max(1, Math.trunc(Number.isFinite(slotSpan) ? slotSpan : 1));
+  return 5 * Math.ceil(n / UPSTREAM_GET_BLOCKS_WINDOW);
+}
+
+/**
+ * Proportional credit weight for uncapped `eth_getLogs` (auto-split into <= 5,000-block chunks):
+ * `3 * ceil(max(1, blockSpan) / 5_000)`.
+ */
+export function ethGetLogsCredits(blockSpan: number): number {
+  const n = Math.max(1, Math.trunc(Number.isFinite(blockSpan) ? blockSpan : 1));
+  return 3 * Math.ceil(n / UPSTREAM_ETH_GET_LOGS_CHUNK);
+}
+
+export function effectiveMethodCredits(
+  method: string,
+  cacheHit = false,
+  workUnits?: number
+): { methodClass: MethodClass; credits: number } {
+  if (cacheHit) {
+    return { methodClass: "cache_hit", credits: METHOD_CREDIT_WEIGHTS.cache_hit };
+  }
+  if (typeof workUnits === "number" && Number.isFinite(workUnits)) {
+    switch (method) {
+      case "getMultipleAccounts":
+        return { methodClass: "standard_read", credits: getMultipleAccountsCredits(workUnits) };
+      case "getSignatureStatuses":
+        return { methodClass: "standard_read", credits: getSignatureStatusesCredits(workUnits) };
+      case "getSignaturesForAddress":
+        return { methodClass: "standard_read", credits: getSignaturesForAddressCredits(workUnits) };
+      case "getBlocks":
+        return { methodClass: "standard_read", credits: getBlocksCredits(workUnits) };
+      case "eth_getLogs":
+        return { methodClass: "standard_read", credits: ethGetLogsCredits(workUnits) };
+    }
+  }
+  return classifyMethodWeight(method, false);
+}
+
+export interface MethodUsageStats {
+  callsPerMin: number;
+  ewmaExecMs: number;
+  ewmaRespBytes: number;
+  cacheHitRate: number;
+  upstream429Rate: number;
+}
+
+export interface CallerUsageStats {
+  ewmaCreditsPerHr: number;
+  ewmaCallsPerMin: number;
+  ewmaCacheHitRate: number;
+}
+
+export interface CallFeeQuote {
+  method: string;
+  methodClass: MethodClass;
+  effectiveCredits: number;
+  liveUsdPerCredit: number;
+  methodUsageMult: number;
+  callerTierMult: number;
+  minPositiveMarginFloorUsd: number;
+  feePerCallUsd: number;
+  feePer1kCallsUsd: number;
+  usdcMicroAmount: number;
+  solLamportsAmount: number;
+  noflowersWeiAmount: string;
+}
+
+export const EMPTY_METHOD_USAGE: MethodUsageStats = {
+  callsPerMin: 0,
+  ewmaExecMs: 0,
+  ewmaRespBytes: 0,
+  cacheHitRate: 0,
+  upstream429Rate: 0,
+};
+
+export const EMPTY_CALLER_USAGE: CallerUsageStats = {
+  ewmaCreditsPerHr: 0,
+  ewmaCallsPerMin: 0,
+  ewmaCacheHitRate: 0,
+};
+
+export function isHeavyMethod(method: string): boolean {
+  return (
+    method === "getProgramAccounts" ||
+    method === "getProgramAccountsV2" ||
+    method === "getTokenAccountsByOwner" ||
+    method === "getTokenAccountsByDelegate" ||
+    method === "sendTransaction" ||
+    method === "sendBundle"
+  );
+}
+
+/**
+ * Real-time per-method usage & congestion multiplier in `[0.85, 3.0]`.
+ * Cool/high-cache methods discount down to `0.85x`; spiking latency, bytes, call rate,
+ * or upstream 429 rate surges smoothly up to `3.0x`.
+ */
+export function computeMethodUsageMult(stats: MethodUsageStats, heavyMethod: boolean): number {
+  const cacheRate = Number.isFinite(stats.cacheHitRate) ? clamp(stats.cacheHitRate, 0, 1) : 0;
+  const execMs = Number.isFinite(stats.ewmaExecMs) && stats.ewmaExecMs > 0 ? stats.ewmaExecMs : 0;
+  const respBytes =
+    Number.isFinite(stats.ewmaRespBytes) && stats.ewmaRespBytes > 0 ? stats.ewmaRespBytes : 0;
+  const cpm = Number.isFinite(stats.callsPerMin) && stats.callsPerMin > 0 ? stats.callsPerMin : 0;
+  const rate429 = Number.isFinite(stats.upstream429Rate) ? clamp(stats.upstream429Rate, 0, 1) : 0;
+
+  const cacheDiscount = 0.15 * cacheRate;
+  const latencySurge = 0.35 * clamp((execMs - 150) / 500, 0, 2.0);
+  const bytesSurge = 0.30 * clamp((respBytes - 32_768) / 262_144, 0, 2.0);
+  const cpmBase = heavyMethod ? 30 : 300;
+  const cpmSpan = heavyMethod ? 60 : 600;
+  const rateSurge = 0.25 * clamp((cpm - cpmBase) / cpmSpan, 0, 2.5);
+  const throttleSurge = 1.80 * rate429;
+
+  return Number(
+    clamp(
+      1.0 - cacheDiscount + latencySurge + bytesSurge + rateSurge + throttleSurge,
+      METHOD_MULT_MIN,
+      METHOD_MULT_MAX
+    ).toFixed(4)
+  );
+}
+
+/**
+ * Real-time caller volume tier multiplier in `[0.55, 1.35]`.
+ * Sustained paying agents step down smoothly `1.0x -> 0.55x`; uncached burst spikes pay live surge.
+ */
+export function computeCallerTierMult(stats: CallerUsageStats): number {
+  const creditsHr =
+    Number.isFinite(stats.ewmaCreditsPerHr) && stats.ewmaCreditsPerHr > 0
+      ? stats.ewmaCreditsPerHr
+      : 0;
+  const cpm =
+    Number.isFinite(stats.ewmaCallsPerMin) && stats.ewmaCallsPerMin > 0 ? stats.ewmaCallsPerMin : 0;
+  const cacheRate = Number.isFinite(stats.ewmaCacheHitRate)
+    ? clamp(stats.ewmaCacheHitRate, 0, 1)
+    : 0;
+
+  const denom = Math.log10(1 + 50_000 / 250);
+  const volFactor = clamp(Math.log10(1 + creditsHr / 250) / denom, 0, 1);
+  const baseTier = 1.0 - 0.45 * volFactor;
+
+  const uncachedBurst =
+    cpm > 120 && cacheRate < 0.25
+      ? clamp((cpm - 120) / 240, 0, 1) * (1 - cacheRate) * 0.35
+      : 0;
+
+  return Number(clamp(baseTier + uncachedBurst, CALLER_TIER_MIN, CALLER_TIER_MAX).toFixed(4));
+}
+
+/**
+ * Computes exact real-time fee-per-call in USD and rail units:
+ * `max(minPositiveMarginFloor, effectiveCredits * liveUsdPerCredit * methodUsageMult * callerTierMult)`
+ */
+export function computeFeePerCall(
+  method: string,
+  cacheHit: boolean,
+  liveUsdPerCredit: number,
+  methodStats: MethodUsageStats = EMPTY_METHOD_USAGE,
+  callerStats: CallerUsageStats = EMPTY_CALLER_USAGE,
+  cfg: DynamicPricingConfig = DEFAULT_PRICING_CONFIG,
+  keyCount?: number
+): CallFeeQuote {
+  const { methodClass, credits: effectiveCredits } = effectiveMethodCredits(
+    method,
+    cacheHit,
+    keyCount
+  );
+  const methodUsageMult = computeMethodUsageMult(methodStats, isHeavyMethod(method));
+  const callerTierMult = computeCallerTierMult(callerStats);
+  const minPositiveMarginFloorUsd = effectiveCredits * cfg.floorUsdPerCredit;
+  const rawFeeUsd = effectiveCredits * liveUsdPerCredit * methodUsageMult * callerTierMult;
+  const feePerCallUsd = Math.max(minPositiveMarginFloorUsd, rawFeeUsd);
+  const usdcMicroAmount = Math.max(1, Math.ceil(feePerCallUsd * 1_000_000));
+  const solLamportsAmount = Math.max(1, Math.ceil((feePerCallUsd / SOL_USD_REF) * 1e9));
+  const noflowersWeiAmount = BigInt(Math.max(1, Math.ceil(feePerCallUsd * NOFLOWERS_WEI_PER_USD))).toString();
+
+  return {
+    method,
+    methodClass,
+    effectiveCredits,
+    liveUsdPerCredit: Number(liveUsdPerCredit.toFixed(9)),
+    methodUsageMult,
+    callerTierMult,
+    minPositiveMarginFloorUsd: Number(minPositiveMarginFloorUsd.toFixed(9)),
+    feePerCallUsd: Number(feePerCallUsd.toFixed(9)),
+    feePer1kCallsUsd: Number((feePerCallUsd * 1000).toFixed(6)),
+    usdcMicroAmount,
+    solLamportsAmount,
+    noflowersWeiAmount,
+  };
+}
+
 export type MethodClass =
   | "cache_hit"
   | "standard_read"

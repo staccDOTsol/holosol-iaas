@@ -55,11 +55,13 @@ ADMIN_SECRET="${HOLO_ADMIN_SECRET:-$(openssl rand -hex 24)}"
 FEE_SEED="${HOLO_FEE_PAYER_SEED_HEX:-$(openssl rand -hex 32)}"
 TORO_KEY="${HOLO_TOROSOL_KEY:-hk_torosol_prod_137d4b0cae7c108944dd63cc}"
 
+PUBLIC_IP="${HOLO_PUBLIC_IP:-$(curl -4 -fsS --max-time 5 https://ifconfig.me || hostname -I | awk '{print $1}')}"
+
 cat > /etc/holosol/gw.env <<EOF
-HOLO_GW_BIND=127.0.0.1:8080
+HOLO_GW_BIND=0.0.0.0:8899
 HOLO_PUBLIC_URL=https://rpc.holosol.xyz
-HOLO_LEAF_URLS=http://127.0.0.1:8899
-HOLO_LEAF_WS_URLS=ws://127.0.0.1:8900
+HOLO_LEAF_URLS=http://127.0.0.1:18899
+HOLO_LEAF_WS_URLS=ws://127.0.0.1:18900
 HOLO_INDEXER_URL=http://127.0.0.1:8891
 HOLO_MAX_SLOT_LAG=8
 HOLO_PAY_TO_USDC=EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv
@@ -82,7 +84,7 @@ Type=simple
 LimitNOFILE=1000000
 Environment=HOLO_INDEXER_BIND=127.0.0.1:8891
 Environment=HOLO_INDEXER_DATA_DIR=/mnt/ledger/indexer-db
-Environment=HOLO_LIVE_FEEDER_WS=ws://127.0.0.1:8900
+Environment=HOLO_LIVE_FEEDER_WS=ws://127.0.0.1:18900
 ExecStart=/mnt/holosol/bin/holo-indexer
 Restart=always
 RestartSec=3
@@ -110,9 +112,29 @@ EOF
 
 cat > /etc/caddy/Caddyfile <<'EOF'
 rpc.holosol.xyz {
-  reverse_proxy 127.0.0.1:8080
+  reverse_proxy 127.0.0.1:8899
+}
+
+:8900 {
+  rewrite * /ws
+  reverse_proxy 127.0.0.1:8899
+}
+
+:8545 {
+  rewrite * /evm/ethereum
+  reverse_proxy 127.0.0.1:8899
 }
 EOF
+
+if command -v ufw >/dev/null 2>&1; then
+  ufw allow 80/tcp || true
+  ufw allow 443/tcp || true
+  ufw allow 8899/tcp || true
+  ufw allow 8900/tcp || true
+  ufw allow 8545/tcp || true
+  ufw allow 8000:8030/tcp || true
+  ufw allow 8000:8030/udp || true
+fi
 
 systemctl daemon-reload
 systemctl enable --now holo-indexer holo-gw caddy
@@ -125,8 +147,8 @@ cp target/release/agave-validator target/release/solana-keygen /mnt/holosol/bin/
 
 /mnt/holosol/bin/solana-keygen new --no-bip39-passphrase --silent --outfile /etc/holosol/identity.json
 
-# Turbo non-voting hot leaf: separate NVMe for ledger vs accounts, NO E8 startup archive drag, full RAM speed!
-cat > /etc/systemd/system/holo-agave.service <<'EOF'
+# Turbo non-voting hot leaf: binds locally on 127.0.0.1:18899/18900 and advertises PUBLIC_IP:8899 (holo-gw x402) in gossip ContactInfo
+cat > /etc/systemd/system/holo-agave.service <<EOF
 [Unit]
 Description=Holosol Turbo Non-Voting Mainnet Leaf (DE-Frankfurt 7975WX)
 After=network-online.target
@@ -146,9 +168,9 @@ ExecStart=/mnt/holosol/bin/agave-validator \
   --gossip-low-bandwidth \
   --full-rpc-api \
   --enable-rpc-transaction-history \
-  --private-rpc \
   --rpc-bind-address 127.0.0.1 \
-  --rpc-port 8899 \
+  --rpc-port 18899 \
+  --public-rpc-address ${PUBLIC_IP}:8899 \
   --dynamic-port-range 8000-8030 \
   --limit-ledger-size 50000000 \
   --wal-recovery-mode skip_any_corrupted_record \
