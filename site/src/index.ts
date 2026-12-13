@@ -100,6 +100,7 @@ export interface Env extends GatewayEnv {
   BARE_METAL_RPC_ORIGIN?: string;
   FLEET_NODES?: string | FleetNodeConfig[];
   CHERRY_CREDIT_EUR?: string;
+  CHERRY_API_TOKEN?: string;
 }
 
 const EUR_TO_USD = 1.08;
@@ -113,6 +114,113 @@ const FTL_FLY_PERF_8X_USD_MO = 247;
 const FTL_HELIUS_BIZ_STREAM_USD_MO = 499;
 const FTL_EGRESS_USD_PER_GB = 0.08;
 const DEFAULT_CHERRY_CREDIT_EUR = 220.47;
+const CHERRY_CREDIT_KV_KEY = "cherry:credit:v1";
+const CHERRY_CREDIT_CACHE_TTL_MS = 60_000;
+const CHERRY_API_SYNC_TTL_MS = 5 * 60_000;
+
+interface CherryCreditRecord {
+  creditEur: number;
+  updatedAtMs: number;
+  source: "cherry-api" | "kv-sync" | "env-default";
+}
+
+let cherryCreditCache: { fetchedAtMs: number; record: CherryCreditRecord } | null = null;
+
+async function resolveLiveCherryCredit(
+  env: Env,
+  hourlyBurnEur: number,
+  nowMs: number,
+  forceRefresh = false
+): Promise<{ creditEur: number; updatedAt: string; source: CherryCreditRecord["source"] }> {
+  const applyDecay = (rec: CherryCreditRecord) => {
+    const elapsedHrs = Math.max(0, (nowMs - rec.updatedAtMs) / 3_600_000);
+    // Bound decay to <= 30d so a stale record never produces NaN/negative
+    const decayed = Math.max(0, rec.creditEur - Math.min(elapsedHrs, 720) * Math.max(0, hourlyBurnEur));
+    return {
+      creditEur: Number(decayed.toFixed(2)),
+      updatedAt: new Date(rec.updatedAtMs).toISOString(),
+      source: rec.source,
+    };
+  };
+
+  if (!forceRefresh && cherryCreditCache && nowMs - cherryCreditCache.fetchedAtMs < CHERRY_CREDIT_CACHE_TTL_MS) {
+    return applyDecay(cherryCreditCache.record);
+  }
+
+  let bestRec: CherryCreditRecord | null = null;
+
+  // 1. Optional live read-only Cherry API sync (when CHERRY_API_TOKEN secret is configured)
+  const cherryToken = env.CHERRY_API_TOKEN?.trim();
+  const shouldPollApi =
+    Boolean(cherryToken) &&
+    (forceRefresh ||
+      !cherryCreditCache ||
+      cherryCreditCache.record.source !== "cherry-api" ||
+      nowMs - cherryCreditCache.record.updatedAtMs >= CHERRY_API_SYNC_TTL_MS);
+  if (cherryToken && shouldPollApi) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 2000);
+    try {
+      const resp = await fetch("https://api.cherryservers.com/v1/teams", {
+        signal: ac.signal,
+        headers: { Authorization: `Bearer ${cherryToken}`, Accept: "application/json" },
+      });
+      if (resp.ok) {
+        const teams = (await resp.json()) as Array<{
+          credit?: { account?: { remaining?: number; usage?: number } };
+        }>;
+        const first = Array.isArray(teams) ? teams[0] : null;
+        const rawRem = Number(first?.credit?.account?.remaining);
+        if (Number.isFinite(rawRem) && rawRem >= 0) {
+          bestRec = { creditEur: Number(rawRem.toFixed(2)), updatedAtMs: nowMs, source: "cherry-api" };
+          if (env.HOLOSOL_TELEMETRY_KV) {
+            await env.HOLOSOL_TELEMETRY_KV.put(CHERRY_CREDIT_KV_KEY, JSON.stringify(bestRec), {
+              expirationTtl: 30 * 24 * 3600,
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly to KV or env default; never leak token
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  // 2. Dynamic KV-backed credit record (updated via authenticated /api/internal/cherry-credit or wrangler kv)
+  if (!bestRec && env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(CHERRY_CREDIT_KV_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<CherryCreditRecord>;
+        const cVal = Number(parsed?.creditEur);
+        const uMs = Number(parsed?.updatedAtMs);
+        if (Number.isFinite(cVal) && cVal >= 0 && Number.isFinite(uMs) && uMs > 0) {
+          const src =
+            parsed.source === "cherry-api" || parsed.source === "kv-sync"
+              ? parsed.source
+              : "kv-sync";
+          bestRec = { creditEur: Number(cVal.toFixed(2)), updatedAtMs: uMs, source: src };
+        }
+      }
+    } catch {
+      // ignore malformed KV
+    }
+  }
+
+  // 3. Fallback to explicit env.CHERRY_CREDIT_EUR or baseline constant
+  if (!bestRec) {
+    const envVal = Number(env.CHERRY_CREDIT_EUR);
+    bestRec = {
+      creditEur: Number.isFinite(envVal) && envVal >= 0 ? envVal : DEFAULT_CHERRY_CREDIT_EUR,
+      updatedAtMs: nowMs,
+      source: "env-default",
+    };
+  }
+
+  cherryCreditCache = { fetchedAtMs: nowMs, record: bestRec };
+  return applyDecay(bestRec);
+}
 
 interface FtlProofSnapshot {
   live: boolean;
@@ -599,6 +707,8 @@ interface FleetStatsPayload {
     liveBurnUsdPerHr: number;
     cherryBurnEurPerHr: number;
     cherryCreditEur: number;
+    cherryCreditSource: "cherry-api" | "kv-sync" | "env-default";
+    cherryCreditUpdatedAt: string;
     cherryRunwayDays: number | null;
     pmfCoveragePct: number;
     conv402ToPaidPct: number;
@@ -719,14 +829,11 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
   const configs = parseFleetNodes(env);
   const nowUnix = Math.floor(nowMs / 1000);
-  const cherryCreditEur = Number.isFinite(Number(env.CHERRY_CREDIT_EUR))
-    ? Number(env.CHERRY_CREDIT_EUR)
-    : DEFAULT_CHERRY_CREDIT_EUR;
-
   const activeConfigs = configs.filter((c) => c.mode === "active");
   const standbyConfigs = configs.filter((c) => c.mode !== "active");
+  const expectedCherryBurnEurPerHr = activeConfigs.reduce((acc, c) => acc + c.hourlyBurnEur, 0);
 
-  const [edgeHealth, treasuryOnchain, ftlRaw, activeProbes] = await Promise.all([
+  const [edgeHealth, treasuryOnchain, ftlRaw, activeProbes, cherryCreditState] = await Promise.all([
     probeHeliusEdgeHealth(env, runtime, nowMs),
     probeTreasuryOnchainSettlements(env, runtime, nowMs),
     fetchFtlLiveStatus(nowMs),
@@ -740,8 +847,10 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
         return { cfg, healthRes, metricsRes };
       })
     ),
+    resolveLiveCherryCredit(env, expectedCherryBurnEurPerHr, nowMs, !allowCache),
     hydrateTelemetryFromKv(env, runtime, nowMs),
   ]);
+  const cherryCreditEur = cherryCreditState.creditEur;
 
   let totalHttpRequests = runtime.metrics.httpRequests;
   let totalWsConnections = 0;
@@ -1270,6 +1379,8 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       liveBurnUsdPerHr: Number(liveBurnUsdPerHr.toFixed(6)),
       cherryBurnEurPerHr: Number(cherryBurnEurPerHr.toFixed(4)),
       cherryCreditEur: Number(cherryCreditEur.toFixed(2)),
+      cherryCreditSource: cherryCreditState.source,
+      cherryCreditUpdatedAt: cherryCreditState.updatedAt,
       cherryRunwayDays,
       pmfCoveragePct: extCoveragePct,
       conv402ToPaidPct: unifiedExtConvPct,
@@ -3020,6 +3131,48 @@ async function routeRequest(
         "x-holosol-top-ev": wares.topEvHeader,
       },
     });
+  }
+
+  if (url.pathname === "/api/internal/cherry-credit") {
+    if (request.method !== "POST") {
+      return Response.json(
+        { error: "Method Not Allowed", allow: "POST, OPTIONS" },
+        { status: 405, headers: { "access-control-allow-origin": "*", allow: "POST, OPTIONS" } }
+      );
+    }
+    const authHdr = request.headers.get("authorization") ?? "";
+    const bearer = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+    const apiKey = request.headers.get("x-api-key")?.trim() || request.headers.get("x-holosol-fleet-token")?.trim() || bearer;
+    const validFleet = Boolean(env.HOLOSOL_FLEET_TOKEN?.trim() && apiKey === env.HOLOSOL_FLEET_TOKEN.trim());
+    const validInternal = Boolean(env.INTERNAL_API_KEY?.trim() && apiKey === env.INTERNAL_API_KEY.trim());
+    if (!validFleet && !validInternal) {
+      return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "access-control-allow-origin": "*" } });
+    }
+    const body = (await request.json().catch(() => ({}))) as { creditEur?: number; source?: string; updatedAtMs?: number };
+    const creditEur = Number(body.creditEur);
+    if (!Number.isFinite(creditEur) || creditEur < 0 || creditEur > 1_000_000) {
+      return Response.json({ error: "Invalid creditEur" }, { status: 400, headers: { "access-control-allow-origin": "*" } });
+    }
+    const nowMs = Date.now();
+    const rec: CherryCreditRecord = {
+      creditEur: Number(creditEur.toFixed(2)),
+      updatedAtMs: Number.isFinite(Number(body.updatedAtMs)) && Number(body.updatedAtMs) > 0 ? Number(body.updatedAtMs) : nowMs,
+      source: body.source === "cherry-api" ? "cherry-api" : "kv-sync",
+    };
+    cherryCreditCache = { fetchedAtMs: nowMs, record: rec };
+    lastFleetSample = null;
+    if (env.HOLOSOL_TELEMETRY_KV) {
+      await env.HOLOSOL_TELEMETRY_KV.put(CHERRY_CREDIT_KV_KEY, JSON.stringify(rec), {
+        expirationTtl: 30 * 24 * 3600,
+      });
+    }
+    const configs = parseFleetNodes(env);
+    const activeBurnEur = configs.filter((c) => c.mode === "active").reduce((a, c) => a + c.hourlyBurnEur, 0);
+    const runwayDays = activeBurnEur > 0 ? Number((rec.creditEur / (activeBurnEur * 24)).toFixed(1)) : null;
+    return Response.json(
+      { ok: true, creditEur: rec.creditEur, source: rec.source, updatedAt: new Date(rec.updatedAtMs).toISOString(), runwayDays },
+      { status: 200, headers: { "access-control-allow-origin": "*" } }
+    );
   }
 
   if (url.pathname === "/api/x402/bridge/preview") {

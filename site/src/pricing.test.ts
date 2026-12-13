@@ -3381,4 +3381,69 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
   });
+
+  test("#770 dynamic KV-backed Cherry credit sync (/api/internal/cherry-credit) with auth gate and elapsed hourly burn decay", async () => {
+    const kvStore = new Map<string, string>();
+    const kv = {
+      async get(k: string) { return kvStore.get(k) ?? null; },
+      async put(k: string, v: string) { kvStore.set(k, v); },
+    };
+    const envWithKv = {
+      ...TEST_ENV,
+      HOLOSOL_FLEET_TOKEN: "fleet_tok_770",
+      HOLOSOL_TELEMETRY_KV: kv,
+    };
+
+    // Unauthenticated POST rejected with 401
+    const rUnauth = await worker.fetch(
+      new Request("https://holosol.xyz/api/internal/cherry-credit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ creditEur: 358.47 }),
+      }),
+      envWithKv
+    );
+    expect(rUnauth.status).toBe(401);
+
+    // Authenticated POST updates KV + cache immediately (358.47 EUR -> 25.2d runway at 0.5916 EUR/hr)
+    const rOk = await worker.fetch(
+      new Request("https://holosol.xyz/api/internal/cherry-credit", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer fleet_tok_770" },
+        body: JSON.stringify({ creditEur: 358.47, source: "kv-sync" }),
+      }),
+      envWithKv
+    );
+    expect(rOk.status).toBe(200);
+    const jOk = (await rOk.json()) as { ok: boolean; creditEur: number; source: string; runwayDays: number };
+    expect(jOk.ok).toBe(true);
+    expect(jOk.creditEur).toBe(358.47);
+    expect(jOk.source).toBe("kv-sync");
+    expect(jOk.runwayDays).toBe(25.2);
+    expect(kvStore.has("cherry:credit:v1")).toBe(true);
+
+    // GET /api/fleet-stats?fresh=1 reflects live KV credit & elapsed burn decay
+    const tenHrsAgo = Date.now() - 10 * 3_600_000;
+    kvStore.set("cherry:credit:v1", JSON.stringify({ creditEur: 358.47, updatedAtMs: tenHrsAgo, source: "cherry-api" }));
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ status: "ok", slot: 481090000 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      const rFs = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats?fresh=1"), envWithKv);
+      expect(rFs.status).toBe(200);
+      const jFs = (await rFs.json()) as {
+        pmf: { cherryCreditEur: number; cherryCreditSource: string; cherryRunwayDays: number };
+      };
+      // 358.47 - 10h * 0.5916 = ~352.55 EUR
+      expect(jFs.pmf.cherryCreditEur).toBeGreaterThan(352.0);
+      expect(jFs.pmf.cherryCreditEur).toBeLessThan(353.0);
+      expect(jFs.pmf.cherryCreditSource).toBe("cherry-api");
+      expect(jFs.pmf.cherryRunwayDays).toBeGreaterThan(24.5);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
