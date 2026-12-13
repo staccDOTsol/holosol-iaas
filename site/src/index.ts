@@ -2026,7 +2026,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
 
   <section class="arena-deck sec-arena" id="arena-deck">
     <div class="arena-top">
-      <span class="hi">ARENA · ${ssrArenaLive} LIVE · ${ssrArenaGames} GAMES · ${ssrArenaPlayable} PLAYABLE</span>
+      <span class="hi" id="ar-hdr">ARENA · ${ssrArenaLive} LIVE · ${ssrArenaGames} GAMES · ${ssrArenaPlayable} PLAYABLE</span>
       <div class="arena-controls">
         <button class="c-pill active" type="button" data-cap="1000">$1k</button>
         <button class="c-pill" type="button" data-cap="10000">$10k</button>
@@ -2264,10 +2264,14 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       var a = await r.json();
       arenaData = a;
       arenaLoaded = true;
-      setTxt("ar-live", String(a.productsLive || 0) + "/" + String(a.productsChecked || 10));
-      setTxt("ar-playable", String(a.playableGamesCount || 0));
-      setTxt("ar-total", String(a.totalVerifiableGames || 0));
-      setTxt("hero-arena-pill", String(a.productsLive || 0) + "/" + String(a.productsChecked || 10) + " ARENA · " + String(a.totalVerifiableGames || 0) + " GAMES · " + String(a.playableGamesCount || 0) + " PLAYABLE");
+      var liveTag = String(a.productsLive || 0) + "/" + String(a.productsChecked || 10);
+      var totalG = String(a.totalVerifiableGames || 0);
+      var playG = String(a.playableGamesCount || 0);
+      setTxt("ar-live", liveTag);
+      setTxt("ar-playable", playG);
+      setTxt("ar-total", totalG);
+      setTxt("ar-hdr", "ARENA · " + liveTag + " LIVE · " + totalG + " GAMES · " + playG + " PLAYABLE");
+      setTxt("hero-arena-pill", liveTag + " ARENA · " + totalG + " GAMES · " + playG + " PLAYABLE");
       var top = (a.playableGames || [])[0];
       if (top) {
         var evTxt = top.netAprPct != null ? Number(top.netAprPct).toFixed(1) + "% APR" : (top.expectedValueBps != null ? "+" + top.expectedValueBps + " bps" : "LIVE");
@@ -2300,24 +2304,22 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
   }
   async function runBridgeQuoteInstant(){
     var box = document.getElementById("hero-instant-out");
-    if (box) { box.classList.add("open"); box.textContent = "BRIDGE QUOTE · 1 SOL -> Base ETH · querying Relay + deBridge DLN..."; }
+    if (box) { box.classList.add("open"); box.textContent = "BRIDGE PREVIEW · 1 SOL -> Base ETH · querying Relay + deBridge DLN..."; }
     try {
       var t0 = performance.now();
-      var r = await fetch("/api/x402/bridge/quote", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" })
-      });
+      var r = await fetch("/api/x402/bridge/preview?fromChain=solana&toChain=base&fromToken=SOL&toToken=ETH&amount=1000000000", { cache: "no-store" });
       var ms = Math.round(performance.now() - t0);
       var j = await r.json();
       if (r.status === 200 && j.bestRoute) {
         var b = j.bestRoute;
-        var outEth = b.estimatedOutHuman || b.estimatedOutAtomic || "-";
-        var msg = "BRIDGE LIVE (" + ms + "ms) · 1 SOL -> Base ETH · Winner: " + String(j.winner || b.provider) + " · Out: " + outEth + " · Fee: " + Number(b.feeBps || 0).toFixed(1) + " bps · ETA: " + (b.etaSec || "fast") + "s · broadcast:false (unsigned only)";
+        var outEth = b.estimatedOut ? (Number(b.estimatedOut) / 1e18).toFixed(5) + " ETH" : "-";
+        var usdTag = b.estimatedOutUsd != null ? " ($" + Number(b.estimatedOutUsd).toFixed(2) + ")" : "";
+        var feeTag = b.feeBps != null ? Number(b.feeBps).toFixed(1) + " bps" : (b.totalFeeUsd != null ? "$" + Number(b.totalFeeUsd).toFixed(2) : "live");
+        var msg = "BRIDGE LIVE (" + ms + "ms) · 1 SOL -> Base " + outEth + usdTag + " · Winner: " + String(j.winner || b.provider) + " · Fee: " + feeTag + " · ETA: " + (b.etaSec || "fast") + "s · Preview only (POST /api/x402/bridge/quote for unsigned tx)";
         if (box) box.textContent = msg;
-        pushTape("stacc", "req", "BRIDGE 200", String(j.winner || "dln") + " · " + ms + "ms");
+        pushTape("stacc", "req", "BRIDGE 200", String(j.winner || "dln") + " · " + outEth + " · " + ms + "ms");
       } else {
-        if (box) box.textContent = "BRIDGE HTTP " + r.status + " (" + ms + "ms) · $0.0005 x402 v2 after 3 free quotes/10m · POST https://holosol.xyz/api/x402/bridge/quote";
+        if (box) box.textContent = "BRIDGE PREVIEW HTTP " + r.status + " (" + ms + "ms) · " + String(j.error || "Upstream quote unavailable");
       }
     } catch (e) {
       if (box) box.textContent = "Bridge quote network error";
@@ -3020,6 +3022,53 @@ async function routeRequest(
     });
   }
 
+  if (url.pathname === "/api/x402/bridge/preview") {
+    if (request.method === "GET" || request.method === "HEAD") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+      const fromChain = url.searchParams.get("fromChain") ?? "solana";
+      const toChain = url.searchParams.get("toChain") ?? "base";
+      const fromToken = url.searchParams.get("fromToken") ?? (fromChain === "solana" ? "SOL" : "ETH");
+      const toToken = url.searchParams.get("toToken") ?? (toChain === "solana" ? "SOL" : "ETH");
+      const amount = url.searchParams.get("amount") ?? "1000000000";
+      const res = await computeCrossChainBridgeQuote(
+        { fromChain, toChain, fromToken, toToken, amount },
+        fetch,
+        { relayApiKey: env.RELAY_API_KEY }
+      );
+      if (!res.ok) {
+        return new Response(
+          request.method === "HEAD" ? null : JSON.stringify({ ok: false, preview: true, error: res.error }),
+          {
+            status: res.status,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "access-control-allow-origin": "*",
+              "cache-control": "no-store",
+            },
+          }
+        );
+      }
+      const stripTx = (rt: (typeof res.quote.routes)[number]) => ({ ...rt, unsignedTx: null });
+      const previewPayload = {
+        ok: true,
+        preview: true,
+        ...res.quote,
+        bestRoute: res.quote.bestRoute ? stripTx(res.quote.bestRoute) : null,
+        routes: res.quote.routes.map(stripTx),
+        agentEndpoint: "POST https://holosol.xyz/api/x402/bridge/quote",
+        note: "Free read-only rate preview (unsigned tx/calldata omitted). Use POST /api/x402/bridge/quote for unsigned tx/calldata.",
+      };
+      return new Response(request.method === "HEAD" ? null : JSON.stringify(previewPayload, null, 2), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "public, max-age=15",
+        },
+      });
+    }
+  }
+
   if (url.pathname === "/api/x402/bridge/quote") {
     if (request.method === "POST") {
       return handleBridgeQuotePost(
@@ -3131,6 +3180,7 @@ async function routeRequest(
       url.pathname === "/api/stream-info" ||
       url.pathname === "/api/x402/arena" ||
       url.pathname === "/api/x402/arena/preview" ||
+      url.pathname === "/api/x402/bridge/preview" ||
       url.pathname === "/api/x402/wares.json" ||
       url.pathname === "/api/x402/t22" ||
       url.pathname.startsWith("/api/x402/t22/") ||

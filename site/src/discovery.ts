@@ -742,6 +742,13 @@ export function buildOpenApiSpec() {
           },
         },
       },
+      "/api/x402/bridge/preview": {
+        get: {
+          summary: "Fetch Free Cross-Chain Bridge Rate Preview",
+          security: [],
+          responses: { "200": { description: "Read-only bridge rate/fee/ETA preview JSON (no unsigned tx)" } },
+        },
+      },
       "/api/x402/bridge/quote": {
         get: { summary: "Fetch Cross-Chain Bridge Quote Endpoint Metadata", security: [], responses: { "200": { description: "Supported chains and schema JSON" } } },
         post: {

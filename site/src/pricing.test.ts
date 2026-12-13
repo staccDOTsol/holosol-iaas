@@ -3035,6 +3035,21 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(r4.status).toBe(402);
 
+      // 2b. #758 Read-only GET /api/x402/bridge/preview ALWAYS returns HTTP 200 (even with Force-402) and strips unsignedTx
+      const rPrev = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/bridge/preview?fromChain=solana&toChain=base&fromToken=SOL&toToken=ETH&amount=1000000000", {
+          method: "GET",
+          headers: { "x-holosol-force-402": "1", "cf-connecting-ip": bridgeIp },
+        }),
+        TEST_ENV
+      );
+      expect(rPrev.status).toBe(200);
+      const jPrev = (await rPrev.json()) as { ok: boolean; preview: boolean; winner: string; bestRoute: { unsignedTx: unknown } };
+      expect(jPrev.ok).toBe(true);
+      expect(jPrev.preview).toBe(true);
+      expect(jPrev.winner).toBe("relay");
+      expect(jPrev.bestRoute.unsignedTx).toBeNull();
+
       // 3. MCP tool holosol_bridge_quote works cleanly
       const rMcp = await worker.fetch(
         new Request("https://holosol.xyz/mcp", {
