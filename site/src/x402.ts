@@ -2725,6 +2725,15 @@ details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
 .wm-l{display:flex;align-items:center;gap:8px}
 .wm-ico{width:20px;height:20px;border-radius:5px;object-fit:contain;background:#132238;display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:var(--g)}
 .wm-ft{margin-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:10.5px;color:var(--m)}
+@keyframes ssePulse{0%{box-shadow:0 0 0 0 rgba(69,245,156,.65);border-color:#45f59c}100%{box-shadow:0 0 0 8px rgba(69,245,156,0)}}
+@keyframes chipIn{0%{opacity:0;transform:translateX(-8px) scale(.95);border-color:#45f59c}100%{opacity:1;transform:translateX(0) scale(1)}}
+.flash{animation:ssePulse 420ms ease-out}
+.tape{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;font-size:11px}
+.tape:empty{display:none}
+.chip{background:#0b1929;border:1px solid #1e3b5c;color:#c7e5ff;padding:3px 8px;border-radius:99px;text-decoration:none;font-weight:700}
+.chip.new{animation:chipIn 500ms cubic-bezier(.22,1,.36,1);border-color:#45f59c;color:#c2ffe1}
+.btn,.btn2{transition:transform 80ms ease,box-shadow 180ms ease}
+.btn:active,.btn2:active{transform:scale(.96)}
 </style>
 </head>
 <body>
@@ -2740,6 +2749,7 @@ details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
     <a class="pill" href="/pulse">PULSE LIVE -&gt;</a>
     <button class="mini" id="share-btn" type="button">SHARE FLEX</button>
   </div>
+  <div class="tape" id="claim-play-tape"></div>
   <div class="card">
     <div class="k">1-Tap Browser Wallet Connect + Sign + Auto-Claim (Solana or Base)</div>
     <div class="row" style="margin-top:10px">
@@ -2772,7 +2782,7 @@ details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
 </div>
 <script>
 function cp(t,b){if(navigator.clipboard)navigator.clipboard.writeText(t);b.textContent='COPIED';setTimeout(function(){b.textContent='COPY'},1200);}
-function beacon(kind,txSig){fetch('/pulse/api/ingest',{method:'POST',keepalive:true,headers:{'content-type':'application/json'},body:JSON.stringify({origin:'https://holosol.xyz',kind:kind,txSig:txSig||'',source:'outside'})}).catch(function(){});}
+function beacon(kind,txSig){var src=(typeof navigator!=='undefined'&&navigator.webdriver)?'house':'outside';fetch('/pulse/api/ingest',{method:'POST',keepalive:true,headers:{'content-type':'application/json'},body:JSON.stringify({origin:'https://holosol.xyz',kind:kind,txSig:txSig||'',source:src})}).catch(function(){});}
 document.getElementById('share-btn').onclick=function(){
   var txt='Just unlocked 14-chain sovereign SuperRPC on https://holosol.xyz ($${pricing.effectiveCostPer1k.toFixed(2)}/1k, 0 signup, live pulse: https://holosol.xyz/pulse)';
   if(navigator.clipboard)navigator.clipboard.writeText(txt);
@@ -2936,11 +2946,40 @@ document.getElementById('go').onclick=async function(){
     o.textContent=JSON.stringify(j,null,2);
   }catch(e){o.textContent='Error: '+e.message;}
 };
+var cSlot=${runtime.liveFeedback.slot || 0},cRaf=0,cPlays=[],cEs=null,cClosed=false;
+function rollClaimSlot(target){
+  var el=document.getElementById('sync-slot');if(!el||!target||target<=0)return;
+  if(!cSlot||cSlot===target){cSlot=target;el.textContent='SLOT #'+Math.round(target).toLocaleString();return;}
+  if(cRaf)cancelAnimationFrame(cRaf);
+  var s0=cSlot,t0=performance.now();
+  function st(now){var p=Math.min(1,(now-t0)/260),e=1-Math.pow(1-p,3);el.textContent='SLOT #'+Math.round(s0+(target-s0)*e).toLocaleString();if(p<1)cRaf=requestAnimationFrame(st);else{cSlot=target;el.classList.remove('flash');void el.offsetWidth;el.classList.add('flash');}}
+  cRaf=requestAnimationFrame(st);
+}
+function paintClaimTape(flashFirst){
+  var el=document.getElementById('claim-play-tape');if(!el)return;
+  el.innerHTML=cPlays.slice(0,4).map(function(ev,i){
+    var who=escHtml(ev.player||ev.source||'FLEET'),act=escHtml([ev.game,ev.action||ev.kind].filter(Boolean).join(' · '));
+    return '<a class="chip'+(flashFirst&&i===0?' new':'')+'" href="'+(ev.txSig?'https://solscan.io/tx/'+encodeURIComponent(ev.txSig):'/pulse')+'" target="_blank" rel="noopener">'+who+(act?' · '+act:'')+'</a>';
+  }).join('');
+}
 fetch('/pulse/api/loop').then(function(r){return r.ok?r.json():null;}).then(function(l){
   if(!l)return;
-  if(l.slot)document.getElementById('sync-slot').textContent='SLOT #'+Number(l.slot).toLocaleString();
+  if(l.slot)rollClaimSlot(Number(l.slot));
   if(l.originsCount)document.getElementById('sync-3w').textContent='3-WAY SYNC: '+(l.originsLive||l.originsCount)+'/'+l.originsCount;
+  if(Array.isArray(l.recentPlays)&&l.recentPlays.length){cPlays=l.recentPlays.slice(0,4);paintClaimTape(false);}
 }).catch(function(){});
+(function startClaimSse(){
+  if(cClosed||typeof EventSource==='undefined')return;
+  try{
+    cEs=new EventSource('/pulse/sse');
+    cEs.addEventListener('tick',function(ev){try{var t=JSON.parse(ev.data);window.__holosolSseTicks=(window.__holosolSseTicks||0)+1;if(t.slot)rollClaimSlot(Number(t.slot));if(t.syncCount)document.getElementById('sync-3w').textContent='3-WAY SYNC: '+t.syncCount+'/'+t.syncCount;}catch(_){}});
+    var onP=function(ev){try{var p=JSON.parse(ev.data);if(p&&p.event&&typeof p.event==='object')p=p.event;if(p&&p.play&&typeof p.play==='object')p=p.play;if(p){cPlays.unshift(p);cPlays=cPlays.slice(0,4);paintClaimTape(true);}}catch(_){}};
+    cEs.addEventListener('play',onP);cEs.addEventListener('loop',onP);
+    cEs.onerror=function(){try{cEs.close();}catch(_){}if(!cClosed)setTimeout(startClaimSse,2500);};
+  }catch(_){}
+})();
+window.addEventListener('beforeunload',function(){cClosed=true;if(cEs){try{cEs.close();}catch(_){}}});
+window.addEventListener('pagehide',function(){cClosed=true;if(cEs){try{cEs.close();}catch(_){}}});
 </script>
 </body>
 </html>`;

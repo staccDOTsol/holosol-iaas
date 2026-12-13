@@ -2156,13 +2156,20 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .wm-foot { margin-top:10px; display:flex; justify-content:space-between; align-items:center; font-size:10.5px; color:var(--mut); }
   .btn-w-badge { display:none; background:#091f19; color:var(--acc); border:1px solid #265f4b; border-radius:7px; padding:6px 9px; font:800 11px inherit; cursor:pointer; white-space:nowrap; }
   .btn-w-badge.on { display:inline-flex; align-items:center; gap:5px; }
+  @keyframes ssePulse { 0% { box-shadow:0 0 0 0 rgba(70,247,168,0.65); border-color:#46f7a8; } 100% { box-shadow:0 0 0 8px rgba(70,247,168,0); } }
+  @keyframes chipSlideIn { 0% { opacity:0; transform:translateX(-10px) scale(0.95); border-color:#52ffa8; box-shadow:0 0 12px rgba(82,255,168,0.55); } 60% { opacity:1; transform:translateX(0) scale(1.02); border-color:#38bdf8; } 100% { opacity:1; transform:translateX(0) scale(1); } }
+  .flash-tick { animation:ssePulse 420ms ease-out; }
+  .chip-new { animation:chipSlideIn 550ms cubic-bezier(0.22,1,0.36,1); border-color:#46f7a8 !important; color:#b8ffdf !important; }
+  .btn-wallet { transition:transform 80ms ease, box-shadow 180ms ease; }
+  .btn-wallet:active { transform:scale(0.96); }
+  .btn-dopamine { box-shadow:0 0 18px rgba(70,247,168,0.72) !important; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="top-bar">
     <div class="brand-left">
-      <span class="live-tag"><span id="fl-dot" class="dot"></span><span id="live-status">LIVE · 2s TELEMETRY</span></span>
+      <span class="live-tag"><span id="fl-dot" class="dot"></span><span id="live-status">LIVE SSE · 500ms</span></span>
       <b style="font-size:15px;">holosol.xyz</b>
       <span class="mut" id="tip-badge">TIP #${pmf.maxSlot.toLocaleString()}</span>
       <span class="pill">15 RAILS · 14 CHAINS</span>
@@ -3048,6 +3055,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   }
 
   function runWalletUnlock(forceModal){
+    var wBtn = document.getElementById("wallet-unlock-btn");
+    if (wBtn) { wBtn.classList.add("btn-dopamine"); setTimeout(function(){ wBtn.classList.remove("btn-dopamine"); }, 360); }
     var all = discoverSolanaWallets().concat(discoverEvmWallets());
     if (forceModal === true) {
       openWalletModal(all, executeWalletUnlock);
@@ -3090,6 +3099,103 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     });
   }
 
+  var odoState = { slot: ${pmf.maxSlot}, nav: ${runtime.liveFeedback.toroSolNavSol || 0}, r402: ${pmf.external.challenges402PerHr || 0}, rps: ${heroRpsVal || 0}, ticks: 0 };
+  var odoRaf = {};
+
+  function rollMetric(key, elId, target, fmtFn, durMs){
+    var el = document.getElementById(elId);
+    if (!el || !isFinite(target) || target <= 0) return;
+    var startVal = Number(odoState[key] || 0);
+    if (!startVal || Math.abs(target - startVal) < 1e-9) {
+      odoState[key] = target;
+      el.textContent = fmtFn(target);
+      return;
+    }
+    if (odoRaf[key]) cancelAnimationFrame(odoRaf[key]);
+    var t0 = performance.now();
+    var dur = durMs || 260;
+    function step(now){
+      var p = Math.min(1, (now - t0) / dur);
+      var eased = 1 - Math.pow(1 - p, 3);
+      var cur = startVal + (target - startVal) * eased;
+      el.textContent = fmtFn(cur);
+      if (p < 1) { odoRaf[key] = requestAnimationFrame(step); }
+      else { odoState[key] = target; el.textContent = fmtFn(target); delete odoRaf[key]; }
+    }
+    odoRaf[key] = requestAnimationFrame(step);
+  }
+
+  function pulseEl(elId){
+    var el = document.getElementById(elId);
+    if (!el) return;
+    el.classList.remove("flash-tick");
+    void el.offsetWidth;
+    el.classList.add("flash-tick");
+  }
+
+  var livePlayChips = [];
+  function renderSocialChips(flashFirst){
+    var sp = document.getElementById("social-plays");
+    if (!sp) return;
+    var chips = ['<a class="play-chip hot" href="https://starswar.holosol.xyz" target="_blank" rel="noopener">OUTSIDE #1 SLOT OPEN -&gt; CLAIM</a>'];
+    livePlayChips.slice(0, 5).forEach(function(ev, idx){
+      var who = esc(ev.player || ev.origin || "FLEET");
+      var act = esc([ev.game, ev.action || ev.kind, ev.amount].filter(Boolean).join(" · "));
+      var href = ev.txSig ? ("https://solscan.io/tx/" + encodeURIComponent(ev.txSig)) : (ev.origin && String(ev.origin).indexOf("https://") === 0 ? ev.origin : "/pulse");
+      var cls = (flashFirst && idx === 0) ? "play-chip chip-new" : "play-chip";
+      chips.push('<a class="' + cls + '" href="' + esc(href) + '" target="_blank" rel="noopener">' + who + (act ? ' · ' + act : '') + '</a>');
+    });
+    sp.innerHTML = chips.join("");
+  }
+
+  function prependLivePlay(ev){
+    if (!ev || typeof ev !== "object") return;
+    if (ev.event && typeof ev.event === "object") ev = ev.event;
+    if (ev.play && typeof ev.play === "object") ev = ev.play;
+    var cleanOrg = ev.origin ? String(ev.origin).replace("https://", "").replace("http://", "").split("/")[0] : "FLEET";
+    var item = {
+      player: ev.player || ev.badge || cleanOrg,
+      game: ev.game || ev.kind || "",
+      action: ev.action || (ev.txSig ? String(ev.txSig).slice(0, 8) + ".." : ""),
+      amount: ev.amount || (ev.evBps ? "+" + ev.evBps + "bps" : ""),
+      origin: ev.origin || "/pulse",
+      txSig: ev.txSig || ""
+    };
+    livePlayChips.unshift(item);
+    if (livePlayChips.length > 6) livePlayChips = livePlayChips.slice(0, 6);
+    renderSocialChips(true);
+    pulseEl("social-tape-bar");
+  }
+
+  function applyLoopPayload(d){
+    if (!d) return;
+    if (d.slot && Number(d.slot) > 0) {
+      rollMetric("slot", "sync-slot-pill", Number(d.slot), function(v){ return "SLOT #" + Math.round(v).toLocaleString(); }, 260);
+      var tb = document.getElementById("tip-badge");
+      if (tb) tb.textContent = "TIP #" + Math.round(Number(d.slot)).toLocaleString();
+      pulseEl("sync-slot-pill");
+    }
+    if (d.toroSolNavSol && Number(d.toroSolNavSol) > 0) {
+      rollMetric("nav", "sync-toro-pill", Number(d.toroSolNavSol), function(v){ return "toroSOL " + v.toFixed(4) + " SOL"; }, 260);
+    }
+    if (d.live402PerHr != null && isFinite(Number(d.live402PerHr))) {
+      rollMetric("r402", "sync-402-pill", Number(d.live402PerHr), function(v){ return fmtRate(v) + " 402/HR · $${p.effectiveCostPer1k.toFixed(2)}/1k"; }, 260);
+    }
+    if (d.rps != null && isFinite(Number(d.rps)) && Number(d.rps) > 0) {
+      rollMetric("rps", "hero-rps", Number(d.rps), function(v){ return v.toFixed(1) + " RPS"; }, 260);
+    }
+    var oCnt = d.originsCount || d.syncCount || 0;
+    if (oCnt > 0) {
+      var liveN = Array.isArray(d.origins) ? d.origins.filter(function(o){ return o.x402Ok !== false; }).length : (d.originsLive || d.syncCount || oCnt);
+      setTxt("sync-3way-pill", "3-WAY SYNC: " + liveN + "/" + oCnt + " ON-CHAIN <-> x402 <-> UI");
+    }
+    var plays = Array.isArray(d.recentPlays) && d.recentPlays.length > 0 ? d.recentPlays : (Array.isArray(d.recentEvents) ? d.recentEvents : []);
+    if (plays.length > 0) {
+      livePlayChips = plays.slice(0, 6);
+      renderSocialChips(false);
+    }
+  }
+
   async function hydrateSocialAndLoop(){
     try {
       var r = await fetch("/pulse/api/loop", { cache: "no-store" });
@@ -3103,36 +3209,83 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           d = {
             slot: oc.slot || (s.holosol && s.holosol.slot) || 0,
             toroSolNavSol: oc.toroSol ? oc.toroSol.navSol : null,
-            originsCount: 13,
-            originsLive: 13,
+            originsCount: 14,
+            originsLive: 14,
             recentPlays: pl.slice(0, 5).map(function(p){
               return { player: p.id || "P1", badge: "HOUSE", game: "toroSOL", action: Number(p.sol || 0).toFixed(3) + " SOL", origin: "https://holosol.xyz/pulse" };
             })
           };
         }
       }
-      if (!d) return;
-      if (d.slot) setTxt("sync-slot-pill", "SLOT #" + Number(d.slot).toLocaleString());
-      if (d.toroSolNavSol) setTxt("sync-toro-pill", "toroSOL " + Number(d.toroSolNavSol).toFixed(4) + " SOL");
-      if (d.originsCount) {
-        var liveN = Array.isArray(d.origins) ? d.origins.filter(function(o){ return o.x402Ok !== false; }).length : (d.originsLive || d.originsCount);
-        setTxt("sync-3way-pill", "3-WAY SYNC: " + liveN + "/" + d.originsCount + " ON-CHAIN <-> x402 <-> UI");
-      }
-      var plays = Array.isArray(d.recentPlays) && d.recentPlays.length > 0 ? d.recentPlays : (Array.isArray(d.recentEvents) ? d.recentEvents : []);
-      var sp = document.getElementById("social-plays");
-      if (sp) {
-        var chips = ['<a class="play-chip hot" href="https://starswar.holosol.xyz" target="_blank" rel="noopener">OUTSIDE #1 SLOT OPEN -&gt; CLAIM</a>'];
-        plays.slice(0, 5).forEach(function(ev){
-          var who = esc(ev.player || ev.origin || "FLEET");
-          var act = esc([ev.game, ev.action || ev.kind, ev.amount].filter(Boolean).join(" · "));
-          var href = ev.txSig ? ("https://solscan.io/tx/" + encodeURIComponent(ev.txSig)) : (ev.origin && String(ev.origin).startsWith("https://") ? ev.origin : "/pulse");
-          chips.push('<a class="play-chip" href="' + esc(href) + '" target="_blank" rel="noopener">' + who + (act ? ' · ' + act : '') + '</a>');
-        });
-        sp.innerHTML = chips.join("");
-      }
+      applyLoopPayload(d);
     } catch (_) {}
   }
   hydrateSocialAndLoop();
+
+  var pulseEs = null;
+  var sseRetryMs = 1500;
+  var sseClosed = false;
+  function connectPulseSse(){
+    if (sseClosed || typeof EventSource === "undefined") return;
+    try {
+      if (pulseEs) { try { pulseEs.close(); } catch (_) {} }
+      pulseEs = new EventSource("/pulse/sse");
+      pulseEs.addEventListener("open", function(){
+        sseRetryMs = 1500;
+        setTxt("live-status", "LIVE SSE · 500ms");
+      });
+      pulseEs.addEventListener("snapshot", function(ev){
+        try {
+          var s = JSON.parse(ev.data);
+          var oc = s && s.onchain ? s.onchain : {};
+          applyLoopPayload({
+            slot: s.slot || oc.slot || (s.holosol && s.holosol.slot) || 0,
+            toroSolNavSol: s.toroSolNavSol || (oc.toroSol ? oc.toroSol.navSol : 0),
+            live402PerHr: s.live402PerHr || (s.x402 ? s.x402.live402PerHr : null),
+            rps: s.rps || (s.holosol ? s.holosol.rps : null),
+            originsCount: s.originsCount || s.syncCount || 14,
+            originsLive: s.syncCount || s.originsLive || 14,
+            recentPlays: s.recentPlays || []
+          });
+        } catch (_) {}
+      });
+      pulseEs.addEventListener("tick", function(ev){
+        try {
+          var t = JSON.parse(ev.data);
+          odoState.ticks += 1;
+          window.__holosolSseTicks = odoState.ticks;
+          setTxt("live-status", "LIVE SSE · 500ms");
+          applyLoopPayload(t);
+          pulseEl("fl-dot");
+        } catch (_) {}
+      });
+      var onLivePlayEvent = function(ev){
+        try {
+          var p = JSON.parse(ev.data);
+          window.__holosolSsePlays = (window.__holosolSsePlays || 0) + 1;
+          if (p && Array.isArray(p.recentPlays) && p.recentPlays.length > 0) {
+            prependLivePlay(p.recentPlays[0]);
+          } else if (p) {
+            prependLivePlay(p);
+          }
+          if (p && p.slot) applyLoopPayload({ slot: p.slot, toroSolNavSol: p.toroSolNavSol, live402PerHr: p.live402PerHr });
+        } catch (_) {}
+      };
+      pulseEs.addEventListener("play", onLivePlayEvent);
+      pulseEs.addEventListener("loop", onLivePlayEvent);
+      pulseEs.onerror = function(){
+        try { pulseEs.close(); } catch (_) {}
+        pulseEs = null;
+        if (!sseClosed) {
+          setTimeout(connectPulseSse, sseRetryMs);
+          sseRetryMs = Math.min(8000, Math.round(sseRetryMs * 1.5));
+        }
+      };
+    } catch (_) {}
+  }
+  connectPulseSse();
+  window.addEventListener("beforeunload", function(){ sseClosed = true; if (pulseEs) { try { pulseEs.close(); } catch (_) {} } });
+  window.addEventListener("pagehide", function(){ sseClosed = true; if (pulseEs) { try { pulseEs.close(); } catch (_) {} } });
 
   var copyBtn = document.getElementById("copy-rpc-btn");
   if (copyBtn) {
@@ -3347,7 +3500,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     } catch (e) {
     } finally {
       activeAc = null;
-      if (!stopped) pollTimer = setTimeout(pollLoop, 2000);
+      if (!stopped) pollTimer = setTimeout(pollLoop, 15000);
     }
   }
 
@@ -3357,7 +3510,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     if (activeAc) activeAc.abort();
   });
 
-  pollTimer = setTimeout(pollLoop, 2000);
+  pollTimer = setTimeout(pollLoop, 15000);
 })();
 </script>
 </body>
@@ -3644,7 +3797,7 @@ async function routeRequest(
       const outHdrs = new Headers(up.headers);
       outHdrs.set("access-control-allow-origin", "*");
       const ct = (outHdrs.get("content-type") ?? "").toLowerCase();
-      if (ct.includes("text/event-stream") || url.pathname === "/sse" || url.pathname === "/pulse/sse" || url.pathname === "/pulse/api/stream/sse") {
+      if (ct.includes("text/event-stream") || url.pathname === "/sse" || url.pathname === "/pulse/sse" || url.pathname === "/pulse/api/sse" || url.pathname === "/pulse/api/stream/sse") {
         outHdrs.set("cache-control", "no-cache, no-transform");
         outHdrs.set("x-accel-buffering", "no");
       }
