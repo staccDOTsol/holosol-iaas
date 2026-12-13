@@ -2787,6 +2787,19 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       ]);
       expect(r1.status).toBe(200);
       expect(r2.status).toBe(200);
+
+      // #582: GET /api/x402/arena/preview NEVER returns 402 even with X-Holosol-Force-402: 1
+      const rPrev = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/arena/preview?capitalUsd=1000&riskProfile=kelly", {
+          headers: { "x-holosol-force-402": "1", "user-agent": "x402scan/1.0" },
+        }),
+        TEST_ENV
+      );
+      expect(rPrev.status).toBe(200);
+      const jPrev = (await rPrev.json()) as { preview: boolean; capitalUsd: number; programmaticEndpoint: string };
+      expect(jPrev.preview).toBe(true);
+      expect(jPrev.capitalUsd).toBe(1000);
+      expect(jPrev.programmaticEndpoint).toBe("https://holosol.xyz/api/x402/arena/allocate");
     } finally {
       globalThis.fetch = origFetch;
     }

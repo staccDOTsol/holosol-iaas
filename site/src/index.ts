@@ -2066,12 +2066,68 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
     });
     if (lens === "arena") loadArenaLive();
   }
-  var arenaCap = 1000, arenaRisk = "kelly", arenaLoaded = false;
+  var arenaCap = 1000, arenaRisk = "kelly", arenaLoaded = false, arenaData = null;
+  function computeLocalKellyPreview(snap, capUsd, risk){
+    var cfg = risk === "conservative" ? { mult: 0.25, maxP: 0.25, minCash: 0.25 } : (risk === "aggressive" ? { mult: 1.0, maxP: 0.60, minCash: 0 } : { mult: 0.5, maxP: 0.40, minCash: 0.10 });
+    var playable = (snap && Array.isArray(snap.playableGames)) ? snap.playableGames : [];
+    var eligible = playable.filter(function(g){ return (g.expectedValueBps != null && g.expectedValueBps > 0) || (g.netAprPct != null && g.netAprPct > 0); });
+    var scored = [], infraTot = 0, capRawSum = 0;
+    eligible.forEach(function(g){
+      if (g.category === "infra-edge") {
+        var u = Math.min(g.maxCapacityUsd || 25, capUsd * 0.05);
+        if (u >= 0.5) { infraTot += u; scored.push({ g: g, usd: Number(u.toFixed(2)) }); }
+      } else {
+        var edge = (g.expectedValueBps != null && g.expectedValueBps > 0) ? g.expectedValueBps / 10000 : ((g.netAprPct || 0) / 100 / 365);
+        var loss = Math.max(0.01, (g.maxLossBps || 10000) / 10000);
+        var kr = Math.max(0.01, Math.min(cfg.maxP, (edge / (loss * loss)) * cfg.mult));
+        capRawSum += kr;
+        scored.push({ g: g, kr: kr, usd: 0 });
+      }
+    });
+    var remCap = Math.max(0, capUsd * (1 - cfg.minCash) - infraTot);
+    if (capRawSum > 0 && remCap > 0) {
+      var scale = capRawSum * capUsd > remCap ? remCap / (capRawSum * capUsd) : 1;
+      scored.forEach(function(s){
+        if (s.g.category === "infra-edge") return;
+        var u = Math.min(cfg.maxP, s.kr * scale) * capUsd;
+        if (s.g.maxCapacityUsd > 0) u = Math.min(u, s.g.maxCapacityUsd);
+        s.usd = Number(u.toFixed(2));
+      });
+    }
+    var active = scored.filter(function(s){ return s.usd >= 0.25; });
+    var allocUsd = Number(active.reduce(function(a, s){ return a + s.usd; }, 0).toFixed(2));
+    var cashUsd = Number(Math.max(0, capUsd - allocUsd).toFixed(2));
+    var wEv = 0, wDd = 0;
+    var legs = active.map(function(s){
+      var wf = s.usd / capUsd;
+      if (s.g.expectedValueBps != null) wEv += wf * s.g.expectedValueBps;
+      wDd += wf * (s.g.maxLossBps || 0);
+      return { gameId: s.g.gameId, usd: s.usd, weightPct: Number((wf * 100).toFixed(2)) };
+    });
+    return {
+      allocatedUsd: allocUsd,
+      cashReserveUsd: cashUsd,
+      expectedPortfolioEvBps: Number(wEv.toFixed(2)),
+      maxDrawdownBoundBps: Math.round(wDd),
+      legs: legs,
+      topYzPairs: (snap && Array.isArray(snap.yzMatrix) ? snap.yzMatrix.slice(0, 3).map(function(p){ return { pair: p.pairId, compositeEvBps: p.compositeEvBps }; }) : [])
+    };
+  }
+  function renderArenaPreviewOut(j, capUsd, risk, sourceTag){
+    var out = document.getElementById("arena-alloc-out");
+    if (!out) return;
+    out.style.display = "block";
+    var legs = (j.legs || []).map(function(l){ return { gameId: l.gameId, usd: l.allocatedUsd != null ? l.allocatedUsd : l.usd, weightPct: l.weightPct }; });
+    var yz = (j.yzPairs || j.topYzPairs || []).slice(0, 3).map(function(p){ return { pair: p.pairId || p.pair, compositeEvBps: p.compositeEvBps }; });
+    var curlCmd = "curl -s -X POST https://holosol.xyz/api/x402/arena/allocate -H 'Content-Type: application/json' -d '" + JSON.stringify({ capitalUsd: capUsd, riskProfile: risk }) + "'";
+    out.textContent = "LIVE PREVIEW (" + sourceTag + ") · $" + capUsd.toLocaleString() + " (" + risk + ") · Allocated $" + Number(j.allocatedUsd || 0).toLocaleString() + " · Reserve $" + Number(j.cashReserveUsd || 0).toLocaleString() + " · Exp EV +" + Number(j.expectedPortfolioEvBps || 0).toFixed(2) + " bps · Max DD " + Number(j.maxDrawdownBoundBps || 0) + " bps\\n" + JSON.stringify({ legs: legs, topYzPairs: yz }, null, 2) + "\\n# Agent x402 API: " + curlCmd;
+  }
   async function loadArenaLive(){
     try {
       var r = await fetch("/api/x402/arena", { cache: "no-store" });
       if (!r.ok) return;
       var a = await r.json();
+      arenaData = a;
       arenaLoaded = true;
       setTxt("ar-live", String(a.productsLive || 0) + "/" + String(a.productsChecked || 9));
       setTxt("ar-playable", String(a.playableGamesCount || 0));
@@ -2098,22 +2154,20 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
           return '<span class="pill ' + cls + '" title="' + esc(c.summary || "") + '">' + esc(c.comboId.replace("combo:", "")) + evs + '</span>';
         }).join("");
       }
+      renderArenaPreviewOut(computeLocalKellyPreview(a, arenaCap, arenaRisk), arenaCap, arenaRisk, "0ms instant");
     } catch (e) {}
   }
   async function runArenaPreview(){
-    var out = document.getElementById("arena-alloc-out");
-    if (out) { out.style.display = "block"; out.textContent = "Computing Kelly + (y, z) allocation for $" + arenaCap.toLocaleString() + " (" + arenaRisk + ")..."; }
-    try {
-      var r = await fetch("/api/x402/arena/allocate", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ capitalUsd: arenaCap, riskProfile: arenaRisk })
-      });
-      var j = await r.json();
-      if (out) out.textContent = "HTTP " + r.status + " · $" + arenaCap.toLocaleString() + " (" + arenaRisk + ")\\n" + JSON.stringify(r.status === 200 ? { allocatedUsd: j.allocatedUsd, cashReserveUsd: j.cashReserveUsd, expectedPortfolioEvBps: j.expectedPortfolioEvBps, maxDrawdownBoundBps: j.maxDrawdownBoundBps, legs: (j.legs || []).map(function(l){ return { gameId: l.gameId, usd: l.allocatedUsd, weightPct: l.weightPct }; }), topYzPairs: (j.yzPairs || []).slice(0, 3).map(function(p){ return { pair: p.pairId, compositeEvBps: p.compositeEvBps }; }) } : { status: r.status, claim: "https://holosol.xyz/x402/claim", hint: j.error && j.error.message }, null, 2);
-    } catch (e) {
-      if (out) out.textContent = "Allocation preview failed";
+    if (arenaData) {
+      renderArenaPreviewOut(computeLocalKellyPreview(arenaData, arenaCap, arenaRisk), arenaCap, arenaRisk, "0ms instant");
     }
+    try {
+      var r = await fetch("/api/x402/arena/preview?capitalUsd=" + encodeURIComponent(String(arenaCap)) + "&riskProfile=" + encodeURIComponent(arenaRisk), { cache: "no-store" });
+      if (r.ok) {
+        var j = await r.json();
+        renderArenaPreviewOut(j, arenaCap, arenaRisk, "verified live");
+      }
+    } catch (e) {}
   }
   setTimeout(loadArenaLive, 450);
   try {
@@ -2674,6 +2728,46 @@ async function routeRequest(
     }
   }
 
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/x402/arena/preview") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const capParam = Number(url.searchParams.get("capitalUsd") ?? "1000");
+    const riskRaw = (url.searchParams.get("riskProfile") ?? "kelly").trim().toLowerCase();
+    const riskProfile: "conservative" | "kelly" | "aggressive" =
+      riskRaw === "conservative" || riskRaw === "aggressive" ? riskRaw : "kelly";
+    const chainsParam = url.searchParams.get("chains");
+    const chains = chainsParam
+      ? chainsParam.split(",").map((c) => c.trim().toLowerCase()).filter(Boolean)
+      : undefined;
+    const forceFresh = url.searchParams.get("fresh") === "1";
+    const { snap } = await getLiveArenaSnapshot(env, forceFresh);
+    const plan = computeArenaAllocation(snap, {
+      capitalUsd: Number.isFinite(capParam) ? capParam : 1000,
+      riskProfile,
+      chains,
+    });
+    return new Response(
+      request.method === "HEAD"
+        ? null
+        : JSON.stringify(
+            {
+              preview: true,
+              programmaticEndpoint: "https://holosol.xyz/api/x402/arena/allocate",
+              ...plan,
+            },
+            null,
+            2
+          ),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-store",
+        },
+      }
+    );
+  }
+
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/x402/arena") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const forceFresh = url.searchParams.get("fresh") === "1";
@@ -2768,6 +2862,7 @@ async function routeRequest(
       url.pathname === "/api/funnel" ||
       url.pathname === "/api/stream-info" ||
       url.pathname === "/api/x402/arena" ||
+      url.pathname === "/api/x402/arena/preview" ||
       url.pathname === "/api/x402/wares.json" ||
       url.pathname === "/og.png" ||
       url.pathname === "/og.svg" ||

@@ -670,6 +670,9 @@ export function buildOpenApiSpec() {
       "/api/x402/arena": {
         get: { summary: "Fetch Live Cross-Product Verifiable x402 Game Arena", security: [], responses: { "200": { description: "Live ranked holosol.arena.v1 JSON" } } },
       },
+      "/api/x402/arena/preview": {
+        get: { summary: "Fetch Free Multi-Product Kelly Preview", security: [], responses: { "200": { description: "Free deterministic Kelly allocation preview JSON" } } },
+      },
       "/api/x402/arena/allocate": {
         get: { summary: "Fetch Arena Kelly Allocator Endpoint Metadata", security: [], responses: { "200": { description: "Endpoint metadata JSON" } } },
         post: {
