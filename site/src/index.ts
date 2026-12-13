@@ -2816,7 +2816,7 @@ async function routeRequest(
         runtime,
         activeBurn,
         async (input) => {
-          const r = await computeCrossChainBridgeQuote(input);
+          const r = await computeCrossChainBridgeQuote(input, fetch, { relayApiKey: env.RELAY_API_KEY });
           return r.ok
             ? { ok: true, quote: r.quote as unknown as Record<string, unknown> }
             : r;
@@ -2873,7 +2873,7 @@ async function routeRequest(
           return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
         },
         computeBridgeQuote: async (input) => {
-          const r = await computeCrossChainBridgeQuote(input);
+          const r = await computeCrossChainBridgeQuote(input, fetch, { relayApiKey: env.RELAY_API_KEY });
           return r.ok
             ? { ok: true, quote: r.quote as unknown as Record<string, unknown> }
             : r;

@@ -230,7 +230,8 @@ async function fetchRelayQuote(
   amount: string,
   sender: string,
   recipient: string,
-  fetchFn: typeof fetch
+  fetchFn: typeof fetch,
+  relayApiKey?: string
 ): Promise<BridgeRouteQuote> {
   const started = Date.now();
   const ac = new AbortController();
@@ -243,6 +244,7 @@ async function fetchRelayQuote(
         "content-type": "application/json",
         accept: "application/json",
         "user-agent": "holosol-x402-bridge/1.0",
+        ...(relayApiKey ? { "x-api-key": relayApiKey } : {}),
       },
       body: JSON.stringify({
         user: sender,
@@ -497,7 +499,8 @@ async function fetchDebridgeQuote(
 
 export async function computeCrossChainBridgeQuote(
   req: BridgeQuoteRequest,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  opts?: { relayApiKey?: string }
 ): Promise<{ ok: true; quote: BridgeQuoteResponse } | { ok: false; status: number; error: string }> {
   const fromMeta = normalizeBridgeChain(req.fromChain);
   const toMeta = normalizeBridgeChain(req.toChain);
@@ -542,7 +545,7 @@ export async function computeCrossChainBridgeQuote(
     (toMeta.family === "solana" ? DEFAULT_SOL_QUOTE_ADDR : DEFAULT_EVM_QUOTE_ADDR);
 
   const [relay, debridge] = await Promise.all([
-    fetchRelayQuote(fromMeta, toMeta, fromToken, toToken, cleanAmount, sender, recipient, fetchFn),
+    fetchRelayQuote(fromMeta, toMeta, fromToken, toToken, cleanAmount, sender, recipient, fetchFn, opts?.relayApiKey),
     fetchDebridgeQuote(fromMeta, toMeta, fromToken, toToken, cleanAmount, sender, recipient, fetchFn),
   ]);
 

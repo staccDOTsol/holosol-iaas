@@ -193,6 +193,7 @@ export interface GatewayEnv extends FacilitatorEnv {
   HELIUS_RPC_URL?: string;
   INTERNAL_API_KEY?: string;
   HOLOSOL_FLEET_TOKEN?: string;
+  RELAY_API_KEY?: string;
   HOLOSOL_TELEMETRY_KV?: TelemetryKvLike;
 }
 
