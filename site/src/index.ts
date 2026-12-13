@@ -41,6 +41,12 @@ import {
   refreshFacilitatorSupported,
 } from "./facilitators";
 import {
+  CANONICAL_WRAP_PROGRAM_ID,
+  ONCHAIN_SBFV3_REGISTRY,
+  X402_SETTLEMENT_PROGRAM_ID,
+  readX402T22Mint,
+} from "./t22-x402";
+import {
   DEFAULT_EVM_UPSTREAMS,
   EVM_SHARD_MAP,
   ESCROW_PROGRAM_ID,
@@ -1456,6 +1462,10 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     arenaAllocateEndpoint: `${edgeOrigin}/api/x402/arena/allocate`,
     bridgeQuoteEndpoint: `${edgeOrigin}/api/x402/bridge/quote`,
     waresEndpoint: `${edgeOrigin}/api/x402/wares.json`,
+    t22VerifyEndpoint: `${edgeOrigin}/api/x402/t22/{mint}`,
+    x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+    canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+    onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
     discovery: {
       agentCard: `${edgeOrigin}/.well-known/agent-card.json`,
       agentJson: `${edgeOrigin}/.well-known/agent.json`,
@@ -2952,6 +2962,8 @@ async function routeRequest(
       url.pathname === "/api/x402/arena" ||
       url.pathname === "/api/x402/arena/preview" ||
       url.pathname === "/api/x402/wares.json" ||
+      url.pathname === "/api/x402/t22" ||
+      url.pathname.startsWith("/api/x402/t22/") ||
       url.pathname === "/og.png" ||
       url.pathname === "/og.svg" ||
       url.pathname === "/proxy.mjs" ||
@@ -2972,6 +2984,39 @@ async function routeRequest(
       { error: "Not Found", discovery: "https://holosol.xyz/.well-known/x402.json" },
       { status: 404, headers: { "access-control-allow-origin": "*" } }
     );
+  }
+
+  if (url.pathname === "/api/x402/t22" || url.pathname.startsWith("/api/x402/t22/")) {
+    recordFunnelDiscovery(runtime, request, env, "/api/x402/t22", request.method);
+    const mintSeg = url.pathname === "/api/x402/t22" ? "" : decodeURIComponent(url.pathname.slice("/api/x402/t22/".length)).replace(/\/$/, "");
+    if (!mintSeg) {
+      const meta = {
+        schema: "holosol.t22.x402.v1",
+        usage: "GET /api/x402/t22/<solana_mint_pubkey>[?verifyHeader=<base64_or_json>]",
+        mcpTool: "holosol_read_x402_t22",
+        x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+        canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+        onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
+      };
+      return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "public, max-age=30",
+        },
+      });
+    }
+    const verifyHeader = url.searchParams.get("verifyHeader") ?? request.headers.get("x-verify-payment-required") ?? undefined;
+    const res = await readX402T22Mint(mintSeg, env, runtime, verifyHeader);
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(res, null, 2), {
+      status: res.status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=15",
+      },
+    });
   }
 
   if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {

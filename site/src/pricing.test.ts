@@ -2284,9 +2284,9 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     }
   });
 
-  test("#527 stale >60m drop-offs are pruned in hydrateTelemetryFromKv, persistTelemetryToKv, and buildFunnelSnapshot while fresh faults stay visible", async () => {
+  test("#527/#717 stale >15m drop-offs are pruned in hydrateTelemetryFromKv, persistTelemetryToKv, and buildFunnelSnapshot while fresh faults stay visible", async () => {
     const now = Date.UTC(2026, 11, 13, 12, 0, 0);
-    const staleIso = new Date(now - 8 * 60 * 60 * 1000).toISOString();
+    const staleIso = new Date(now - 35 * 60 * 1000).toISOString();
     const freshIso = new Date(now - 5 * 60 * 1000).toISOString();
     const kvStore = new Map<string, string>();
     kvStore.set(
@@ -3182,5 +3182,157 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     const jMeta = (await rMeta.json()) as { evmShard?: string; evmShardNode?: string };
     expect(jMeta.evmShard).toBe("shard-a");
     expect(jMeta.evmShardNode).toBe("holosol-chi-1");
+  });
+
+  test("#717/#724 onchain sBPFv3 registry (doublemint v2, wrap_nav_pinocchio, holo_escrow) + GET /api/x402/t22/:mint & MCP holosol_read_x402_t22", async () => {
+    // 1. /.well-known/x402.json exposes live sBPFv3 program IDs (including holo_escrow 4GMGc9ao...)
+    const rWk = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), TEST_ENV);
+    expect(rWk.status).toBe(200);
+    const jWk = (await rWk.json()) as {
+      x402SettlementProgram: string;
+      canonicalWrapProgram: string;
+      t22VerifyEndpoint: string;
+      onchainRegistry: { holoEscrowProgram: string; programs: Record<string, string> };
+    };
+    expect(jWk.x402SettlementProgram).toBe("HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V");
+    expect(jWk.canonicalWrapProgram).toBe("Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K");
+    expect(jWk.t22VerifyEndpoint).toBe("https://holosol.xyz/api/x402/t22/{mint}");
+    expect(jWk.onchainRegistry.holoEscrowProgram).toBe("4GMGc9aorW8GAWhAY3GrskuEX5PWnxwka9XGvYvz8Fvj");
+    expect(jWk.onchainRegistry.programs.blenderVenue).toBe("34xEGh8xQdeovFrvP4owSYFsSFWRXyPbfeRe23qHWsbT");
+    expect(Object.keys(jWk.onchainRegistry.programs).length).toBeGreaterThanOrEqual(12);
+
+    // 2. Build a wire-exact synthetic Token-2022 mint with inline TokenMetadata TLV (type 19) containing x402:v=2
+    const enc = new TextEncoder();
+    const borshStr = (s: string) => {
+      const b = enc.encode(s);
+      const out = new Uint8Array(4 + b.length);
+      new DataView(out.buffer).setUint32(0, b.length, true);
+      out.set(b, 4);
+      return out;
+    };
+    const kvPairs: Array<[string, string]> = [
+      ["x402:v", "2"],
+      ["x402:resource", "https://holosol.xyz/rpc"],
+      ["x402:desc", "Holosol Mainnet RPC"],
+      ["x402:accepts_count", "1"],
+      ["x402:a:0:scheme", "exact"],
+      ["x402:a:0:network", SOLANA_MAINNET_CAIP2],
+      ["x402:a:0:asset", USDC_MAINNET_MINT],
+      ["x402:a:0:amount", "100"],
+      ["x402:a:0:payTo", "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"],
+      ["x402:a:0:timeout", "60"],
+    ];
+    const metaChunks: Uint8Array[] = [
+      new Uint8Array(32).fill(1),
+      new Uint8Array(32).fill(2),
+      borshStr("Holosol Offer"),
+      borshStr("H402"),
+      borshStr("https://holosol.xyz/.well-known/x402.json"),
+      (() => {
+        const c = new Uint8Array(4);
+        new DataView(c.buffer).setUint32(0, kvPairs.length, true);
+        return c;
+      })(),
+      ...kvPairs.flatMap(([k, v]) => [borshStr(k), borshStr(v)]),
+    ];
+    const metaLen = metaChunks.reduce((a, c) => a + c.length, 0);
+    const mintBuf = new Uint8Array(166 + 4 + metaLen);
+    mintBuf[165] = 1; // T22_ACCOUNT_TYPE_MINT
+    new DataView(mintBuf.buffer).setUint16(166, 19, true); // T22_EXT_TOKEN_METADATA
+    new DataView(mintBuf.buffer).setUint16(168, metaLen, true);
+    let off = 170;
+    for (const ch of metaChunks) {
+      mintBuf.set(ch, off);
+      off += ch.length;
+    }
+    const mintB64 = Buffer.from(mintBuf).toString("base64");
+    const testMint = "Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt";
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            context: { slot: 481082000 },
+            value: {
+              owner: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+              data: [mintB64, "base64"],
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )) as typeof fetch;
+
+    try {
+      // Invalid Base58 -> 400
+      const rBad = await worker.fetch(new Request("https://holosol.xyz/api/x402/t22/not-valid-base58!!!"), TEST_ENV);
+      expect(rBad.status).toBe(400);
+
+      // Valid Token-2022 mint with x402:v=2 -> 200 + canonicalJson + exact header verification
+      const rOk = await worker.fetch(new Request(`https://holosol.xyz/api/x402/t22/${testMint}`), TEST_ENV);
+      expect(rOk.status).toBe(200);
+      const jOk = (await rOk.json()) as {
+        ok: boolean;
+        hasX402Spec: boolean;
+        canonicalJson: string;
+        spec: { x402Version: number; resource: { url: string }; accepts: Array<{ amount: string }> };
+      };
+      expect(jOk.ok).toBe(true);
+      expect(jOk.hasX402Spec).toBe(true);
+      expect(jOk.spec.x402Version).toBe(2);
+      expect(jOk.spec.resource.url).toBe("https://holosol.xyz/rpc");
+      expect(jOk.spec.accepts[0].amount).toBe("100");
+
+      const validHeaderB64 = Buffer.from(jOk.canonicalJson, "utf8").toString("base64");
+      const rVerGood = await worker.fetch(
+        new Request(`https://holosol.xyz/api/x402/t22/${testMint}?verifyHeader=${encodeURIComponent(validHeaderB64)}`),
+        TEST_ENV
+      );
+      const jVerGood = (await rVerGood.json()) as { verification?: { ok: boolean } };
+      expect(jVerGood.verification?.ok).toBe(true);
+
+      const tamperedB64 = Buffer.from(jOk.canonicalJson.replace('"100"', '"999999"'), "utf8").toString("base64");
+      const rVerBad = await worker.fetch(
+        new Request(`https://holosol.xyz/api/x402/t22/${testMint}?verifyHeader=${encodeURIComponent(tamperedB64)}`),
+        TEST_ENV
+      );
+      const jVerBad = (await rVerBad.json()) as { verification?: { ok: boolean; reason?: string } };
+      expect(jVerBad.verification?.ok).toBe(false);
+      expect(jVerBad.verification?.reason).toContain("disagrees");
+
+      // MCP tools/list includes holosol_read_x402_t22 & tools/call succeeds
+      const rList = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 7171, method: "tools/list" }),
+        }),
+        TEST_ENV
+      );
+      const jList = (await rList.json()) as { result: { tools: Array<{ name: string }> } };
+      expect(jList.result.tools.some((t) => t.name === "holosol_read_x402_t22")).toBe(true);
+
+      const rMcp = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 7172,
+            method: "tools/call",
+            params: { name: "holosol_read_x402_t22", arguments: { mint: testMint, verifyHeader: validHeaderB64 } },
+          }),
+        }),
+        TEST_ENV
+      );
+      expect(rMcp.status).toBe(200);
+      const jMcp = (await rMcp.json()) as { result: { structuredContent: { hasX402Spec: boolean; verification?: { ok: boolean } } } };
+      expect(jMcp.result.structuredContent.hasX402Spec).toBe(true);
+      expect(jMcp.result.structuredContent.verification?.ok).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

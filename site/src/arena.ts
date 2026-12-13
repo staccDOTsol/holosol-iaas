@@ -1,4 +1,9 @@
 import type { DynamicPricingSnapshot } from "./pricing";
+import {
+  CANONICAL_WRAP_PROGRAM_ID,
+  ONCHAIN_SBFV3_REGISTRY,
+  X402_SETTLEMENT_PROGRAM_ID,
+} from "./t22-x402";
 import { TREASURY_USDC_ATA, redactSecrets } from "./x402";
 
 export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
@@ -193,6 +198,10 @@ export interface ArenaSnapshot {
   claimEndpoint: string;
   allocateEndpoint: string;
   waresEndpoint: string;
+  t22VerifyEndpoint: string;
+  x402SettlementProgram: string;
+  canonicalWrapProgram: string;
+  onchainRegistry: typeof ONCHAIN_SBFV3_REGISTRY;
   origins: ArenaOriginStatus[];
   playableGames: ArenaGameEntry[];
   readOnlyOrPausedGames: ArenaGameEntry[];
@@ -264,6 +273,8 @@ export interface DynamicWaresPayload {
     chi1SnapshotReady: boolean;
     liveUsdPer1k: number;
     treasuryAta: string;
+    x402SettlementProgram: string;
+    canonicalWrapProgram: string;
   };
   topEvHeader: string;
 }
@@ -1021,6 +1032,10 @@ export async function fetchArenaSnapshot(
     claimEndpoint: "https://holosol.xyz/x402/claim",
     allocateEndpoint: "https://holosol.xyz/api/x402/arena/allocate",
     waresEndpoint: "https://holosol.xyz/api/x402/wares.json",
+    t22VerifyEndpoint: "https://holosol.xyz/api/x402/t22/{mint}",
+    x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+    canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
+    onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
     origins,
     playableGames,
     readOnlyOrPausedGames,
@@ -1224,6 +1239,8 @@ export function buildDynamicWaresPayload(
       chi1SnapshotReady: ctx.chi1Healthy,
       liveUsdPer1k: Number(ctx.pricing.effectiveCostPer1k.toFixed(3)),
       treasuryAta: TREASURY_USDC_ATA,
+      x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+      canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
     },
     topEvHeader,
   };
@@ -1304,6 +1321,8 @@ export function buildFallbackWaresPayload(
       chi1SnapshotReady: ctx.chi1Healthy,
       liveUsdPer1k: eff1k,
       treasuryAta: TREASURY_USDC_ATA,
+      x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+      canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
     },
     topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k;holosol:snapshots=live`),
   };

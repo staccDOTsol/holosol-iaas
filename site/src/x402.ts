@@ -46,7 +46,7 @@ export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 export const USDC_MAINNET_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const NATIVE_SOL_ASSET = "So11111111111111111111111111111111111111112";
 export const ELYSIUM_CAIP2 = "eip155:99901";
-export const ESCROW_PROGRAM_ID = "HoLoEscrow111111111111111111111111111111111";
+export const ESCROW_PROGRAM_ID = "4GMGc9aorW8GAWhAY3GrskuEX5PWnxwka9XGvYvz8Fvj";
 export const TREASURY_EVM_DEFAULT = "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1";
 export const ERC20_TRANSFER_TOPIC0 =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -414,7 +414,7 @@ export async function getNativeSpotUsdPrice(symbol: string, nowMs = Date.now()):
 
 export const FREE_TRIAL_LIMIT = 5;
 export const FREE_TRIAL_WINDOW_MS = 10 * 60 * 1000;
-export const DROPOFF_ACTIVE_WINDOW_MS = 60 * 60 * 1000; // 60m active rolling window for funnel dropoffs
+export const DROPOFF_ACTIVE_WINDOW_MS = 15 * 60 * 1000; // 15m active rolling window for funnel dropoffs
 export const BARE_METAL_SOLANA_READ_METHODS = new Set<string>([
   "getSlot",
   "getBlockHeight",

@@ -1,4 +1,5 @@
 import { DynamicPricingSnapshot, METHOD_CREDIT_WEIGHTS } from "./pricing";
+import { readX402T22Mint } from "./t22-x402";
 import {
   DEFAULT_EVM_UPSTREAMS,
   EVM_CHAIN_IDS_HEX,
@@ -258,6 +259,11 @@ export function buildMcpManifest() {
         name: "holosol_bridge_quote",
         description:
           "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains), returning best net output, fee bps, ETA, and unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+      },
+      {
+        name: "holosol_read_x402_t22",
+        description:
+          "Trustlessly read and verify on-chain Solana Token-2022 doublemint x402 v2 accepts[] terms from a mint pubkey, optionally verifying a base64/JSON HTTP 402 PAYMENT-REQUIRED header byte-for-byte against mainnet state.",
       },
       {
         name: "holosol_rpc_quote",
@@ -721,6 +727,21 @@ export function buildOpenApiSpec() {
       "/api/x402/wares.json": {
         get: { summary: "Fetch Compact Dynamic Aggregate Wares Feed", security: [], responses: { "200": { description: "Compact <=3.5 KiB dynamic wares JSON" } } },
       },
+      "/api/x402/t22/{mint}": {
+        get: {
+          summary: "Read On-Chain Token-2022 x402 v2 Terms",
+          security: [],
+          parameters: [
+            { name: "mint", in: "path", required: true, schema: { type: "string" } },
+            { name: "verifyHeader", in: "query", required: false, schema: { type: "string" } },
+          ],
+          responses: {
+            "200": { description: "Parsed on-chain Token-2022 x402 v2 spec and optional byte-exact header verification" },
+            "400": { description: "Invalid Solana Base58 mint pubkey" },
+            "404": { description: "Mint account not found on Solana mainnet" },
+          },
+        },
+      },
       "/api/x402/bridge/quote": {
         get: { summary: "Fetch Cross-Chain Bridge Quote Endpoint Metadata", security: [], responses: { "200": { description: "Supported chains and schema JSON" } } },
         post: {
@@ -1019,6 +1040,19 @@ export async function handleMcpPost(
               },
             },
             {
+              name: "holosol_read_x402_t22",
+              description:
+                "Trustlessly read on-chain Solana Token-2022 doublemint x402 v2 accepts[] terms for a mint pubkey and optionally verify an HTTP 402 PAYMENT-REQUIRED header byte-for-byte against Solana mainnet state.",
+              inputSchema: {
+                type: "object",
+                required: ["mint"],
+                properties: {
+                  mint: { type: "string", description: "Solana Base58 Token-2022 mint pubkey (or meta PDA)" },
+                  verifyHeader: { type: "string", description: "Optional base64 or JSON PAYMENT-REQUIRED header to verify byte-for-byte" },
+                },
+              },
+            },
+            {
               name: "holosol_rpc_quote",
               description: "Alias of holosol_quote.",
               inputSchema: {
@@ -1195,55 +1229,30 @@ export async function handleMcpPost(
       );
     }
 
-    if (name === "holosol_bridge_quote") {
-      if (!arenaHooks?.computeBridgeQuote) {
+    if (name === "holosol_read_x402_t22") {
+      const mint = typeof args.mint === "string" ? args.mint.trim() : "";
+      const verifyHeader = typeof args.verifyHeader === "string" ? args.verifyHeader : undefined;
+      if (!mint) {
         return Response.json(
-          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "Bridge quoter unavailable" }] } },
+          {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: "Missing required 'mint' Base58 Solana pubkey" }],
+            },
+          },
           { headers: cors }
         );
       }
-      const fwdHeaders = new Headers({ "content-type": "application/json" });
-      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
-        const val = request.headers.get(hName);
-        if (val) fwdHeaders.set(hName, val);
-      }
-      if (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())) {
-        fwdHeaders.set("x-holosol-session", args.sessionToken.trim());
-      }
-      const bodyPayload = {
-        fromChain: typeof args.fromChain === "string" ? args.fromChain : "",
-        toChain: typeof args.toChain === "string" ? args.toChain : "",
-        fromToken: typeof args.fromToken === "string" ? args.fromToken : "",
-        toToken: typeof args.toToken === "string" ? args.toToken : "",
-        amount: typeof args.amount === "string" || typeof args.amount === "number" ? String(args.amount) : "",
-        ...(typeof args.sender === "string" ? { sender: args.sender } : {}),
-        ...(typeof args.recipient === "string" ? { recipient: args.recipient } : {}),
-      };
-      const synthReq = new Request("https://holosol.xyz/api/x402/bridge/quote", {
-        method: "POST",
-        headers: fwdHeaders,
-        body: JSON.stringify(bodyPayload),
-      });
-      const brResp = await handleBridgeQuotePost(
-        synthReq,
-        env,
-        runtime,
-        activeBurnUsdPerHr,
-        arenaHooks.computeBridgeQuote
-      );
-      const brJson = (await brResp.json().catch(() => ({}))) as Record<string, unknown>;
-      const out =
-        brResp.status === 200
-          ? { ok: true, ...brJson, waresPointer }
-          : brResp.status === 402
-            ? { paymentRequired: true, httpStatus: 402, ...brJson, waresPointer }
-            : { ok: false, httpStatus: brResp.status, ...brJson, waresPointer };
+      const res = await readX402T22Mint(mint, env, runtime, verifyHeader);
+      const out = { ...res, waresPointer };
       return Response.json(
         {
           jsonrpc: "2.0",
           id,
           result: {
-            ...(brResp.status >= 400 && brResp.status !== 402 ? { isError: true } : {}),
+            ...(res.ok ? {} : { isError: true }),
             content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
             structuredContent: out,
           },
