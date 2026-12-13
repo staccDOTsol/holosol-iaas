@@ -2141,6 +2141,20 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .agent-grid { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .schema-out { display:none; margin:8px 0 0; background:#06090f; border:1px solid #1b3648; border-radius:6px; padding:8px; font-size:10.5px; color:#bceeff; max-height:220px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
   .schema-out.open { display:block; }
+  .wm-backdrop { display:none; position:fixed; inset:0; background:rgba(4,7,14,0.82); z-index:9999; align-items:center; justify-content:center; padding:12px; }
+  .wm-backdrop.open { display:flex; }
+  .wm-box { background:#0c1320; border:1px solid #243652; border-radius:12px; width:100%; max-width:360px; padding:14px; box-shadow:0 18px 48px rgba(0,0,0,0.65); }
+  .wm-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }
+  .wm-title { font-size:13px; font-weight:900; color:#eef4ff; letter-spacing:0.04em; text-transform:uppercase; }
+  .wm-x { background:#131d2e; border:1px solid #263650; color:#9eb2cc; border-radius:6px; padding:2px 8px; cursor:pointer; font:800 12px inherit; }
+  .wm-list { display:flex; flex-direction:column; gap:7px; max-height:60vh; overflow-y:auto; }
+  .wm-item { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; background:#09101b; border:1px solid #1f314a; border-radius:8px; padding:9px 11px; color:#e6eefc; font:800 12px inherit; cursor:pointer; text-align:left; text-decoration:none; }
+  .wm-item:hover { border-color:var(--acc); background:#0c1e1b; }
+  .wm-item-l { display:flex; align-items:center; gap:8px; min-width:0; }
+  .wm-ico { width:20px; height:20px; border-radius:5px; object-fit:contain; flex-shrink:0; background:#142033; display:inline-flex; align-items:center; justify-content:center; font-size:10px; font-weight:900; color:var(--acc); }
+  .wm-foot { margin-top:10px; display:flex; justify-content:space-between; align-items:center; font-size:10.5px; color:var(--mut); }
+  .btn-w-badge { display:none; background:#091f19; color:var(--acc); border:1px solid #265f4b; border-radius:7px; padding:6px 9px; font:800 11px inherit; cursor:pointer; white-space:nowrap; }
+  .btn-w-badge.on { display:inline-flex; align-items:center; gap:5px; }
 </style>
 </head>
 <body>
@@ -2161,6 +2175,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
       </div>
       <button id="wallet-unlock-btn" class="btn-wallet" type="button">Unlock $0.01 (Wallet) -&gt;</button>
+      <button id="wallet-switch-pill" class="btn-w-badge" type="button" title="Switch or disconnect wallet"></button>
       <button id="copy-rpc-btn" class="btn-probe" type="button">Copy RPC URL</button>
       <button id="fire-500-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
     </div>
@@ -2747,17 +2762,220 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     return out;
   }
 
-  async function runWalletUnlock(){
+  function u8ToB58(bytes){
+    var A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    var d = [0];
+    for (var i = 0; i < bytes.length; i++) {
+      var c = bytes[i];
+      for (var j = 0; j < d.length; j++) { c += d[j] << 8; d[j] = c % 58; c = (c / 58) | 0; }
+      while (c > 0) { d.push(c % 58); c = (c / 58) | 0; }
+    }
+    var out = "";
+    for (var k = 0; k < bytes.length && bytes[k] === 0; k++) out += "1";
+    for (var m = d.length - 1; m >= 0; m--) out += A[d[m]];
+    return out;
+  }
+
+  var stdSolWallets = [];
+  var eip6963Wallets = [];
+  var activeConnectedWallet = null;
+
+  function registerStdWallet(w){
+    if (!w || !w.name || !w.features) return;
+    if (!w.features["standard:connect"] || !w.features["solana:signAndSendTransaction"]) return;
+    var key = String(w.name).toLowerCase();
+    for (var i = 0; i < stdSolWallets.length; i++) {
+      if (String(stdSolWallets[i].name).toLowerCase() === key) return;
+    }
+    stdSolWallets.push(w);
+  }
+  try {
+    if (Array.isArray(navigator.wallets)) {
+      for (var wi = 0; wi < navigator.wallets.length; wi++) registerStdWallet(navigator.wallets[wi]);
+    }
+    window.addEventListener("wallet-standard:register-wallet", function(ev){
+      if (ev && typeof ev.detail === "function") {
+        try { ev.detail({ register: function(){ for (var a = 0; a < arguments.length; a++) registerStdWallet(arguments[a]); } }); } catch (_) {}
+      }
+    });
+    window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", {
+      detail: { register: function(){ for (var a = 0; a < arguments.length; a++) registerStdWallet(arguments[a]); } }
+    }));
+  } catch (_) {}
+
+  function registerEip6963(detail){
+    if (!detail || !detail.info || !detail.provider) return;
+    var id = String(detail.info.rdns || detail.info.name || "").toLowerCase();
+    if (!id) return;
+    for (var i = 0; i < eip6963Wallets.length; i++) {
+      if (eip6963Wallets[i].id === id) return;
+    }
+    eip6963Wallets.push({
+      id: id,
+      kind: "evm",
+      name: String(detail.info.name || id),
+      icon: typeof detail.info.icon === "string" ? detail.info.icon : "",
+      provider: detail.provider
+    });
+  }
+  try {
+    window.addEventListener("eip6963:announceProvider", function(ev){ if (ev && ev.detail) registerEip6963(ev.detail); });
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
+  } catch (_) {}
+
+  function discoverSolanaWallets(){
+    var out = [];
+    var seenNames = {};
+    var seenRefs = [];
+    function addSol(entry){
+      var key = String(entry.name || "").trim().toLowerCase();
+      if (!key || seenNames[key]) return;
+      if (entry.provider && seenRefs.indexOf(entry.provider) !== -1) return;
+      seenNames[key] = true;
+      if (entry.provider) seenRefs.push(entry.provider);
+      out.push(entry);
+    }
+    for (var i = 0; i < stdSolWallets.length; i++) {
+      var sw = stdSolWallets[i];
+      addSol({ id: "std:" + String(sw.name).toLowerCase(), kind: "solana", isStandard: true, name: String(sw.name), icon: typeof sw.icon === "string" ? sw.icon : "", wallet: sw, provider: sw });
+    }
+    var legacy = [
+      { name: "Backpack", prov: window.backpack && window.backpack.solana ? window.backpack.solana : (window.xnft && window.xnft.solana ? window.xnft.solana : null) },
+      { name: "Brave Wallet", prov: window.braveSolana || null },
+      { name: "Coinbase Wallet", prov: window.coinbaseSolana || null },
+      { name: "Glow", prov: window.glowSolana || null },
+      { name: "OKX Wallet", prov: window.okxwallet && window.okxwallet.solana ? window.okxwallet.solana : null },
+      { name: "Phantom", prov: window.phantom && window.phantom.solana ? window.phantom.solana : null },
+      { name: "Solflare", prov: window.solflare || null }
+    ];
+    for (var j = 0; j < legacy.length; j++) {
+      if (legacy[j].prov && typeof legacy[j].prov.connect === "function") {
+        addSol({ id: "sol:" + legacy[j].name.toLowerCase(), kind: "solana", isStandard: false, name: legacy[j].name, icon: "", provider: legacy[j].prov });
+      }
+    }
+    if (window.solana && typeof window.solana.connect === "function" && seenRefs.indexOf(window.solana) === -1) {
+      var gName = window.solana.isBackpack ? "Backpack" : window.solana.isSolflare ? "Solflare" : window.solana.isBraveWallet ? "Brave Wallet" : window.solana.isCoinbaseWallet ? "Coinbase Wallet" : window.solana.isPhantom ? "Phantom" : "Solana Wallet";
+      addSol({ id: "sol:" + gName.toLowerCase(), kind: "solana", isStandard: false, name: gName, icon: "", provider: window.solana });
+    }
+    return out;
+  }
+
+  function discoverEvmWallets(){
+    var out = eip6963Wallets.slice();
+    var seenRefs = out.map(function(x){ return x.provider; });
+    var seenNames = {};
+    for (var i = 0; i < out.length; i++) seenNames[out[i].name.toLowerCase()] = true;
+    var eth = window.ethereum;
+    var list = eth && Array.isArray(eth.providers) && eth.providers.length ? eth.providers : (eth ? [eth] : []);
+    for (var j = 0; j < list.length; j++) {
+      var p = list[j];
+      if (!p || typeof p.request !== "function" || seenRefs.indexOf(p) !== -1) continue;
+      var nm = p.isRabby ? "Rabby Wallet" : p.isCoinbaseWallet ? "Coinbase Wallet" : p.isBraveWallet ? "Brave Wallet" : p.isBackpack ? "Backpack EVM" : p.isOkxWallet ? "OKX Wallet" : p.isRainbow ? "Rainbow" : p.isPhantom ? "Phantom EVM" : p.isMetaMask ? "MetaMask" : "EVM Wallet";
+      if (seenNames[nm.toLowerCase()]) continue;
+      seenNames[nm.toLowerCase()] = true;
+      seenRefs.push(p);
+      out.push({ id: "evm:" + nm.toLowerCase(), kind: "evm", name: nm, icon: "", provider: p });
+    }
+    return out;
+  }
+
+  function ensureWalletModal(){
+    var m = document.getElementById("holo-wallet-modal");
+    if (m) return m;
+    m = document.createElement("div");
+    m.id = "holo-wallet-modal";
+    m.className = "wm-backdrop";
+    m.setAttribute("role", "dialog");
+    m.setAttribute("aria-modal", "true");
+    m.setAttribute("aria-label", "Select Wallet");
+    m.innerHTML = '<div class="wm-box"><div class="wm-head"><span class="wm-title">Connect Wallet</span><button type="button" class="wm-x" id="wm-close-btn">X</button></div><div class="wm-list" id="wm-list"></div><div class="wm-foot"><span id="wm-foot-note">Wallet Standard + EIP-6963</span><button type="button" class="wm-x" id="wm-disc-btn" style="display:none">Disconnect</button></div></div>';
+    document.body.appendChild(m);
+    m.addEventListener("click", function(ev){ if (ev.target === m) closeWalletModal(); });
+    document.getElementById("wm-close-btn").addEventListener("click", closeWalletModal);
+    document.getElementById("wm-disc-btn").addEventListener("click", function(){
+      try { localStorage.removeItem("holosol_sol_wallet"); localStorage.removeItem("holosol_evm_wallet"); } catch (_) {}
+      activeConnectedWallet = null;
+      var pill = document.getElementById("wallet-switch-pill");
+      if (pill) { pill.classList.remove("on"); pill.textContent = ""; }
+      var btn = document.getElementById("wallet-unlock-btn");
+      if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
+      closeWalletModal();
+    });
+    document.addEventListener("keydown", function(ev){ if (ev.key === "Escape") closeWalletModal(); });
+    return m;
+  }
+
+  function closeWalletModal(){
+    var m = document.getElementById("holo-wallet-modal");
+    if (m) m.classList.remove("open");
+  }
+
+  function openWalletModal(wallets, onSelect){
+    var m = ensureWalletModal();
+    var listEl = document.getElementById("wm-list");
+    var discBtn = document.getElementById("wm-disc-btn");
+    if (discBtn) discBtn.style.display = activeConnectedWallet ? "inline-block" : "none";
+    listEl.innerHTML = "";
+    if (wallets.length > 0) {
+      for (var i = 0; i < wallets.length; i++) {
+        (function(w){
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "wm-item";
+          b.setAttribute("data-wallet-name", w.name);
+          b.setAttribute("data-wallet-kind", w.kind);
+          var ico = w.icon ? '<img class="wm-ico" src="' + esc(w.icon) + '" alt=""/>' : '<span class="wm-ico">' + esc(w.name.slice(0, 2).toUpperCase()) + '</span>';
+          b.innerHTML = '<span class="wm-item-l">' + ico + '<span>' + esc(w.name) + '</span></span><span class="pill ' + (w.kind === "evm" ? "pill-cyan" : "") + '">' + (w.kind === "evm" ? "BASE EVM" : "SOLANA") + '</span>';
+          b.addEventListener("click", function(){ closeWalletModal(); onSelect(w); });
+          listEl.appendChild(b);
+        })(wallets[i]);
+      }
+    } else {
+      var opts = [
+        { name: "Dialect Blink (Any Solana Wallet)", tag: "1-TAP", href: "https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock" },
+        { name: "Backpack Wallet", tag: "SOL+EVM", href: "https://backpack.app/" },
+        { name: "Solflare Wallet", tag: "SOLANA", href: "https://solflare.com/" },
+        { name: "Phantom Wallet", tag: "SOL+EVM", href: "https://phantom.app/" },
+        { name: "Rabby Wallet", tag: "EVM", href: "https://rabby.io/" },
+        { name: "Jupiter Mobile", tag: "SOLANA", href: "https://jup.ag/mobile" }
+      ];
+      for (var k = 0; k < opts.length; k++) {
+        var a = document.createElement("a");
+        a.className = "wm-item";
+        a.href = opts[k].href;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.innerHTML = '<span class="wm-item-l"><span class="wm-ico">' + esc(opts[k].name.slice(0, 2).toUpperCase()) + '</span><span>' + esc(opts[k].name) + '</span></span><span class="pill">' + esc(opts[k].tag) + '</span>';
+        listEl.appendChild(a);
+      }
+      sendPulseBeacon("ui_cta", "", 0);
+    }
+    m.classList.add("open");
+  }
+
+  async function executeWalletUnlock(w){
     var box = document.getElementById("hero-instant-out");
     var btn = document.getElementById("wallet-unlock-btn");
-    if (box) { box.classList.add("open"); }
-    var solProv = (window.phantom && window.phantom.solana) || (window.backpack && window.backpack.solana) || window.solflare || window.solana;
-    if (solProv) {
-      if (btn) btn.textContent = "Connecting Wallet...";
+    var pill = document.getElementById("wallet-switch-pill");
+    if (box) box.classList.add("open");
+    if (w.kind === "solana") {
+      try { localStorage.setItem("holosol_sol_wallet", w.name); } catch (_) {}
+      if (btn) btn.textContent = "Connecting " + w.name + "...";
       try {
-        var conn = await solProv.connect();
-        var pk = (conn && conn.publicKey ? conn.publicKey : solProv.publicKey).toString();
-        if (box) box.textContent = "1-TAP SOLANA UNLOCK (" + pk.slice(0, 4) + ".." + pk.slice(-4) + ") · Building pre-simulated $0.01 SOL tx...";
+        var pk = "";
+        var stdAcc = null;
+        if (w.isStandard && w.wallet) {
+          var cRes = await w.wallet.features["standard:connect"].connect();
+          stdAcc = (cRes && cRes.accounts && cRes.accounts[0]) || (w.wallet.accounts && w.wallet.accounts[0]);
+          if (!stdAcc || !stdAcc.address) throw new Error("No account returned by " + w.name);
+          pk = String(stdAcc.address);
+        } else {
+          var conn = await w.provider.connect();
+          pk = (conn && conn.publicKey ? conn.publicKey : w.provider.publicKey).toString();
+        }
+        activeConnectedWallet = { kind: "solana", name: w.name, address: pk };
+        if (pill) { pill.textContent = w.name + " · " + pk.slice(0, 4) + ".." + pk.slice(-4); pill.classList.add("on"); }
+        if (box) box.textContent = w.name.toUpperCase() + " (" + pk.slice(0, 4) + ".." + pk.slice(-4) + ") · Building pre-simulated $0.01 SOL tx...";
         var ar = await fetch("/api/actions/holosol-unlock?asset=sol&usd=0.01", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -2766,14 +2984,21 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
         var aj = await ar.json();
         if (!ar.ok || !aj.transaction) throw new Error(aj.message || aj.error || "Tx build failed");
         var bytes = b64ToU8(aj.transaction);
-        var txObj = bytes;
-        try {
-          var w3 = await import("https://esm.sh/@solana/web3.js@1.98.0");
-          txObj = w3.VersionedTransaction.deserialize(bytes);
-        } catch (_) {}
-        if (btn) btn.textContent = "Approve in Wallet...";
-        var sent = await solProv.signAndSendTransaction(txObj);
-        var sig = typeof sent === "string" ? sent : (sent && sent.signature ? sent.signature : "");
+        if (btn) btn.textContent = "Approve in " + w.name + "...";
+        var sig = "";
+        if (w.isStandard && w.wallet) {
+          var sRes = await w.wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({ transaction: bytes, account: stdAcc, chain: "solana:mainnet" });
+          var first = Array.isArray(sRes) ? sRes[0] : sRes;
+          sig = first && first.signature ? (typeof first.signature === "string" ? first.signature : u8ToB58(first.signature)) : "";
+        } else {
+          var txObj = bytes;
+          try {
+            var w3 = await import("https://esm.sh/@solana/web3.js@1.98.0");
+            txObj = w3.VersionedTransaction.deserialize(bytes);
+          } catch (_) {}
+          var sent = await w.provider.signAndSendTransaction(txObj);
+          sig = typeof sent === "string" ? sent : (sent && sent.signature ? sent.signature : "");
+        }
         if (box) box.textContent = "CONFIRMED " + sig + " · Minting universal 14-chain /s/<token>...";
         var cr = await fetch("/x402/claim", {
           method: "POST",
@@ -2783,44 +3008,71 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
         var cj = await cr.json();
         sendPulseBeacon("x402_paid", sig, 0);
         if (box) {
-          box.innerHTML = "UNLOCKED LIVE · " + pk.slice(0, 4) + ".." + pk.slice(-4) + " · <a href=\\"https://solscan.io/tx/" + encodeURIComponent(sig) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Solscan Tx -&gt;</a> · RPC: " + esc(cj.rpcUrl || "https://holosol.xyz/s/<token>") + " · " + String(cj.creditsRemaining || 200) + " cr";
+          box.innerHTML = "UNLOCKED LIVE (" + esc(w.name) + ") · " + pk.slice(0, 4) + ".." + pk.slice(-4) + " · <a href=\\"https://solscan.io/tx/" + encodeURIComponent(sig) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Solscan Tx -&gt;</a> · RPC: " + esc(cj.rpcUrl || "https://holosol.xyz/s/<token>") + " · " + String(cj.creditsRemaining || 200) + " cr";
         }
         if (btn) btn.textContent = "Unlocked " + pk.slice(0, 4) + ".." + pk.slice(-4);
         pushTape("external", "paid", "WALLET 200", pk.slice(0, 4) + ".." + pk.slice(-4) + " unlocked 14-chain RPC");
         return;
       } catch (e) {
-        if (box) box.textContent = "Wallet unlock error: " + String(e && e.message ? e.message : e);
+        if (box) box.textContent = w.name + " unlock error: " + String(e && e.message ? e.message : e);
         if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
         return;
       }
     }
-    if (window.ethereum) {
-      if (btn) btn.textContent = "Connecting EVM...";
+    if (w.kind === "evm") {
+      try { localStorage.setItem("holosol_evm_wallet", w.id); } catch (_) {}
+      if (btn) btn.textContent = "Connecting " + w.name + "...";
       try {
-        var accs = await window.ethereum.request({ method: "eth_requestAccounts" });
+        var accs = await w.provider.request({ method: "eth_requestAccounts" });
         var from = accs[0];
-        try { await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] }); } catch (_) {}
-        if (btn) btn.textContent = "Approve Base ETH...";
-        var hash = await window.ethereum.request({ method: "eth_sendTransaction", params: [{ from: from, to: "${payToEvm}", value: "0x6280d617a00" }] });
+        activeConnectedWallet = { kind: "evm", name: w.name, address: from };
+        if (pill) { pill.textContent = w.name + " · " + from.slice(0, 6) + ".." + from.slice(-4); pill.classList.add("on"); }
+        try { await w.provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] }); } catch (_) {}
+        if (btn) btn.textContent = "Approve Base ETH (" + w.name + ")...";
+        var hash = await w.provider.request({ method: "eth_sendTransaction", params: [{ from: from, to: "${payToEvm}", value: "0x6280d617a00" }] });
         sendPulseBeacon("x402_paid", hash, 0);
         var cr2 = await fetch("/x402/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chain: "base", txHash: hash }) });
         var cj2 = await cr2.json();
-        if (box) box.innerHTML = "UNLOCKED LIVE (BASE) · <a href=\\"https://basescan.org/tx/" + encodeURIComponent(hash) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Basescan Tx -&gt;</a> · RPC: " + esc(cj2.rpcUrl || "/s/<token>");
+        if (box) box.innerHTML = "UNLOCKED LIVE (" + esc(w.name) + " · BASE) · <a href=\\"https://basescan.org/tx/" + encodeURIComponent(hash) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Basescan Tx -&gt;</a> · RPC: " + esc(cj2.rpcUrl || "/s/<token>");
         if (btn) btn.textContent = "Unlocked " + from.slice(0, 6) + ".." + from.slice(-4);
         return;
       } catch (e2) {
-        if (box) box.textContent = "EVM unlock error: " + String(e2 && e2.message ? e2.message : e2);
+        if (box) box.textContent = w.name + " EVM unlock error: " + String(e2 && e2.message ? e2.message : e2);
         if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
         return;
       }
     }
-    sendPulseBeacon("ui_cta", "", 0);
-    if (box) box.innerHTML = "No browser wallet detected. Opening 1-tap Dialect Blink: <a href=\\"https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Unlock via Blink -&gt;</a>";
-    window.open("https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock", "_blank", "noopener");
+  }
+
+  function runWalletUnlock(forceModal){
+    var all = discoverSolanaWallets().concat(discoverEvmWallets());
+    if (forceModal === true) {
+      openWalletModal(all, executeWalletUnlock);
+      return;
+    }
+    var savedSol = "", savedEvm = "";
+    try { savedSol = localStorage.getItem("holosol_sol_wallet") || ""; savedEvm = localStorage.getItem("holosol_evm_wallet") || ""; } catch (_) {}
+    if (savedSol) {
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].kind === "solana" && all[i].name.toLowerCase() === savedSol.toLowerCase()) { executeWalletUnlock(all[i]); return; }
+      }
+    }
+    if (savedEvm) {
+      for (var j = 0; j < all.length; j++) {
+        if (all[j].kind === "evm" && all[j].id === savedEvm) { executeWalletUnlock(all[j]); return; }
+      }
+    }
+    if (all.length === 1) {
+      executeWalletUnlock(all[0]);
+      return;
+    }
+    openWalletModal(all, executeWalletUnlock);
   }
 
   var walletBtn = document.getElementById("wallet-unlock-btn");
-  if (walletBtn) walletBtn.addEventListener("click", runWalletUnlock);
+  if (walletBtn) walletBtn.addEventListener("click", function(){ runWalletUnlock(false); });
+  var walletSwitchPill = document.getElementById("wallet-switch-pill");
+  if (walletSwitchPill) walletSwitchPill.addEventListener("click", function(){ runWalletUnlock(true); });
 
   var shareFlexBtn = document.getElementById("share-flex-btn");
   if (shareFlexBtn) {

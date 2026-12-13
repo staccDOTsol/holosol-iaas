@@ -2715,6 +2715,16 @@ input{flex:1;min-width:200px}
 .out{background:#05080e;border:1px solid #1e6b4a;border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;margin-top:10px;display:none}
 .note{font-size:11px;color:var(--m);margin-top:6px}
 details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
+.wm-bg{display:none;position:fixed;inset:0;background:rgba(4,7,14,.84);z-index:9999;align-items:center;justify-content:center;padding:12px}
+.wm-bg.open{display:flex}
+.wm-box{background:#0e1522;border:1px solid #253857;border-radius:12px;width:100%;max-width:360px;padding:14px}
+.wm-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-weight:900;font-size:13px;text-transform:uppercase}
+.wm-list{display:flex;flex-direction:column;gap:7px;max-height:60vh;overflow-y:auto}
+.wm-btn{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;background:#08101c;border:1px solid #1f2e48;border-radius:8px;padding:9px 11px;color:var(--t);font:800 12px inherit;cursor:pointer;text-decoration:none;text-align:left}
+.wm-btn:hover{border-color:var(--g);background:#0c1e1a}
+.wm-l{display:flex;align-items:center;gap:8px}
+.wm-ico{width:20px;height:20px;border-radius:5px;object-fit:contain;background:#132238;display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:900;color:var(--g)}
+.wm-ft{margin-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:10.5px;color:var(--m)}
 </style>
 </head>
 <body>
@@ -2735,7 +2745,7 @@ details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
     <div class="row" style="margin-top:10px">
       <button class="btn" id="sol-unlock-btn" type="button">UNLOCK $0.01 SOL (WALLET) -&gt;</button>
       <button class="btn2" id="evm-unlock-btn" type="button">UNLOCK $0.01 BASE ETH</button>
-      <span class="pill" id="w-status" style="display:none"></span>
+      <button class="pill" id="w-status" type="button" style="display:none;cursor:pointer" title="Switch or disconnect wallet"></button>
     </div>
     <div class="note">Solana treasury ${env.TREASURY_SOL.slice(0, 8)}.. · EVM ${payToEvm.slice(0, 10)}.. · Pre-simulated · Non-custodial · Auto-mints universal /s/&lt;token&gt;</div>
     <div id="w-out" class="out"></div>
@@ -2770,56 +2780,152 @@ document.getElementById('share-btn').onclick=function(){
   beacon('ui_cta','');
 };
 function b64ToBytes(b64){var bin=atob(b64),out=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;}
-document.getElementById('sol-unlock-btn').onclick=async function(){
+function u8ToB58(bytes){var A='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz',d=[0];for(var i=0;i<bytes.length;i++){var c=bytes[i];for(var j=0;j<d.length;j++){c+=d[j]<<8;d[j]=c%58;c=(c/58)|0;}while(c>0){d.push(c%58);c=(c/58)|0;}}var s='';for(var k=0;k<bytes.length&&bytes[k]===0;k++)s+='1';for(var m=d.length-1;m>=0;m--)s+=A[d[m]];return s;}
+function escHtml(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+var stdSol=[],eip6963=[],connectedKind='';
+function regStd(w){if(!w||!w.name||!w.features||!w.features['standard:connect']||!w.features['solana:signAndSendTransaction'])return;var k=String(w.name).toLowerCase();for(var i=0;i<stdSol.length;i++)if(String(stdSol[i].name).toLowerCase()===k)return;stdSol.push(w);}
+try{if(Array.isArray(navigator.wallets))for(var i=0;i<navigator.wallets.length;i++)regStd(navigator.wallets[i]);window.addEventListener('wallet-standard:register-wallet',function(ev){if(ev&&typeof ev.detail==='function'){try{ev.detail({register:function(){for(var a=0;a<arguments.length;a++)regStd(arguments[a]);}});}catch(_){}}});window.dispatchEvent(new CustomEvent('wallet-standard:app-ready',{detail:{register:function(){for(var a=0;a<arguments.length;a++)regStd(arguments[a]);}}}));}catch(_){}
+function regEip(d){if(!d||!d.info||!d.provider)return;var id=String(d.info.rdns||d.info.name||'').toLowerCase();if(!id)return;for(var i=0;i<eip6963.length;i++)if(eip6963[i].id===id)return;eip6963.push({id:id,kind:'evm',name:String(d.info.name||id),icon:typeof d.info.icon==='string'?d.info.icon:'',provider:d.provider});}
+try{window.addEventListener('eip6963:announceProvider',function(ev){if(ev&&ev.detail)regEip(ev.detail);});window.dispatchEvent(new Event('eip6963:requestProvider'));}catch(_){}
+function getSolWallets(){
+  var out=[],sn={},sr=[];
+  function add(x){var k=String(x.name||'').toLowerCase();if(!k||sn[k])return;if(x.provider&&sr.indexOf(x.provider)!==-1)return;sn[k]=true;if(x.provider)sr.push(x.provider);out.push(x);}
+  for(var i=0;i<stdSol.length;i++){var w=stdSol[i];add({id:'std:'+String(w.name).toLowerCase(),kind:'solana',isStd:true,name:String(w.name),icon:typeof w.icon==='string'?w.icon:'',wallet:w,provider:w});}
+  var leg=[
+    {name:'Backpack',p:window.backpack&&window.backpack.solana?window.backpack.solana:(window.xnft&&window.xnft.solana?window.xnft.solana:null)},
+    {name:'Brave Wallet',p:window.braveSolana||null},
+    {name:'Coinbase Wallet',p:window.coinbaseSolana||null},
+    {name:'Glow',p:window.glowSolana||null},
+    {name:'OKX Wallet',p:window.okxwallet&&window.okxwallet.solana?window.okxwallet.solana:null},
+    {name:'Phantom',p:window.phantom&&window.phantom.solana?window.phantom.solana:null},
+    {name:'Solflare',p:window.solflare||null}
+  ];
+  for(var j=0;j<leg.length;j++)if(leg[j].p&&typeof leg[j].p.connect==='function')add({id:'sol:'+leg[j].name.toLowerCase(),kind:'solana',isStd:false,name:leg[j].name,icon:'',provider:leg[j].p});
+  if(window.solana&&typeof window.solana.connect==='function'&&sr.indexOf(window.solana)===-1){var gn=window.solana.isBackpack?'Backpack':window.solana.isSolflare?'Solflare':window.solana.isBraveWallet?'Brave Wallet':window.solana.isCoinbaseWallet?'Coinbase Wallet':window.solana.isPhantom?'Phantom':'Solana Wallet';add({id:'sol:'+gn.toLowerCase(),kind:'solana',isStd:false,name:gn,icon:'',provider:window.solana});}
+  return out;
+}
+function getEvmWallets(){
+  var out=eip6963.slice(),sr=out.map(function(x){return x.provider;}),sn={};
+  for(var i=0;i<out.length;i++)sn[out[i].name.toLowerCase()]=true;
+  var eth=window.ethereum,list=eth&&Array.isArray(eth.providers)&&eth.providers.length?eth.providers:(eth?[eth]:[]);
+  for(var j=0;j<list.length;j++){var p=list[j];if(!p||typeof p.request!=='function'||sr.indexOf(p)!==-1)continue;var nm=p.isRabby?'Rabby Wallet':p.isCoinbaseWallet?'Coinbase Wallet':p.isBraveWallet?'Brave Wallet':p.isBackpack?'Backpack EVM':p.isOkxWallet?'OKX Wallet':p.isRainbow?'Rainbow':p.isPhantom?'Phantom EVM':p.isMetaMask?'MetaMask':'EVM Wallet';if(sn[nm.toLowerCase()])continue;sn[nm.toLowerCase()]=true;sr.push(p);out.push({id:'evm:'+nm.toLowerCase(),kind:'evm',name:nm,icon:'',provider:p});}
+  return out;
+}
+function closeWm(){var m=document.getElementById('holo-wallet-modal');if(m)m.classList.remove('open');}
+function openWm(title,wallets,kind,onPick){
+  var m=document.getElementById('holo-wallet-modal');
+  if(!m){
+    m=document.createElement('div');m.id='holo-wallet-modal';m.className='wm-bg';m.setAttribute('role','dialog');m.setAttribute('aria-modal','true');
+    m.innerHTML='<div class="wm-box"><div class="wm-top"><span id="wm-t"></span><button class="mini" id="wm-x" type="button">X</button></div><div class="wm-list" id="wm-l"></div><div class="wm-ft"><span>Wallet Standard + EIP-6963</span><button class="mini" id="wm-d" type="button" style="display:none">Disconnect</button></div></div>';
+    document.body.appendChild(m);
+    m.onclick=function(ev){if(ev.target===m)closeWm();};
+    document.getElementById('wm-x').onclick=closeWm;
+    document.getElementById('wm-d').onclick=function(){try{localStorage.removeItem('holosol_sol_wallet');localStorage.removeItem('holosol_evm_wallet');}catch(_){}connectedKind='';var ws=document.getElementById('w-status');ws.style.display='none';ws.textContent='';closeWm();};
+    document.addEventListener('keydown',function(ev){if(ev.key==='Escape')closeWm();});
+  }
+  document.getElementById('wm-t').textContent=title;
+  document.getElementById('wm-d').style.display=connectedKind?'inline-block':'none';
+  var l=document.getElementById('wm-l');l.innerHTML='';
+  if(wallets.length>0){
+    for(var i=0;i<wallets.length;i++)(function(w){
+      var b=document.createElement('button');b.type='button';b.className='wm-btn';b.setAttribute('data-wallet-name',w.name);b.setAttribute('data-wallet-kind',w.kind);
+      var ic=w.icon?'<img class="wm-ico" src="'+escHtml(w.icon)+'" alt=""/>':'<span class="wm-ico">'+escHtml(w.name.slice(0,2).toUpperCase())+'</span>';
+      b.innerHTML='<span class="wm-l">'+ic+'<span>'+escHtml(w.name)+'</span></span><span class="pill">'+(w.kind==='evm'?'EVM':'SOL')+'</span>';
+      b.onclick=function(){closeWm();onPick(w);};
+      l.appendChild(b);
+    })(wallets[i]);
+  }else{
+    var fb=kind==='evm'
+      ?[{n:'Rabby Wallet',t:'EVM',u:'https://rabby.io/'},{n:'MetaMask',t:'EVM',u:'https://metamask.io/'},{n:'Coinbase Wallet',t:'EVM',u:'https://www.coinbase.com/wallet'},{n:'Backpack Wallet',t:'EVM+SOL',u:'https://backpack.app/'}]
+      :[{n:'Dialect Blink (Any Solana Wallet)',t:'1-TAP',u:'https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock'},{n:'Backpack Wallet',t:'SOLANA',u:'https://backpack.app/'},{n:'Solflare Wallet',t:'SOLANA',u:'https://solflare.com/'},{n:'Phantom Wallet',t:'SOLANA',u:'https://phantom.app/'},{n:'Jupiter Mobile',t:'SOLANA',u:'https://jup.ag/mobile'}];
+    for(var k=0;k<fb.length;k++){
+      var a=document.createElement('a');a.className='wm-btn';a.href=fb[k].u;a.target='_blank';a.rel='noopener';
+      a.innerHTML='<span class="wm-l"><span class="wm-ico">'+escHtml(fb[k].n.slice(0,2).toUpperCase())+'</span><span>'+escHtml(fb[k].n)+'</span></span><span class="pill">'+escHtml(fb[k].t)+'</span>';
+      l.appendChild(a);
+    }
+    beacon('ui_cta','');
+  }
+  m.classList.add('open');
+}
+async function execSolUnlock(w){
   var o=document.getElementById('w-out'),ws=document.getElementById('w-status');
   o.style.display='block';
-  var prov=(window.phantom&&window.phantom.solana)||(window.backpack&&window.backpack.solana)||window.solflare||window.solana;
-  if(!prov){
-    o.innerHTML='No Solana browser wallet detected. Opening 1-tap Dialect Blink... <a href="https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock" target="_blank" rel="noopener" style="color:#45f59c">Open Blink -&gt;</a>';
-    window.open('https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock','_blank','noopener');
-    beacon('ui_cta','');return;
-  }
+  try{localStorage.setItem('holosol_sol_wallet',w.name);}catch(_){}
   try{
-    o.textContent='1/3 Connecting browser wallet...';
-    var conn=await prov.connect();
-    var pk=(conn&&conn.publicKey?conn.publicKey:prov.publicKey).toString();
-    ws.style.display='inline-block';ws.textContent=pk.slice(0,4)+'..'+pk.slice(-4);
+    o.textContent='1/3 Connecting '+w.name+'...';
+    var pk='',stdAcc=null;
+    if(w.isStd&&w.wallet){
+      var cr0=await w.wallet.features['standard:connect'].connect();
+      stdAcc=(cr0&&cr0.accounts&&cr0.accounts[0])||(w.wallet.accounts&&w.wallet.accounts[0]);
+      if(!stdAcc||!stdAcc.address)throw new Error('No account returned by '+w.name);
+      pk=String(stdAcc.address);
+    }else{
+      var conn=await w.provider.connect();
+      pk=(conn&&conn.publicKey?conn.publicKey:w.provider.publicKey).toString();
+    }
+    connectedKind='solana';
+    ws.style.display='inline-block';ws.textContent=w.name+' · '+pk.slice(0,4)+'..'+pk.slice(-4);
     o.textContent='2/3 Building pre-simulated $0.01 SOL unlock tx...';
     var ar=await fetch('/api/actions/holosol-unlock?asset=sol&usd=0.01',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({account:pk})});
     var aj=await ar.json();
     if(!ar.ok||!aj.transaction)throw new Error(aj.message||aj.error||'Tx build failed');
     var rawBytes=b64ToBytes(aj.transaction);
-    var txObj=rawBytes;
-    try{var w3=await import('https://esm.sh/@solana/web3.js@1.98.0');txObj=w3.VersionedTransaction.deserialize(rawBytes);}catch(_){}
-    o.textContent='3/3 Approve in wallet...';
-    var sent=await prov.signAndSendTransaction(txObj);
-    var sig=typeof sent==='string'?sent:(sent&&sent.signature?sent.signature:'');
+    o.textContent='3/3 Approve in '+w.name+'...';
+    var sig='';
+    if(w.isStd&&w.wallet){
+      var sr0=await w.wallet.features['solana:signAndSendTransaction'].signAndSendTransaction({transaction:rawBytes,account:stdAcc,chain:'solana:mainnet'});
+      var f0=Array.isArray(sr0)?sr0[0]:sr0;
+      sig=f0&&f0.signature?(typeof f0.signature==='string'?f0.signature:u8ToB58(f0.signature)):'';
+    }else{
+      var txObj=rawBytes;
+      try{var w3=await import('https://esm.sh/@solana/web3.js@1.98.0');txObj=w3.VersionedTransaction.deserialize(rawBytes);}catch(_){}
+      var sent=await w.provider.signAndSendTransaction(txObj);
+      sig=typeof sent==='string'?sent:(sent&&sent.signature?sent.signature:'');
+    }
     o.textContent='Confirmed '+sig+' · Claiming universal /s/<token>...';
     var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:'solana',txSig:sig})});
     var cj=await cr.json();
     beacon('x402_paid',sig);
-    o.innerHTML='UNLOCKED LIVE · <a href="https://solscan.io/tx/'+sig+'" target="_blank" rel="noopener" style="color:#45f59c">Solscan Tx -&gt;</a>\\n'+JSON.stringify(cj,null,2);
-  }catch(e){o.textContent='Wallet unlock error: '+(e&&e.message?e.message:String(e));}
-};
-document.getElementById('evm-unlock-btn').onclick=async function(){
+    o.innerHTML='UNLOCKED LIVE ('+escHtml(w.name)+') · <a href="https://solscan.io/tx/'+encodeURIComponent(sig)+'" target="_blank" rel="noopener" style="color:#45f59c">Solscan Tx -&gt;</a>\\n'+escHtml(JSON.stringify(cj,null,2));
+  }catch(e){o.textContent=w.name+' unlock error: '+(e&&e.message?e.message:String(e));}
+}
+async function execEvmUnlock(w){
   var o=document.getElementById('w-out'),ws=document.getElementById('w-status');
   o.style.display='block';
-  var eth=window.ethereum;
-  if(!eth){o.textContent='No EVM browser wallet (Rabby/MetaMask) detected.';return;}
+  try{localStorage.setItem('holosol_evm_wallet',w.id);}catch(_){}
   try{
-    o.textContent='1/3 Connecting EVM wallet...';
-    var accs=await eth.request({method:'eth_requestAccounts'});
+    o.textContent='1/3 Connecting '+w.name+'...';
+    var accs=await w.provider.request({method:'eth_requestAccounts'});
     var from=accs[0];
-    ws.style.display='inline-block';ws.textContent=from.slice(0,6)+'..'+from.slice(-4);
-    try{await eth.request({method:'wallet_switchEthereumChain',params:[{chainId:'0x2105'}]});}catch(_){}
-    o.textContent='2/3 Approve $0.01 Base ETH transfer in wallet...';
-    var hash=await eth.request({method:'eth_sendTransaction',params:[{from:from,to:'${payToEvm}',value:'0x6280d617a00'}]});
+    connectedKind='evm';
+    ws.style.display='inline-block';ws.textContent=w.name+' · '+from.slice(0,6)+'..'+from.slice(-4);
+    try{await w.provider.request({method:'wallet_switchEthereumChain',params:[{chainId:'0x2105'}]});}catch(_){}
+    o.textContent='2/3 Approve $0.01 Base ETH transfer in '+w.name+'...';
+    var hash=await w.provider.request({method:'eth_sendTransaction',params:[{from:from,to:'${payToEvm}',value:'0x6280d617a00'}]});
     o.textContent='3/3 Tx sent '+hash+' · Claiming universal /s/<token>...';
     beacon('x402_paid',hash);
     var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:'base',txHash:hash})});
     var cj=await cr.json();
-    o.innerHTML='UNLOCKED LIVE · <a href="https://basescan.org/tx/'+hash+'" target="_blank" rel="noopener" style="color:#45f59c">Basescan Tx -&gt;</a>\\n'+JSON.stringify(cj,null,2);
-  }catch(e){o.textContent='EVM unlock error: '+(e&&e.message?e.message:String(e));}
+    o.innerHTML='UNLOCKED LIVE ('+escHtml(w.name)+') · <a href="https://basescan.org/tx/'+encodeURIComponent(hash)+'" target="_blank" rel="noopener" style="color:#45f59c">Basescan Tx -&gt;</a>\\n'+escHtml(JSON.stringify(cj,null,2));
+  }catch(e){o.textContent=w.name+' EVM unlock error: '+(e&&e.message?e.message:String(e));}
+}
+document.getElementById('sol-unlock-btn').onclick=function(){
+  var ws=getSolWallets(),saved='';
+  try{saved=localStorage.getItem('holosol_sol_wallet')||'';}catch(_){}
+  if(saved){for(var i=0;i<ws.length;i++)if(ws[i].name.toLowerCase()===saved.toLowerCase()){execSolUnlock(ws[i]);return;}}
+  if(ws.length===1){execSolUnlock(ws[0]);return;}
+  openWm('Select Solana Wallet',ws,'solana',execSolUnlock);
+};
+document.getElementById('evm-unlock-btn').onclick=function(){
+  var ws=getEvmWallets(),saved='';
+  try{saved=localStorage.getItem('holosol_evm_wallet')||'';}catch(_){}
+  if(saved){for(var i=0;i<ws.length;i++)if(ws[i].id===saved){execEvmUnlock(ws[i]);return;}}
+  if(ws.length===1){execEvmUnlock(ws[0]);return;}
+  openWm('Select EVM Wallet',ws,'evm',execEvmUnlock);
+};
+document.getElementById('w-status').onclick=function(){
+  if(connectedKind==='evm')openWm('Switch EVM Wallet',getEvmWallets(),'evm',execEvmUnlock);
+  else openWm('Switch Solana Wallet',getSolWallets(),'solana',execSolUnlock);
 };
 document.getElementById('go').onclick=async function(){
   var o=document.getElementById('out');o.style.display='block';o.textContent='Verifying on-chain...';
