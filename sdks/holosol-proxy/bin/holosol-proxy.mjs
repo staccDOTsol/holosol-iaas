@@ -3,10 +3,10 @@
  * holosol-proxy — Zero-dependency local HTTP JSON-RPC x402 v2 bridge for Holosol SuperRPC.
  *
  * Examples:
- *   npx holosol-proxy --simulate-only
- *   npx holosol-proxy --key ~/.config/solana/id.json
- *   npx holosol-proxy --key ~/.config/solana/id.json --facilitator payai
- *   HOLOSOL_SESSION_TOKEN=... npx holosol-proxy
+ *   curl -fsSL https://holosol.xyz/proxy.mjs | node
+ *   curl -fsSL https://holosol.xyz/proxy.mjs | node -- --session hs_...
+ *   node ./bin/holosol-proxy.mjs --simulate-only
+ *   node ./bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai
  */
 
 import { loadSolanaKeypairFile, loadSolanaKeypairFromString } from "../lib/solana-tx.mjs";

@@ -9,6 +9,25 @@ Single-domain (`https://rpc.holosol.xyz`), zero-signup **Solana + 5-Chain EVM (`
 
 > **Ecosystem Mesh**: **[holosol.xyz](https://holosol.xyz)** (Bare-metal x402 v2 RPC, live fleet P&L & Cherry IaaS) ↔ **[noflowers.fyi](https://noflowers.fyi)** (`NOFLOWERS` ERC-20 `0xF761f24d99Df4717DE6ba8d5543b39440a6B726b` on Elysium `99901` — official Day-1 x402 payment rail alongside Solana USDC & SOL) ↔ **[torosol.fun](https://torosol.fun)** (live Solana LST dApp migrating off `$49/mo` Helius flat tiers onto Holosol x402).
 
+## Zero-Install Quickstart (Node 20+, No npm Package Required)
+
+```bash
+# 1. Start local x402 RPC bridge (127.0.0.1:8899 Solana + 127.0.0.1:8545/<chain> 13 EVM chains):
+curl -fsSL https://holosol.xyz/proxy.mjs | node
+
+# 2. Or import the zero-dependency ESM fetch drop-in directly:
+#    import { createHolosolFetch } from "https://holosol.xyz/fetch.mjs"
+
+# 3. Connect Streamable HTTP MCP (5 free reads built in):
+#    https://holosol.xyz/mcp   (Official MCP Registry: xyz.holosol/superrpc)
+#    https://ftl.holosol.xyz/mcp (Official MCP Registry: xyz.holosol/ftl-composer)
+
+# 4. Solana mainnet genesis & x402 v2 range-streamable snapshots (holosol-chi-1):
+#    GET https://chi1.holosol.xyz/genesis.tar.bz2
+#    GET https://chi1.holosol.xyz/snapshot.tar.bz2
+#    GET https://chi1.holosol.xyz/incremental-snapshot.tar.bz2
+```
+
 ## Components (All Day 1)
 
 - **`crates/holo-common`**: x402 v2 wire structs (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`, `SIGN-IN-WITH-X`, `batch-settlement` 175-byte Ed25519 vouchers), JSON-RPC 2.0 single/batch parser, EVM method classifier (`eth_blockNumber`/`eth_gasPrice`/`eth_chainId` short-TTL cache, finalized block/receipt cache, `eth_getLogs`/`debug_trace*` admission floors), dynamic execution-cost metering (`cache_hit ? 1 : floor + bytes/128KiB + exec_us/25ms`), and zero-bloat Solana legacy/v0 wire tx decoder + `feePayer` co-signer.

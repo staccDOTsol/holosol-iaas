@@ -10,6 +10,18 @@ Swap `RPC_URL` on **any** existing Solana or EVM tool (`solana-cli`, `cast`, `fo
 
 ## Quickstart (Node 20+, Zero `npm install`)
 
+Run directly from `holosol.xyz` with zero dependencies or clone:
+
+```bash
+curl -fsSL https://holosol.xyz/proxy.mjs | node
+# Or with an existing Zero-SDK session token:
+curl -fsSL https://holosol.xyz/proxy.mjs | node -- --session hs_...
+# Or import the hosted zero-dependency fetch drop-in directly in ESM:
+# import { createHolosolFetch } from "https://holosol.xyz/fetch.mjs"
+```
+
+Or run locally from this repo:
+
 ```bash
 # Dry-run / quote inspection mode (no wallet needed)
 node bin/holosol-proxy.mjs --simulate-only
