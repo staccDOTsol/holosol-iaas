@@ -211,12 +211,19 @@ function makeFacilitatorNode(url: string): FacilitatorNodeState {
                 : isCdp
                   ? "Coinbase-CDP"
                   : url;
-  return {
-    url,
-    name,
-    requiresAuth: isCdp,
-    supportedFetchedAtMs: 0,
-    kinds: isDexter
+  const defaultKinds: SupportedKind[] = isPayai
+    ? [
+        { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_PAYAI_SOLANA_FEE_PAYER } },
+        { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+        { x402Version: 2, scheme: "batch-settlement", network: "eip155:8453" },
+        { x402Version: 2, scheme: "exact", network: "eip155:42161" },
+        { x402Version: 2, scheme: "exact", network: "eip155:137" },
+        { x402Version: 2, scheme: "exact", network: "eip155:43114" },
+        { x402Version: 2, scheme: "exact", network: "eip155:56" },
+        { x402Version: 2, scheme: "exact", network: "eip155:1329" },
+        { x402Version: 2, scheme: "exact", network: "eip155:196" },
+      ]
+    : isDexter
       ? [
           { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_DEXTER_SOLANA_FEE_PAYER, minPaymentAmountAtomic: 635 } },
           { x402Version: 2, scheme: "exact", network: "eip155:8453" },
@@ -231,16 +238,31 @@ function makeFacilitatorNode(url: string): FacilitatorNodeState {
             { x402Version: 2, scheme: "exact", network: "eip155:8453" },
             { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER } },
           ]
-        : isOpenx402
+        : isUltravioleta
           ? [
-              { x402Version: 2, scheme: "exact", network: "eip155:8453" },
               { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 },
+              { x402Version: 2, scheme: "exact", network: "eip155:1" },
+              { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+              { x402Version: 2, scheme: "exact", network: "eip155:10" },
+              { x402Version: 2, scheme: "exact", network: "eip155:42161" },
+              { x402Version: 2, scheme: "exact", network: "eip155:137" },
+              { x402Version: 2, scheme: "exact", network: "eip155:43114" },
+              { x402Version: 2, scheme: "exact", network: "eip155:143" },
             ]
-          : isKobaru
-            ? [{ x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 }]
-            : isMogami
-              ? [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }]
-              : [],
+          : isOpenx402
+            ? [
+                { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+                { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 },
+              ]
+            : isKobaru
+              ? [{ x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 }]
+              : [];
+  return {
+    url,
+    name,
+    requiresAuth: isCdp,
+    supportedFetchedAtMs: 0,
+    kinds: defaultKinds,
     solanaFeePayer: isPayai
       ? DEFAULT_PAYAI_SOLANA_FEE_PAYER
       : isDexter
@@ -505,9 +527,9 @@ export function buildMultiChainAccepts(opts: {
   const evmRails: Array<{ slug: string; entry: MultiChainAcceptEntry }> = [];
   for (const chain of MULTI_CHAIN_USDC_RAILS) {
     const chainFacs = pickHealthyFacilitators(opts.pool, chain.network, "exact", nowMs);
-    const backingFac = chainFacs.find(
-      (f) => f.kinds.length === 0 || f.kinds.some((k) => k.network === chain.network && k.scheme === "exact")
-    );
+    const backingFac =
+      chainFacs.find((f) => f.kinds.some((k) => k.network === chain.network && k.scheme === "exact")) ??
+      chainFacs.find((f) => f.kinds.length === 0 && !f.url.includes("mogami"));
     if (!backingFac) continue;
     const amount = usdcMicroToChainAmount(opts.usdcMicroAmount, chain.decimals);
     const chainFacUrl = backingFac.url;
