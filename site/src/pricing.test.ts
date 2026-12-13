@@ -1401,9 +1401,13 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
 
       const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), TEST_ENV);
       expect(rCard.status).toBe(200);
-      const card = (await rCard.json()) as { chains: Array<{ slug: string }> };
-      expect(card.chains.length).toBe(14);
-      expect(card.chains.some((c) => c.slug === "robinhood")).toBe(true);
+      const card = (await rCard.json()) as {
+        capabilities: { extensions: Array<{ uri: string; params: Record<string, unknown> }> };
+      };
+      const chainsExt = card.capabilities.extensions.find((e) => e.uri === "https://holosol.xyz/api/chains");
+      const chainsList = (chainsExt?.params?.chains ?? []) as Array<{ slug: string }>;
+      expect(chainsList.length).toBe(14);
+      expect(chainsList.some((c) => c.slug === "robinhood")).toBe(true);
 
       const rLlms = await worker.fetch(new Request("https://holosol.xyz/llms.txt"), TEST_ENV);
       expect(rLlms.status).toBe(200);
@@ -2150,9 +2154,13 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jOa.info["x-guidance"]).toContain("/x402/claim");
 
       const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), TEST_ENV);
-      const jCard = (await rCard.json()) as { skills: Array<{ id: string }>; zeroSdkPlainUrl: { freeTrialReadsPer10m: number } };
+      const jCard = (await rCard.json()) as {
+        skills: Array<{ id: string }>;
+        capabilities: { extensions: Array<{ uri: string; params: { zeroSdkPlainUrl?: { freeTrialReadsPer10m: number } } }> };
+      };
       expect(jCard.skills.some((s) => s.id === "zero-sdk-plain-url")).toBe(true);
-      expect(jCard.zeroSdkPlainUrl.freeTrialReadsPer10m).toBe(5);
+      const x402Ext = jCard.capabilities.extensions.find((e) => e.uri === "https://holosol.xyz/.well-known/x402.json");
+      expect(x402Ext?.params?.zeroSdkPlainUrl?.freeTrialReadsPer10m).toBe(5);
 
       const rLlms = await worker.fetch(new Request("https://holosol.xyz/llms.txt"), TEST_ENV);
       const llmsTxt = await rLlms.text();
@@ -2636,7 +2644,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         yzMatrix: Array<{ pairId: string; compositeEvBps: number }>;
       };
       expect(arena.schema).toBe("holosol.arena.v1");
-      expect(arena.productsLive).toBe(3); // holosol + ftl + torosol
+      expect(arena.productsLive).toBe(4); // holosol + ftl + ftl-lping (mirrorOf ftl) + torosol
       expect(arena.playableGames.some((g) => g.gameId === "torosol:floor-arb")).toBe(true);
       expect(arena.playableGames.some((g) => g.gameId === "ftl:fee-sniper")).toBe(true);
       // Closed program 62c8kgj1 MUST be forced to playableNow: false
@@ -3867,12 +3875,87 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
 
       const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), envFull);
       expect(rCard.status).toBe(200);
-      const card = (await rCard.json()) as { protocolVersion: string; preferredTransport: string; securitySchemes: unknown; pulseUrl: string; hx402Mint: string };
+      const card = (await rCard.json()) as Record<string, unknown>;
       expect(card.protocolVersion).toBe("0.3.0");
       expect(card.preferredTransport).toBe("HTTP+JSON");
       expect(card.securitySchemes).toBeTruthy();
-      expect(card.pulseUrl).toBe("https://holosol.xyz/pulse");
-      expect(card.hx402Mint).toBe("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
+      expect(Array.isArray(card.additionalInterfaces)).toBe(true);
+      expect(Array.isArray(card.security)).toBe(true);
+      // #935 item 3: Strict A2A v0.3.0 card has ZERO non-spec top-level keys
+      for (const badKey of ["authentication", "chains", "hx402Mint", "livePricing", "pulseUrl", "zeroSdkPlainUrl"]) {
+        expect(badKey in card).toBe(false);
+      }
+      const caps = card.capabilities as { extensions: Array<{ uri: string; params: Record<string, unknown> }> };
+      const x402Ext = caps.extensions.find((e) => e.uri === "https://holosol.xyz/.well-known/x402.json");
+      expect(x402Ext?.params?.pulseUrl).toBe("https://holosol.xyz/pulse");
+      expect(x402Ext?.params?.hx402Mint).toBe("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
+
+      // 6b. #935 item 3: POST /a2a JSON-RPC 2.0 message/send returns completed A2A Task
+      const rA2a = await worker.fetch(
+        new Request("https://holosol.xyz/a2a", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "uat-a2a-1",
+            method: "message/send",
+            params: { message: { kind: "message", role: "user", messageId: "m1", parts: [{ kind: "text", text: "status" }] } },
+          }),
+        }),
+        envFull
+      );
+      expect(rA2a.status).toBe(200);
+      const a2aJson = (await rA2a.json()) as { result?: { kind: string; status?: { state: string } } };
+      expect(a2aJson.result?.kind).toBe("task");
+      expect(a2aJson.result?.status?.state).toBe("completed");
+
+      // 6c. #935 item 2: Snapshot 402 routes return canonical holosol.xyz resource, SIWx holosol.xyz, GET Bazaar, Base+Solana accepts
+      const rSnap = await worker.fetch(new Request("https://holosol.xyz/snapshot.tar.bz2"), envFull);
+      expect(rSnap.status).toBe(402);
+      expect(rSnap.headers.get("payment-response")).toBeNull();
+      const snapPrHdr = rSnap.headers.get("payment-required") ?? "";
+      expect(snapPrHdr.length).toBeGreaterThan(200);
+      expect(snapPrHdr.length).toBeLessThanOrEqual(8192);
+      const snapPr = JSON.parse(atob(snapPrHdr)) as {
+        resource: { url: string };
+        accepts: Array<{ scheme: string; network: string; extra?: Record<string, unknown> }>;
+        extensions: { bazaar?: { info?: { input?: { method?: string } } }; "sign-in-with-x"?: { info?: { domain?: string } } };
+      };
+      expect(snapPr.resource.url).toBe("https://holosol.xyz/snapshot.tar.bz2");
+      expect(snapPr.extensions["sign-in-with-x"]?.info?.domain).toBe("holosol.xyz");
+      expect(snapPr.extensions.bazaar?.info?.input?.method).toBe("GET");
+      expect(snapPr.accepts.some((a) => a.network === "eip155:8453" && a.scheme === "exact")).toBe(true);
+      expect(snapPr.accepts.some((a) => a.extra?.feePayer === "JBWtv6Kk1kipEjom2YGMX6xHnSkdj6rYTyahK9QXdowd")).toBe(false);
+
+      // 6d. #935 item 4: /ws (426) & /grpc (402) never return 404 + OpenAPI path-level servers
+      const rWs = await worker.fetch(new Request("https://holosol.xyz/ws"), envFull);
+      expect(rWs.status).toBe(426);
+      const rGrpc = await worker.fetch(new Request("https://holosol.xyz/grpc", { method: "POST" }), envFull);
+      expect(rGrpc.status).toBe(402);
+      expect(rGrpc.headers.get("payment-required")).toBeTruthy();
+
+      // 6e. #935 item 5 & #949: /evm/ethereum puts Base eip155:8453 ahead of eip155:1 and never rotates Dexter at 100 atomic on EVM
+      const rEth = await worker.fetch(
+        new Request("https://holosol.xyz/evm/ethereum", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+        }),
+        envFull
+      );
+      expect(rEth.status).toBe(402);
+      const ethPr = JSON.parse(atob(rEth.headers.get("payment-required") ?? "")) as {
+        accepts: Array<{ network: string; extra?: { facilitator?: string } }>;
+      };
+      const idxBase = ethPr.accepts.findIndex((a) => a.network === "eip155:8453");
+      const idxEth = ethPr.accepts.findIndex((a) => a.network === "eip155:1");
+      expect(idxBase).toBeGreaterThanOrEqual(0);
+      expect(idxEth).toBeGreaterThan(idxBase);
+      expect(
+        ethPr.accepts.some(
+          (a) => a.network.startsWith("eip155:") && String(a.extra?.facilitator ?? "").includes("dexter")
+        )
+      ).toBe(false);
 
       // 7. #861 HX402 Metaplex/Jupiter metadata on /.well-known/x402.json + /hx402-logo.png + /hx402.json
       const rWk = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), envFull);

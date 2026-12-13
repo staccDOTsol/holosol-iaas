@@ -568,8 +568,11 @@ export function buildMultiChainAccepts(opts: {
     const chainFacs = pickHealthyFacilitators(opts.pool, chain.network, "exact", nowMs).filter((f) => {
       // #415: Ultravioleta only supports ausd (6 dec) on eip155:56, not 18-dec Binance-Peg USDC
       if (chain.network === "eip155:56" && f.name === "Ultravioleta") return false;
-      // #415: Dexter enforces a 2200 atomic floor on Monad eip155:143
-      if (chain.network === "eip155:143" && f.name === "Dexter" && opts.usdcMicroAmount < 2200) return false;
+      // #949: Dexter Base requires permit2 (not EIP-3009) and Dexter EVM settlementCostUsd is $0.00092..$0.00393 (9x..39x above 100 atomic)
+      if (f.name === "Dexter") {
+        if (chain.network === "eip155:8453") return false;
+        if (opts.usdcMicroAmount < 5000) return false;
+      }
       return true;
     });
     const backingFac =
@@ -659,6 +662,13 @@ export function buildMultiChainAccepts(opts: {
     if (slug === "elysium") {
       return [elysiumRail, ...evmRails.map((r) => r.entry), ...solanaRails];
     }
+    // #935 item 5: Keep Base eip155:8453 ahead of Ethereum L1 eip155:1 on /evm/ethereum so wildcard @x402/evm Base wallets pick L2 USDC first
+    if (slug === "ethereum") {
+      const base = evmRails.filter((r) => r.slug === "base").map((r) => r.entry);
+      const eth = evmRails.filter((r) => r.slug === "ethereum").map((r) => r.entry);
+      const rest = evmRails.filter((r) => r.slug !== "base" && r.slug !== "ethereum").map((r) => r.entry);
+      return [...base, ...eth, ...solanaRails, ...rest, elysiumRail];
+    }
     const matching = evmRails.filter((r) => r.slug === slug).map((r) => r.entry);
     const rest = evmRails.filter((r) => r.slug !== slug).map((r) => r.entry);
     if (matching.length > 0) {
@@ -673,8 +683,52 @@ export function buildBazaarExtension(
   _pool: FacilitatorPool,
   resourceUrl: string,
   methodSummary: string,
-  isEvm = false
+  isEvm = false,
+  httpMethod: "POST" | "GET" = "POST"
 ) {
+  if (httpMethod === "GET") {
+    return {
+      info: {
+        input: {
+          type: "http",
+          method: "GET",
+          queryParams: {},
+        },
+        output: {
+          type: "json",
+          example: {
+            resource: methodSummary || "snapshot",
+            status: "ok",
+          },
+        },
+      },
+      schema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          input: {
+            type: "object",
+            properties: {
+              type: { type: "string", const: "http" },
+              method: { type: "string", enum: ["GET", "HEAD", "DELETE"] },
+              queryParams: { type: "object", properties: {} },
+            },
+            required: ["type", "method"],
+            additionalProperties: false,
+          },
+          output: {
+            type: "object",
+            properties: {
+              type: { type: "string" },
+              example: { type: "object" },
+            },
+            required: ["type"],
+          },
+        },
+        required: ["input"],
+      },
+    };
+  }
   const defaultMethod =
     methodSummary && !methodSummary.includes(",")
       ? methodSummary

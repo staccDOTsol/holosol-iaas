@@ -32,6 +32,7 @@ import {
   buildOpenApiSpec,
   buildRobotsTxt,
   buildSitemapXml,
+  handleA2aPost,
   handleMcpPost,
   withDiscoveryHeaders,
 } from "./discovery";
@@ -65,6 +66,7 @@ import {
   UNCAPPED_GMA_DISCOVERY,
   UNCAPPED_METHODS_DISCOVERY,
   UpstreamExternalFunnel,
+  build402Response,
   buildAgentGuide,
   buildFunnelSnapshot,
   buildZeroSdkDiscoveryInfo,
@@ -111,8 +113,23 @@ const EUR_TO_USD = 1.08;
 const LAMPORTS_PER_CREDIT_STATIC = 35;
 const USD_PER_CREDIT_STATIC = 0.000005;
 const ACTIVE_NODE_TIMEOUT_MS = 2200;
-const FLEET_CACHE_TTL_MS = 1500;
-const FTL_STATUS_CACHE_TTL_MS = 15_000;
+const FLEET_CACHE_TTL_MS = 30_000;
+const FTL_STATUS_CACHE_TTL_MS = 60_000;
+const ARENA_KV_SNAP_KEY = "holosol:arena:snapshot:v1";
+const ARENA_KV_LOCK_KEY = "holosol:arena:lock:v1";
+const FLEET_KV_SNAP_KEY = "holosol:fleet:stats:v1";
+const FLEET_KV_LOCK_KEY = "holosol:fleet:lock:v1";
+const EDGE_ARENA_CACHE_URL = "https://holosol.xyz/__edge-cache/arena-v1";
+const EDGE_FLEET_CACHE_URL = "https://holosol.xyz/__edge-cache/fleet-v1";
+
+function getWorkerEdgeCache(): Cache | null {
+  try {
+    const c = (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default;
+    return c && typeof c.match === "function" && typeof c.put === "function" ? c : null;
+  } catch {
+    return null;
+  }
+}
 const FTL_STATUS_URL = "https://ftl.holosol.xyz/api/status";
 const FTL_FLY_PERF_8X_USD_MO = 247;
 const FTL_HELIUS_BIZ_STREAM_USD_MO = 499;
@@ -830,6 +847,79 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   ) {
     return lastFleetSample.payload;
   }
+
+  const hydrateFleetSample = (payload: FleetStatsPayload, computedAtMs: number): FleetStatsPayload => {
+    runtime.liveFeedback.slot = payload.pmf.maxSlot > 0 ? payload.pmf.maxSlot : runtime.liveFeedback.slot;
+    runtime.liveFeedback.live402PerHr = Number((payload.pmf.external.challenges402PerHr ?? 0).toFixed(1));
+    runtime.liveFeedback.updatedAt = payload.updatedAt;
+    lastFleetSample = {
+      computedAtMs,
+      configKey,
+      totalReqs: payload.usage.totalHttpRequests,
+      total402s: payload.usage.totalX402Challenges,
+      totalPaid: payload.usage.totalX402Settlements,
+      totalCacheHits: payload.usage.totalCacheHits,
+      staccReqs: payload.pmf.stacc.reqs,
+      staccRps: payload.pmf.stacc.rps,
+      maxSlot: payload.pmf.maxSlot,
+      liveRps: payload.pmf.liveRps,
+      payload,
+    };
+    return payload;
+  };
+
+  const edgeCache = getWorkerEdgeCache();
+  if (allowCache && env.HOLOSOL_TELEMETRY_KV) {
+    if (edgeCache) {
+      try {
+        const hit = await edgeCache.match(EDGE_FLEET_CACHE_URL);
+        if (hit) {
+          const cached = (await hit.json()) as { computedAtMs?: number; configKey?: string; payload?: FleetStatsPayload };
+          if (
+            cached?.payload &&
+            cached.configKey === configKey &&
+            typeof cached.computedAtMs === "number" &&
+            nowMs - cached.computedAtMs < FLEET_CACHE_TTL_MS
+          ) {
+            return hydrateFleetSample(cached.payload, cached.computedAtMs);
+          }
+        }
+      } catch {
+        // ignore edge cache read errors
+      }
+    }
+    try {
+      const [rawSnap, rawLock] = await Promise.all([
+        env.HOLOSOL_TELEMETRY_KV.get(FLEET_KV_SNAP_KEY),
+        env.HOLOSOL_TELEMETRY_KV.get(FLEET_KV_LOCK_KEY),
+      ]);
+      if (rawSnap) {
+        const parsed = JSON.parse(rawSnap) as { computedAtMs?: number; configKey?: string; payload?: FleetStatsPayload };
+        const ageMs = typeof parsed?.computedAtMs === "number" ? nowMs - parsed.computedAtMs : Number.POSITIVE_INFINITY;
+        if (
+          parsed?.payload &&
+          parsed.configKey === configKey &&
+          (ageMs < FLEET_CACHE_TTL_MS || (Boolean(rawLock) && ageMs < 5 * 60_000))
+        ) {
+          if (edgeCache) {
+            await edgeCache
+              .put(
+                EDGE_FLEET_CACHE_URL,
+                new Response(rawSnap, {
+                  headers: { "content-type": "application/json", "cache-control": "public, max-age=15" },
+                })
+              )
+              .catch(() => {});
+          }
+          return hydrateFleetSample(parsed.payload, parsed.computedAtMs!);
+        }
+      }
+      await env.HOLOSOL_TELEMETRY_KV.put(FLEET_KV_LOCK_KEY, String(nowMs), { expirationTtl: 60 }).catch(() => {});
+    } catch {
+      // fall through to live probe
+    }
+  }
+
   const prevSample = lastFleetSample && lastFleetSample.configKey === configKey ? lastFleetSample : null;
 
   const configs = parseFleetNodes(env);
@@ -1499,6 +1589,21 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     payload,
   };
 
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    const serialized = JSON.stringify({ computedAtMs: nowMs, configKey, payload });
+    await env.HOLOSOL_TELEMETRY_KV.put(FLEET_KV_SNAP_KEY, serialized, { expirationTtl: 1800 }).catch(() => {});
+    if (edgeCache) {
+      await edgeCache
+        .put(
+          EDGE_FLEET_CACHE_URL,
+          new Response(serialized, {
+            headers: { "content-type": "application/json", "cache-control": "public, max-age=15" },
+          })
+        )
+        .catch(() => {});
+    }
+  }
+
   return payload;
 }
 
@@ -2002,7 +2107,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .copy-mini { background:#091a14; color:var(--acc); border:1px solid #265f4b; border-radius:5px; padding:3px 8px; font:700 10.5px inherit; cursor:pointer; flex-shrink:0; }
   .sdk-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; font-size:10.5px; }
   .copy-mini:hover { border-color:var(--acc); }
-  .disc-links { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .disc-links { display:flex; flex-wrap:wrap; gap:6px; align-items:center; max-width:100%; }
+  .disc-links .pill { max-width:100%; white-space:normal; word-break:break-word; text-align:left; }
   .d-link { background:var(--card); border:1px solid var(--line); color:#c5d4ec; padding:4px 8px; border-radius:5px; text-decoration:none; font-weight:700; font-size:11px; }
   .d-link:hover { border-color:var(--acc); color:var(--acc); }
   .lens-seg { display:inline-flex; align-items:center; gap:2px; background:#070a10; border:1px solid var(--line); border-radius:7px; padding:2px; }
@@ -3018,27 +3124,91 @@ function buildArenaNativeContext(env: Env): HolosolNativeArenaContext {
 }
 
 async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
-  const ctxObj = buildArenaNativeContext(env);
-  const snap = await fetchArenaSnapshot(arenaCache, ctxObj, { forceFresh });
-  const wares = buildDynamicWaresPayload(snap, ctxObj, "solana", Date.now(), runtime.metrics.x402Challenges);
-  runtime.waresSnapshot = wares as unknown as Record<string, unknown>;
-  runtime.waresTopEvHeader = wares.topEvHeader;
-  runtime.liveFeedback.originsCount = snap.originsCount;
-  runtime.liveFeedback.originsLive = snap.productsLive;
-  if (snap.toroSolNavSol && snap.toroSolNavSol > 0) {
-    runtime.liveFeedback.toroSolNavSol = snap.toroSolNavSol;
-  }
-  runtime.liveFeedback.updatedAt = snap.updatedAt;
-  return { snap, wares, ctxObj };
-}
-
-function scheduleWaresRefresh(env: Env, waitUntil?: (p: Promise<unknown>) => void): void {
   const nowMs = Date.now();
-  if (arenaCache.wares && nowMs - arenaCache.waresAtMs < WARES_CACHE_TTL_MS) return;
-  if (nowMs - arenaCache.lastRefreshKickMs < 10_000) return;
-  if (!waitUntil) return;
-  arenaCache.lastRefreshKickMs = nowMs;
-  waitUntil(getLiveArenaSnapshot(env, false).catch(() => {}));
+  const ctxObj = buildArenaNativeContext(env);
+  const edgeCache = getWorkerEdgeCache();
+
+  const applyArenaToRuntime = (snap: Awaited<ReturnType<typeof fetchArenaSnapshot>>, tsMs: number) => {
+    const wares = buildDynamicWaresPayload(snap, ctxObj, "solana", tsMs, runtime.metrics.x402Challenges);
+    arenaCache.snapshot = snap;
+    arenaCache.snapshotAtMs = tsMs;
+    arenaCache.wares = wares;
+    arenaCache.waresAtMs = tsMs;
+    runtime.waresSnapshot = wares as unknown as Record<string, unknown>;
+    runtime.waresTopEvHeader = wares.topEvHeader;
+    runtime.liveFeedback.originsCount = snap.originsCount;
+    runtime.liveFeedback.originsLive = snap.productsLive;
+    if (snap.toroSolNavSol && snap.toroSolNavSol > 0) {
+      runtime.liveFeedback.toroSolNavSol = snap.toroSolNavSol;
+    }
+    runtime.liveFeedback.updatedAt = snap.updatedAt;
+    return { snap, wares, ctxObj };
+  };
+
+  if (!forceFresh && arenaCache.snapshot && nowMs - arenaCache.snapshotAtMs < ARENA_CACHE_TTL_MS) {
+    return applyArenaToRuntime(arenaCache.snapshot, arenaCache.snapshotAtMs);
+  }
+
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    if (!forceFresh && edgeCache) {
+      try {
+        const hit = await edgeCache.match(EDGE_ARENA_CACHE_URL);
+        if (hit) {
+          const cached = (await hit.json()) as { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> };
+          if (cached?.snap && typeof cached.savedAtMs === "number" && nowMs - cached.savedAtMs < ARENA_CACHE_TTL_MS) {
+            return applyArenaToRuntime(cached.snap, cached.savedAtMs);
+          }
+        }
+      } catch {
+        // ignore edge cache read errors
+      }
+    }
+    try {
+      const [rawSnap, rawLock] = await Promise.all([
+        env.HOLOSOL_TELEMETRY_KV.get(ARENA_KV_SNAP_KEY),
+        env.HOLOSOL_TELEMETRY_KV.get(ARENA_KV_LOCK_KEY),
+      ]);
+      if (rawSnap) {
+        const parsed = JSON.parse(rawSnap) as { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> };
+        const ageMs = typeof parsed?.savedAtMs === "number" ? nowMs - parsed.savedAtMs : Number.POSITIVE_INFINITY;
+        // Circuit breaker: serve shared KV snapshot when < 60s old OR while another isolate holds the 60s refresh lock
+        if (parsed?.snap && ((!forceFresh && ageMs < ARENA_CACHE_TTL_MS) || (Boolean(rawLock) && ageMs < 5 * 60_000))) {
+          if (edgeCache) {
+            await edgeCache
+              .put(
+                EDGE_ARENA_CACHE_URL,
+                new Response(rawSnap, {
+                  headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
+                })
+              )
+              .catch(() => {});
+          }
+          return applyArenaToRuntime(parsed.snap, parsed.savedAtMs!);
+        }
+      }
+      await env.HOLOSOL_TELEMETRY_KV.put(ARENA_KV_LOCK_KEY, String(nowMs), { expirationTtl: 60 }).catch(() => {});
+    } catch {
+      // fall through to single live refresh
+    }
+  }
+
+  const snap = await fetchArenaSnapshot(arenaCache, ctxObj, { forceFresh });
+  const res = applyArenaToRuntime(snap, nowMs);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    const serialized = JSON.stringify({ savedAtMs: nowMs, snap });
+    await env.HOLOSOL_TELEMETRY_KV.put(ARENA_KV_SNAP_KEY, serialized, { expirationTtl: 3600 }).catch(() => {});
+    if (edgeCache) {
+      await edgeCache
+        .put(
+          EDGE_ARENA_CACHE_URL,
+          new Response(serialized, {
+            headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
+          })
+        )
+        .catch(() => {});
+    }
+  }
+  return res;
 }
 
 const BLINKS_UPSTREAM_ORIGIN = "https://holosol-blinks.jarettrsdunn.workers.dev";
@@ -3051,7 +3221,6 @@ async function routeRequest(
   const url = new URL(request.url);
   const activeBurn = getActiveBurnUsdPerHr(env);
   const waitUntilFn = ctx && typeof ctx.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : undefined;
-  scheduleWaresRefresh(env, waitUntilFn);
 
   // #872 Transparent Solana Actions & Blinks v2.2 reverse proxy (GET/POST/HEAD/OPTIONS verbatim)
   if (
@@ -3078,6 +3247,7 @@ async function routeRequest(
     }
     const cfIp = request.headers.get("cf-connecting-ip");
     if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
+    if (env.HOLOSOL_FLEET_TOKEN) fwdHeaders.set("x-holosol-fleet-token", env.HOLOSOL_FLEET_TOKEN);
     const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS";
     try {
       const up = await fetch(targetUrl, {
@@ -3153,6 +3323,7 @@ async function routeRequest(
     }
     const cfIp = request.headers.get("cf-connecting-ip");
     if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
+    if (env.HOLOSOL_FLEET_TOKEN) fwdHeaders.set("x-holosol-fleet-token", env.HOLOSOL_FLEET_TOKEN);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
     try {
       const up = await fetch(targetUrl, {
@@ -3672,6 +3843,79 @@ async function routeRequest(
     }
   }
 
+  if (request.method === "POST" && url.pathname === "/a2a") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return handleA2aPost(request, env, runtime, pricing);
+  }
+
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/a2a") {
+    recordFunnelDiscovery(runtime, request, env, "/a2a", request.method);
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(buildAgentCard(env, pricing), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=60",
+      },
+    });
+  }
+
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/ws") {
+    recordFunnelDiscovery(runtime, request, env, "/ws", request.method);
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return new Response(
+      request.method === "HEAD"
+        ? null
+        : JSON.stringify(
+            {
+              error: "WebSocket Upgrade Required",
+              wsEndpoint: "wss://rpc.holosol.xyz/ws",
+              metering: "1 credit / 64 KiB ingress+egress",
+              liveUsdPerGb: buildStreamingMetering(pricing.liveUsdPerCredit).liveUsdPerGb,
+              x402Manifest: "https://holosol.xyz/.well-known/x402.json",
+            },
+            null,
+            2
+          ),
+      {
+        status: 426,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "upgrade": "websocket",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-store",
+        },
+      }
+    );
+  }
+
+  if (request.method === "POST" && url.pathname === "/grpc") {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    const feeUsd = 2 * pricing.liveUsdPerCredit;
+    const grpcQuote = {
+      totalCredits: 2,
+      feePerCallUsd: feeUsd,
+      usdcMicroAmount: Math.max(1, Math.ceil(feeUsd * 1_000_000)),
+      solLamportsAmount: Math.max(1, Math.ceil(2 * pricing.lamportsPerCredit)),
+      noflowersWeiAmount: BigInt(Math.max(1, Math.ceil(feeUsd * NOFLOWERS_WEI_PER_USD))).toString(),
+      methodUsageMult: 1,
+      callerTierMult: 1,
+      gmaKeyCount: 0,
+      items: [],
+    };
+    return build402Response(
+      env,
+      runtime,
+      pricing,
+      grpcQuote,
+      null,
+      "https://holosol.xyz/grpc",
+      "geyser.Geyser/Subscribe",
+      0,
+      "Yellowstone LaserStream gRPC requires x402 v2 payment or Zero-SDK session; connect gRPC HTTP/2 at https://grpc.holosol.xyz:443"
+    );
+  }
+
   if (request.method === "POST" && url.pathname === "/mcp") {
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return handleMcpPost(
@@ -3714,16 +3958,19 @@ async function routeRequest(
   if (request.method !== "GET" && request.method !== "HEAD") {
     const isPostOnly =
       url.pathname === "/rpc" ||
+      url.pathname === "/grpc" ||
       url.pathname.startsWith("/evm/") ||
       url.pathname.startsWith("/s/");
     const isReadOrPost =
       url.pathname === "/" ||
+      url.pathname === "/a2a" ||
       url.pathname === "/mcp" ||
       url.pathname === "/x402/claim" ||
       url.pathname === "/api/x402/arena/allocate" ||
       url.pathname === "/api/x402/bridge/quote";
     const isGetOnly =
       url.pathname === "/index.html" ||
+      url.pathname === "/ws" ||
       url.pathname === "/health" ||
       url.pathname === "/llms.txt" ||
       url.pathname === "/llms-full.txt" ||
@@ -3972,7 +4219,7 @@ async function routeRequest(
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": "no-store, max-age=0",
+        "cache-control": isFresh ? "no-store, max-age=0" : "public, max-age=15, stale-while-revalidate=30",
       },
     });
   }

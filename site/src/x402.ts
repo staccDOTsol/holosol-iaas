@@ -3533,7 +3533,8 @@ export function buildPaymentRequired(
   resourceUrl: string,
   methodsSummary: string,
   errorMsg?: string,
-  affinityChainSlug?: string
+  affinityChainSlug?: string,
+  httpMethod: "POST" | "GET" = "POST"
 ) {
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
   const accepts = buildMultiChainAccepts({
@@ -3571,7 +3572,7 @@ export function buildPaymentRequired(
     },
     accepts,
     extensions: {
-      bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, methodsSummary, isEvm),
+      bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, methodsSummary, isEvm, httpMethod),
       "sign-in-with-x": {
         info: {
           domain: "holosol.xyz",
@@ -3787,7 +3788,8 @@ export function build402Response(
   creditsRemaining: number,
   errorMsg?: string,
   affinityChainSlug?: string,
-  callerBucket: CallerBucket = "external"
+  callerBucket: CallerBucket = "external",
+  httpMethod: "POST" | "GET" = "POST"
 ): Response {
   runtime.metrics.x402Challenges += 1;
   if (callerBucket === "stacc") {
@@ -3803,7 +3805,8 @@ export function build402Response(
     resourceUrl,
     methodsSummary,
     errorMsg,
-    affinityChainSlug
+    affinityChainSlug,
+    httpMethod
   );
   // Keep PAYMENT-REQUIRED HTTP header strictly under 8 KiB (nginx/Apache/undici default header cap)
   // and 100% signable by official @x402/svm & @x402/evm v2.34+ schemes (holosol-native voucher rail stays in JSON body).
@@ -7066,7 +7069,10 @@ export async function handleSnapshotEdgeRequest(
         resourceUrl,
         check.isIncremental ? "incremental_snapshot" : "full_snapshot",
         0,
-        "Session unknown or expired. Top up at https://holosol.xyz/x402/claim or pay per-snapshot via x402 v2"
+        "Session unknown or expired. Top up at https://holosol.xyz/x402/claim or pay per-snapshot via x402 v2",
+        undefined,
+        classifyCaller(request, env).bucket,
+        "GET"
       );
     }
 
@@ -7092,7 +7098,10 @@ export async function handleSnapshotEdgeRequest(
           resourceUrl,
           check.isIncremental ? "incremental_snapshot" : "full_snapshot",
           activeSession.credits,
-          `Session credits exhausted (${activeSession.credits} < ${snapCredits}). Top up at https://holosol.xyz/x402/claim`
+          `Session credits exhausted (${activeSession.credits} < ${snapCredits}). Top up at https://holosol.xyz/x402/claim`,
+          undefined,
+          classifyCaller(request, env).bucket,
+          "GET"
         );
       }
       activeSession.credits = Math.max(0, activeSession.credits - snapCredits);
@@ -7116,7 +7125,10 @@ export async function handleSnapshotEdgeRequest(
         resourceUrl,
         check.isIncremental ? "incremental_snapshot" : "full_snapshot",
         activeSession.credits,
-        `Session credits exhausted (${activeSession.credits} < ${snapCredits}). Top up at https://holosol.xyz/x402/claim`
+        `Session credits exhausted (${activeSession.credits} < ${snapCredits}). Top up at https://holosol.xyz/x402/claim`,
+        undefined,
+        classifyCaller(request, env).bucket,
+        "GET"
       );
     }
 
@@ -7146,11 +7158,181 @@ export async function handleSnapshotEdgeRequest(
     });
   }
 
-  // Unauthenticated or PAYMENT-SIGNATURE caller: forward directly to chi1 (returns clean 402 + PAYMENT-REQUIRED or streams paid x402)
+  // #935 item 2: Unauthenticated snapshot requests return canonical holosol.xyz x402 v2 402 directly
+  // (canonical resource.url, holosol.xyz SIWx domain, GET Bazaar schema, live PayAI/Kobaru/UVD Solana + Base USDC accepts)
+  const nowMs = Date.now();
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
+  const snapCredits = check.isIncremental ? SNAPSHOT_INC_CREDITS : SNAPSHOT_FULL_CREDITS;
+  const feeUsd = snapCredits * pricing.liveUsdPerCredit;
+  const snapQuote: BatchFeeQuote = {
+    totalCredits: snapCredits,
+    feePerCallUsd: feeUsd,
+    usdcMicroAmount: Math.max(1, Math.ceil(feeUsd * 1_000_000)),
+    solLamportsAmount: Math.max(1, Math.ceil(snapCredits * pricing.lamportsPerCredit)),
+    noflowersWeiAmount: BigInt(Math.max(1, Math.ceil(feeUsd * NOFLOWERS_WEI_PER_USD))).toString(),
+    methodUsageMult: 1,
+    callerTierMult: 1,
+    gmaKeyCount: 0,
+    items: [],
+  };
+  const canonicalOrigin = url.origin === "https://www.holosol.xyz" ? "https://holosol.xyz" : url.origin;
+  const resourceUrl = `${canonicalOrigin}${opts.upstreamPath}`;
+  const snapMethodLabel = check.isIncremental ? "incremental_snapshot" : "full_snapshot";
+  const callerBucket = classifyCaller(request, env).bucket;
+
   const sig = request.headers.get(HEADER_PAYMENT_SIGNATURE) ?? request.headers.get("x-payment");
-  if (sig) {
-    fwdHeaders.set(HEADER_PAYMENT_SIGNATURE, sig);
-    fwdHeaders.set("x-payment", sig);
+  if (!sig) {
+    const resp402 = build402Response(
+      env,
+      runtime,
+      pricing,
+      snapQuote,
+      null,
+      resourceUrl,
+      snapMethodLabel,
+      0,
+      undefined,
+      undefined,
+      callerBucket,
+      "GET"
+    );
+    if (method === "HEAD") {
+      return new Response(null, { status: resp402.status, headers: resp402.headers });
+    }
+    return resp402;
   }
-  return streamUpstream();
+
+  // Paid x402 v2 PAYMENT-SIGNATURE: decode + verify + settle via Holosol native or facilitator pool, then stream from chi1
+  const failSnap402 = (msg: string): Response => {
+    const f402 = build402Response(
+      env,
+      runtime,
+      pricing,
+      snapQuote,
+      null,
+      resourceUrl,
+      snapMethodLabel,
+      0,
+      msg,
+      undefined,
+      callerBucket,
+      "GET"
+    );
+    return method === "HEAD" ? new Response(null, { status: f402.status, headers: f402.headers }) : f402;
+  };
+
+  let payPayload: PaymentPayloadInput | null = null;
+  try {
+    payPayload = decodeHeaderJson<PaymentPayloadInput>(sig);
+  } catch {
+    payPayload = null;
+  }
+  if (!payPayload || typeof payPayload !== "object") {
+    return failSnap402("invalid base64 JSON in PAYMENT-SIGNATURE");
+  }
+
+  const acc = payPayload.accepted;
+  const isNativeVoucher =
+    acc?.scheme === "batch-settlement" &&
+    acc?.network === SOLANA_MAINNET_CAIP2 &&
+    Boolean(payPayload.payload?.channelPda);
+  const isNativeElysium = acc?.network === ELYSIUM_CAIP2 && Boolean(payPayload.payload?.txHash);
+  const isNativeSolSig =
+    acc?.scheme === "exact" &&
+    acc?.network === SOLANA_MAINNET_CAIP2 &&
+    Boolean(payPayload.payload?.signature) &&
+    !payPayload.payload?.transaction;
+
+  let settleTx = "";
+  let settleNet = String(acc?.network ?? SOLANA_MAINNET_CAIP2);
+  let settlePayer = "x402-payer";
+  let settleCreditsRem = 0;
+
+  if (isNativeVoucher || isNativeElysium || isNativeSolSig) {
+    const res = await verifyAndSettlePayment(env, runtime, pricing, snapQuote, payPayload);
+    if (!res.ok) {
+      return failSnap402(res.error);
+    }
+    settleTx = res.settlement.transaction;
+    settleNet = res.settlement.network;
+    settlePayer = res.settlement.payer;
+    settleCreditsRem = runtime.sessions.get(res.settlement.sessionToken)?.credits ?? 0;
+  } else {
+    const validAccepts = buildMultiChainAccepts({
+      pool: runtime.facilitators,
+      treasurySol: env.TREASURY_SOL,
+      treasuryEvm: env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT,
+      noflowersCa: env.NOFLOWERS_CA,
+      elysiumRpc: env.ELYSIUM_RPC,
+      escrowProgram: ESCROW_PROGRAM_ID,
+      usdcMicroAmount: snapQuote.usdcMicroAmount,
+      solLamportsAmount: snapQuote.solLamportsAmount,
+      noflowersWeiAmount: snapQuote.noflowersWeiAmount,
+      credits: snapQuote.totalCredits,
+      usdPerCredit: pricing.liveUsdPerCredit,
+      methodUsageMult: 1,
+      callerTierMult: 1,
+      feePerCallUsd: snapQuote.feePerCallUsd,
+      nowMs,
+    });
+    const matched = validAccepts.find(
+      (a) =>
+        a.scheme === acc?.scheme &&
+        a.network === acc?.network &&
+        a.asset.toLowerCase() === String(acc?.asset ?? "").toLowerCase() &&
+        a.payTo.toLowerCase() === String(acc?.payTo ?? "").toLowerCase()
+    );
+    if (!matched) {
+      return failSnap402(`unsupported or mismatched accepted rail (${String(acc?.scheme)} on ${String(acc?.network)})`);
+    }
+    let acceptedAmount = 0n;
+    try {
+      acceptedAmount = BigInt(String(acc?.amount ?? "0"));
+    } catch {
+      acceptedAmount = 0n;
+    }
+    if (acceptedAmount < BigInt(matched.amount)) {
+      return failSnap402("accepted amount below live dynamic snapshot requirement");
+    }
+    const vRes = await verifyWithFacilitatorPool(
+      runtime.facilitators,
+      env,
+      payPayload as unknown as Record<string, unknown>,
+      { ...matched, amount: acceptedAmount.toString() } as unknown as Record<string, unknown>,
+      nowMs
+    );
+    if (!vRes.ok) {
+      return failSnap402(vRes.error);
+    }
+    const sRes = await vRes.settle();
+    if (!sRes.ok) {
+      return failSnap402(sRes.error ?? "facilitator settlement failed");
+    }
+    settleTx = sRes.transaction ?? "settled";
+    settleNet = sRes.network ?? matched.network;
+    settlePayer = sRes.payer ?? vRes.payer;
+    recordPaidCredits(runtime, snapCredits, feeUsd, nowMs);
+  }
+
+  if (!fleetToken) {
+    return Response.json(
+      { error: "Snapshot upstream auth not configured" },
+      { status: 503, headers: { "access-control-allow-origin": "*" } }
+    );
+  }
+  fwdHeaders.set("x-holosol-fleet-token", fleetToken);
+  fwdHeaders.set("authorization", `Bearer ${fleetToken}`);
+  const payResp = {
+    success: true,
+    transaction: settleTx,
+    network: settleNet,
+    payer: settlePayer,
+    creditsCharged: snapCredits,
+    creditsRemaining: settleCreditsRem,
+  };
+  return streamUpstream({
+    [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
+    "x-holosol-credits-charged": String(snapCredits),
+    "x-holosol-credits-remaining": String(settleCreditsRem),
+  });
 }

@@ -10,9 +10,9 @@ import { TREASURY_USDC_ATA, redactSecrets } from "./x402";
 
 export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
 export const GAME_SCHEMA_VERSION = "holosol.game.v1";
-export const ARENA_CACHE_TTL_MS = 15_000;
-export const WARES_CACHE_TTL_MS = 30_000;
-export const SIBLING_FETCH_TIMEOUT_MS = 5_000;
+export const ARENA_CACHE_TTL_MS = 60_000;
+export const WARES_CACHE_TTL_MS = 60_000;
+export const SIBLING_FETCH_TIMEOUT_MS = 2_500;
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
 
@@ -23,6 +23,7 @@ export interface SiblingOriginConfig {
   fetchOrigin?: string;
   probePath?: string;
   mirrorOnly?: boolean;
+  mirrorOf?: string;
   fallbackOrigin?: string;
   gamesUrl: string;
   mcpUrl: string;
@@ -53,6 +54,7 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     name: "FTL Mirror (ftl.lping.fun)",
     origin: "https://ftl.lping.fun",
     mirrorOnly: true,
+    mirrorOf: "ftl",
     gamesUrl: "https://ftl.lping.fun/api/x402/games",
     mcpUrl: "https://ftl.lping.fun/mcp",
     chains: ["solana"],
@@ -1106,9 +1108,35 @@ export async function fetchArenaSnapshot(
   const fetchFn = opts.fetchFn ?? fetch;
 
   // Never store/share unsettled Promises across Cloudflare Worker requests (caches resolved values only!)
-  const rawSiblingResults = await Promise.all(
-    ARENA_SIBLING_ORIGINS.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
+  // Skip redundant HTTP fetches for mirrorOf siblings (e.g. ftl-lping shares :8090 with ftl); derive status from primary.
+  const primaryCfgs = ARENA_SIBLING_ORIGINS.filter((cfg) => !cfg.mirrorOf);
+  const primaryFetched = await Promise.all(
+    primaryCfgs.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
   );
+  const byProduct = new Map(primaryFetched.map((r) => [r.status.product, r]));
+  const rawSiblingResults = ARENA_SIBLING_ORIGINS.map((cfg) => {
+    if (!cfg.mirrorOf) {
+      return byProduct.get(cfg.product)!;
+    }
+    const parent = byProduct.get(cfg.mirrorOf);
+    return {
+      status: {
+        product: cfg.product,
+        name: cfg.name,
+        origin: cfg.origin,
+        gamesUrl: cfg.gamesUrl,
+        mcpUrl: cfg.mcpUrl,
+        status: parent?.status.status ?? "pending",
+        httpStatus: parent?.status.httpStatus ?? null,
+        rttMs: parent?.status.rttMs ?? 0,
+        gamesCount: parent?.status.gamesCount ?? 0,
+        playableCount: parent?.status.playableCount ?? 0,
+        slotOrBlock: parent?.status.slotOrBlock ?? null,
+        ...(parent?.status.error ? { error: parent.status.error } : {}),
+      } as ArenaOriginStatus,
+      games: [] as ArenaGameEntry[],
+    };
+  });
   const siblingResults = rawSiblingResults.map((res) => {
     if (res.status.status === "live") {
       cache.lkgByProduct.set(res.status.product, {

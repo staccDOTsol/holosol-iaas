@@ -101,13 +101,15 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
   return {
     protocolVersion: "0.3.0",
     preferredTransport: "HTTP+JSON",
+    additionalInterfaces: [
+      { url: "https://holosol.xyz", transport: "HTTP+JSON" },
+      { url: "https://holosol.xyz/a2a", transport: "JSONRPC" },
+    ],
     name: "Holosol x402 Multi-Chain RPC Agent",
     description:
       "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.",
     url: "https://holosol.xyz",
     version: "2.0.0",
-    pulseUrl: "https://holosol.xyz/pulse",
-    hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
     provider: {
       organization: "Holosol",
       url: "https://holosol.xyz",
@@ -117,6 +119,43 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
       streaming: true,
       pushNotifications: false,
       stateTransitionHistory: false,
+      extensions: [
+        {
+          uri: "https://holosol.xyz/.well-known/x402.json",
+          description: "x402 v2 multi-chain payment rails, live pricing, HX402 genesis mint, and Zero-SDK plain-URL session claim",
+          required: false,
+          params: {
+            x402Manifest: DISCOVERY_URL,
+            x402Alias: "https://holosol.xyz/.well-known/x402",
+            mcpManifest: "https://holosol.xyz/.well-known/mcp.json",
+            claimEndpoint: "https://holosol.xyz/x402/claim",
+            pulseUrl: "https://holosol.xyz/pulse",
+            hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
+            freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
+            schemes: ["x402-v2", "zero-sdk-plain-url", "Bearer"],
+            acceptedAssets: [
+              "Native gas on all 14 chains (SOL, ETH, POL, AVAX, BNB, MON, SEI, OKB, HYPE, ELS)",
+              "USDC, USDT, USDG across Solana + 13 EVM chains",
+              `NOFLOWERS (${env.NOFLOWERS_CA} on Elysium 99901)`,
+            ],
+            zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
+            livePricing: {
+              liveUsdPerCredit: pricing.liveUsdPerCredit,
+              effectiveCostPer1k: pricing.effectiveCostPer1k,
+              liveBurnUsdPerHr: pricing.liveBurnUsdPerHr,
+              uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
+            },
+          },
+        },
+        {
+          uri: "https://holosol.xyz/api/chains",
+          description: "14 supported Solana + EVM mainnet chains with RPC, WSS, gRPC, and uncapped methods",
+          required: false,
+          params: {
+            chains: ALL_14_CHAINS,
+          },
+        },
+      ],
     },
     securitySchemes: {
       x402v2: {
@@ -132,23 +171,9 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         description: "Universal Zero-SDK hs_... session token minted via POST https://holosol.xyz/x402/claim.",
       },
     },
-    authentication: {
-      schemes: ["x402-v2", "zero-sdk-plain-url", "Bearer"],
-      x402Manifest: DISCOVERY_URL,
-      x402Alias: "https://holosol.xyz/.well-known/x402",
-      mcpManifest: "https://holosol.xyz/.well-known/mcp.json",
-      claimEndpoint: "https://holosol.xyz/x402/claim",
-      freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
-      acceptedAssets: [
-        "Native gas on all 14 chains (SOL, ETH, POL, AVAX, BNB, MON, SEI, OKB, HYPE, ELS)",
-        "USDC, USDT, USDG across Solana + 13 EVM chains",
-        `NOFLOWERS (${env.NOFLOWERS_CA} on Elysium 99901)`,
-      ],
-    },
-    zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
-    defaultInputModes: ["application/json"],
-    defaultOutputModes: ["application/json"],
-    chains: ALL_14_CHAINS,
+    security: [],
+    defaultInputModes: ["application/json", "text/plain"],
+    defaultOutputModes: ["application/json", "text/plain"],
     skills: [
       {
         id: "zero-sdk-plain-url",
@@ -212,13 +237,109 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         examples: ["GET https://holosol.xyz/snapshots/latest.json"],
       },
     ],
-    livePricing: {
-      liveUsdPerCredit: pricing.liveUsdPerCredit,
-      effectiveCostPer1k: pricing.effectiveCostPer1k,
-      liveBurnUsdPerHr: pricing.liveBurnUsdPerHr,
-      uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
-    },
   };
+}
+
+export async function handleA2aPost(
+  request: Request,
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  pricing: DynamicPricingSnapshot
+): Promise<Response> {
+  const cors = {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, POST, HEAD, OPTIONS",
+    "access-control-allow-headers": "Content-Type, Authorization, PAYMENT-SIGNATURE, X-Holosol-Session",
+  };
+  let body: Record<string, unknown> | null = null;
+  try {
+    const parsed = await request.json();
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      body = parsed as Record<string, unknown>;
+    }
+  } catch {
+    body = null;
+  }
+  if (!body) {
+    return Response.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Invalid JSON body" } },
+      { status: 400, headers: cors }
+    );
+  }
+  const id = body.id ?? null;
+  const method = String(body.method ?? "").trim();
+  const params = (body.params && typeof body.params === "object" ? body.params : {}) as Record<string, unknown>;
+
+  if (method === "agent/authenticatedExtendedCard") {
+    return Response.json({ jsonrpc: "2.0", id, result: buildAgentCard(env, pricing) }, { status: 200, headers: cors });
+  }
+
+  if (method === "message/send" || method === "message/stream" || method === "tasks/send") {
+    const msg = (params.message && typeof params.message === "object" ? params.message : {}) as Record<string, unknown>;
+    const parts = Array.isArray(msg.parts) ? (msg.parts as Array<Record<string, unknown>>) : [];
+    const userText = parts
+      .map((p) => (typeof p?.text === "string" ? p.text : ""))
+      .filter(Boolean)
+      .join(" ")
+      .slice(0, 240);
+    const nowIso = new Date().toISOString();
+    const taskId = `holosol-${crypto.randomUUID().slice(0, 12)}`;
+    const contextId = typeof msg.contextId === "string" && msg.contextId.trim() ? msg.contextId.trim() : `ctx-${taskId}`;
+    const fb = runtime.liveFeedback;
+    const summaryText =
+      `Holosol x402 v2 SuperRPC LIVE: 14 chains (Solana + 13 EVM), $${pricing.effectiveCostPer1k.toFixed(2)}/1k reads ` +
+      `($${pricing.liveUsdPerCredit.toFixed(6)}/cr), Solana slot #${fb.slot || "live"}, toroSOL NAV ${fb.toroSolNavSol.toFixed(4)} SOL, ` +
+      `10G snapshots (/snapshot.tar.bz2), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
+      (userText ? ` Query: ${userText}` : "");
+
+    return Response.json(
+      {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          kind: "task",
+          id: taskId,
+          contextId,
+          status: {
+            state: "completed",
+            timestamp: nowIso,
+            message: {
+              kind: "message",
+              role: "agent",
+              messageId: `msg-${taskId}`,
+              parts: [
+                { kind: "text", text: summaryText },
+                {
+                  kind: "data",
+                  data: {
+                    origin: "https://holosol.xyz",
+                    chains: ALL_14_CHAINS.length,
+                    liveUsdPerCredit: pricing.liveUsdPerCredit,
+                    effectiveCostPer1k: pricing.effectiveCostPer1k,
+                    slot: fb.slot,
+                    toroSolNavSol: fb.toroSolNavSol,
+                    live402PerHr: fb.live402PerHr,
+                    x402Manifest: DISCOVERY_URL,
+                    mcpEndpoint: "https://holosol.xyz/mcp",
+                    claimEndpoint: "https://holosol.xyz/x402/claim",
+                    pulseUrl: "https://holosol.xyz/pulse",
+                    hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+      { status: 200, headers: cors }
+    );
+  }
+
+  return Response.json(
+    { jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported A2A method: ${method.slice(0, 64)}` } },
+    { status: 200, headers: cors }
+  );
 }
 
 export function buildMcpManifest() {
@@ -650,25 +771,36 @@ export function buildOpenApiSpec() {
         },
       },
       "/ws": {
+        servers: [{ url: "wss://rpc.holosol.xyz", description: "Holosol bare-metal Solana WebSocket gateway" }],
         get: {
           summary: "Stream Solana Mainnet WebSockets over x402 v2",
           "x-payment-info": dynamicPaymentInfo,
-          "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
+          "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress", wsEndpoint: "wss://rpc.holosol.xyz/ws" },
           responses: {
-            "101": { description: "WebSocket upgrade" },
+            "101": { description: "WebSocket upgrade on wss://rpc.holosol.xyz/ws" },
             "402": { description: "x402 v2 Payment Required" },
+            "426": { description: "Upgrade Required on HTTPS apex with wss://rpc.holosol.xyz/ws pointer" },
           },
         },
       },
       "/grpc": {
+        servers: [{ url: "https://grpc.holosol.xyz", description: "Holosol bare-metal Yellowstone gRPC gateway" }],
         post: {
           summary: "Stream Yellowstone LaserStream gRPC over x402 v2",
           "x-payment-info": dynamicPaymentInfo,
-          "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress" },
+          "x-x402": { paid: true, metering: "1 credit / 64 KiB ingress+egress", grpcEndpoint: "https://grpc.holosol.xyz:443" },
           responses: {
-            "200": { description: "gRPC stream" },
+            "200": { description: "gRPC stream on https://grpc.holosol.xyz:443" },
             "402": { description: "x402 v2 Payment Required (grpc-status: 16)" },
           },
+        },
+      },
+      "/a2a": {
+        get: { summary: "Fetch Strict A2A v0.3.0 Agent Card", security: [], responses: { "200": { description: "A2A v0.3.0 Agent Card JSON" } } },
+        post: {
+          summary: "Execute A2A v0.3.0 JSON-RPC 2.0 Task (message/send)",
+          security: [],
+          responses: { "200": { description: "Completed A2A Task with live Holosol RPC, pricing, and on-chain status" } },
         },
       },
       "/snapshots/latest.json": {
