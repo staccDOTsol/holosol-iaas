@@ -78,7 +78,9 @@ import {
   handleClaimInfoGet,
   handleClaimPost,
   handleRpcPost,
+  handleSnapshotEdgeRequest,
   hydrateTelemetryFromKv,
+  isValidSnapshotUpstreamPath,
   ingestUpstreamFunnelDelta,
   persistTelemetryToKv,
   probeHeliusEdgeHealth,
@@ -1564,11 +1566,15 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       },
     },
     compactSnapshots: {
-      latestManifest: "https://lt1.holosol.xyz/snapshots/latest.json",
-      downloadBase: "https://lt1.holosol.xyz/snapshots/",
+      latestManifest: `${edgeOrigin}/snapshots/latest.json`,
+      genesisUrl: `${edgeOrigin}/genesis.tar.bz2`,
+      fullSnapshotUrl: `${edgeOrigin}/snapshot.tar.bz2`,
+      incrementalSnapshotUrl: `${edgeOrigin}/incremental-snapshot.tar.bz2`,
+      sessionSnapshotTemplate: `${edgeOrigin}/s/{token}/snapshot.tar.bz2`,
+      downloadBase: `${edgeOrigin}/snapshots/`,
       network: "10 Gbps",
-      billing: "pay-per-snapshot over x402 v2 (latest.json free)",
-      node: "holosol-lt-1 (G1-16-64gb-400nv-ded compact-file)",
+      billing: "pay-per-snapshot over x402 v2 or /s/<token> 24h Range resume pass (latest.json + genesis.tar.bz2 free)",
+      node: "holosol-chi-1 (sovereign bare metal, live 2-file full+inc)",
     },
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
@@ -2229,8 +2235,8 @@ curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/jso
         <span id="s2-title">2. Zero-Install Proxy · ESM Fetch</span>
         <button id="s2-btn" class="copy-mini" type="button" data-copy="curl -fsSL https://holosol.xyz/proxy.mjs | node">Copy</button>
       </div>
-      <pre id="s2-code" class="setup-code">curl -fsSL https://holosol.xyz/proxy.mjs | node
-// Solana :8899 + 13 EVMs :8545/:chain · or import { createHolosolFetch } from "https://holosol.xyz/fetch.mjs"</pre>
+      <pre id="s2-code" class="setup-code">curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
+// Solana :8899 + 13 EVMs :8545/:chain · or curl -fsSL https://holosol.xyz/fetch.mjs -o holosol-fetch.mjs</pre>
     </div>
     <div class="setup-card">
       <div class="setup-top">
@@ -2239,7 +2245,7 @@ curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/jso
       </div>
       <pre id="s3-code" class="setup-code">SOL/USDC/USDT/USDG: ${env.TREASURY_SOL} · EVM (13 chains): ${payToEvm}
 WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz · MCP: https://holosol.xyz/mcp
-Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
+Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     </div>
   </section>
   <div class="sdk-bar" id="sdk-links">
@@ -2840,7 +2846,7 @@ async function routeRequest(
         "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET, POST, OPTIONS",
         "access-control-allow-headers":
-          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Source",
+          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Trial, X-Holosol-Source, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
         "access-control-expose-headers":
           "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
         "access-control-max-age": "86400",
@@ -2911,8 +2917,36 @@ async function routeRequest(
     }
     if (request.method === "GET" || request.method === "HEAD") {
       recordFunnelDiscovery(runtime, request, env, "/x402/claim", request.method);
-      const resp = handleClaimInfoGet(env, runtime, activeBurn);
+      const resp = handleClaimInfoGet(env, runtime, activeBurn, request);
       return request.method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
+    }
+  }
+
+  // #828 Validator Snapshot x402 Edge Routes (GET/HEAD /genesis.tar.bz2, /snapshots/latest.json, /snapshot.tar.bz2, /incremental-snapshot.tar.bz2, /snapshots/<file>)
+  if (request.method === "GET" || request.method === "HEAD") {
+    if (isValidSnapshotUpstreamPath(url.pathname).valid) {
+      return handleSnapshotEdgeRequest(request, env, runtime, activeBurn, {
+        upstreamPath: url.pathname,
+        waitUntil: waitUntilFn,
+      });
+    }
+    if (url.pathname.startsWith("/s/")) {
+      const rawSegs = url.pathname.slice(3).split("/").filter(Boolean);
+      const token = rawSegs[0] ?? "";
+      const snapSubPath = rawSegs.length >= 2 ? `/${rawSegs.slice(1).join("/")}` : "";
+      if (snapSubPath && isValidSnapshotUpstreamPath(snapSubPath).valid) {
+        if (!/^hs_[A-Za-z0-9_-]{8,80}$/.test(token)) {
+          return Response.json(
+            { error: "Invalid session token format", hint: "Mint a valid hs_... session token via POST https://holosol.xyz/x402/claim" },
+            { status: 400, headers: { "access-control-allow-origin": "*" } }
+          );
+        }
+        return handleSnapshotEdgeRequest(request, env, runtime, activeBurn, {
+          upstreamPath: snapSubPath,
+          sessionToken: token,
+          waitUntil: waitUntilFn,
+        });
+      }
     }
   }
 
@@ -2924,6 +2958,35 @@ async function routeRequest(
       return Response.json(
         { error: "Invalid session token format", hint: "Mint a valid hs_... session token via POST https://holosol.xyz/x402/claim" },
         { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+    if (rawSegs.length === 2 && rawSegs[1] === "mcp") {
+      const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+      const mcpHeaders = new Headers(request.headers);
+      mcpHeaders.set("x-holosol-session", token);
+      const mcpReq = new Request(`${url.origin}/mcp`, {
+        method: "POST",
+        headers: mcpHeaders,
+        body: request.body,
+      });
+      return handleMcpPost(
+        mcpReq,
+        env,
+        runtime,
+        pricing,
+        () => computeFleetStats(env, true),
+        {
+          getArena: async () => (await getLiveArenaSnapshot(env, false)).snap,
+          computeAllocation: async (input) => {
+            const { snap } = await getLiveArenaSnapshot(env, false);
+            return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
+          },
+          computeBridgeQuote: async (input) => {
+            const r = await computeCrossChainBridgeQuote(input, fetch, { relayApiKey: env.RELAY_API_KEY });
+            return r.ok ? { ok: true, quote: r.quote as unknown as Record<string, unknown> } : r;
+          },
+          waitUntil: waitUntilFn,
+        }
       );
     }
     if (rawSegs.length === 1) {
@@ -2982,6 +3045,7 @@ async function routeRequest(
       usage: "POST JSON-RPC 2.0",
       freeProbes: ["getHealth", "getVersion"],
       freeTrialReadsPer10m: 5,
+      freeTrialHeader: "X-Holosol-Trial: 1",
       zeroSdkClaim: "https://holosol.xyz/x402/claim",
       x402Manifest: "https://holosol.xyz/.well-known/x402.json",
     };
@@ -3024,6 +3088,7 @@ async function routeRequest(
       usage: "POST JSON-RPC 2.0",
       freeProbes: ["eth_chainId"],
       freeTrialReadsPer10m: 5,
+      freeTrialHeader: "X-Holosol-Trial: 1",
       zeroSdkClaim: "https://holosol.xyz/x402/claim",
       x402Manifest: "https://holosol.xyz/.well-known/x402.json",
     };
@@ -3103,6 +3168,7 @@ async function routeRequest(
         arenaEndpoint: "https://holosol.xyz/api/x402/arena",
         waresEndpoint: "https://holosol.xyz/api/x402/wares.json",
         freeTrialCallsPer10m: 5,
+        freeTrialHeader: "X-Holosol-Trial: 1",
         zeroSdkClaim: "https://holosol.xyz/x402/claim",
         requestSchema: {
           capitalUsd: 10000,
@@ -3311,6 +3377,7 @@ async function routeRequest(
         providers: ["relay", "debridge"],
         priceUsd: 0.0005,
         freeTrialCallsPer10m: 3,
+        freeTrialHeader: "X-Holosol-Trial: 1",
         supportedChains: Object.keys(BRIDGE_SUPPORTED_CHAINS),
         zeroSdkClaim: "https://holosol.xyz/x402/claim",
         example: {
@@ -3460,7 +3527,12 @@ async function routeRequest(
 
   if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
-    await refreshFacilitatorSupported(runtime.facilitators, env);
+    const facRefreshP = refreshFacilitatorSupported(runtime.facilitators, env).catch(() => {});
+    if (waitUntilFn) {
+      waitUntilFn(facRefreshP);
+    } else {
+      await facRefreshP;
+    }
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     const methodFees = getMethodFeesSnapshot(runtime, pricing);
     return new Response(JSON.stringify(wellKnownX402(env, pricing, methodFees), null, 2), {
@@ -3484,7 +3556,7 @@ async function routeRequest(
     });
   }
 
-  if (url.pathname === "/.well-known/mcp.json") {
+  if (url.pathname === "/.well-known/mcp.json" || url.pathname === "/.well-known/mcp/server-card.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     return new Response(JSON.stringify(buildMcpManifest(), null, 2), {
       headers: {
@@ -3599,7 +3671,7 @@ async function routeRequest(
     );
   }
 
-  if (url.pathname === "/proxy.mjs") {
+  if (url.pathname === "/proxy.mjs" || url.pathname === "/proxy.js") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     return new Response(request.method === "HEAD" ? null : HOSTED_PROXY_MJS, {
       headers: {

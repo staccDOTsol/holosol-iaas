@@ -80,15 +80,6 @@ export interface ChainUsdcRail {
 
 export const MULTI_CHAIN_USDC_RAILS: ChainUsdcRail[] = [
   {
-    slug: "ethereum",
-    network: "eip155:1",
-    name: "Ethereum",
-    asset: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-    decimals: 6,
-    eip3009Name: "USD Coin",
-    eip3009Version: "2",
-  },
-  {
     slug: "base",
     network: "eip155:8453",
     name: "Base",
@@ -97,6 +88,15 @@ export const MULTI_CHAIN_USDC_RAILS: ChainUsdcRail[] = [
     eip3009Name: "USD Coin",
     eip3009Version: "2",
     supportsBatchSettlement: true,
+  },
+  {
+    slug: "ethereum",
+    network: "eip155:1",
+    name: "Ethereum",
+    asset: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
   },
   {
     slug: "optimism",
@@ -539,6 +539,7 @@ export function buildMultiChainAccepts(opts: {
       maxTimeoutSeconds: 30,
       extra: {
         ...commonExtra,
+        feePayer,
         escrowProgram: opts.escrowProgram,
         facilitator: "holosol-native",
         symbol: "USDC",
@@ -554,6 +555,7 @@ export function buildMultiChainAccepts(opts: {
       maxTimeoutSeconds: 60,
       extra: {
         ...commonExtra,
+        feePayer,
         facilitator: "holosol-native",
         symbol: "SOL",
         decimals: 9,
@@ -597,25 +599,37 @@ export function buildMultiChainAccepts(opts: {
       },
     });
     if (chain.supportsBatchSettlement) {
-      evmRails.push({
-        slug: chain.slug,
-        entry: {
-          scheme: "batch-settlement",
-          network: chain.network,
-          amount,
-          asset: chain.asset,
-          payTo: opts.treasuryEvm,
-          maxTimeoutSeconds: 60,
-          extra: {
-            ...commonExtra,
-            ...(chain.eip3009Name ? { name: chain.eip3009Name, version: chain.eip3009Version } : {}),
-            chainName: chain.name,
-            facilitator: PAYAI_FACILITATOR_URL,
-            symbol: "USDC",
-            decimals: chain.decimals,
+      const batchKind = backingFac.kinds.find(
+        (k) => k.network === chain.network && k.scheme === "batch-settlement"
+      );
+      const recvAuth =
+        typeof batchKind?.extra?.receiverAuthorizer === "string" &&
+        /^0x[0-9a-fA-F]{40}$/.test(batchKind.extra.receiverAuthorizer) &&
+        !/^0x0{40}$/i.test(batchKind.extra.receiverAuthorizer)
+          ? batchKind.extra.receiverAuthorizer
+          : null;
+      if (recvAuth) {
+        evmRails.push({
+          slug: chain.slug,
+          entry: {
+            scheme: "batch-settlement",
+            network: chain.network,
+            amount,
+            asset: chain.asset,
+            payTo: opts.treasuryEvm,
+            maxTimeoutSeconds: 60,
+            extra: {
+              ...commonExtra,
+              ...(chain.eip3009Name ? { name: chain.eip3009Name, version: chain.eip3009Version } : {}),
+              receiverAuthorizer: recvAuth,
+              chainName: chain.name,
+              facilitator: PAYAI_FACILITATOR_URL,
+              symbol: "USDC",
+              decimals: chain.decimals,
+            },
           },
-        },
-      });
+        });
+      }
     }
   }
 
@@ -628,6 +642,8 @@ export function buildMultiChainAccepts(opts: {
     maxTimeoutSeconds: 120,
     extra: {
       ...commonExtra,
+      name: "NOFLOWERS",
+      version: "1",
       rpcUrl: opts.elysiumRpc,
       chainName: "Elysium",
       facilitator: "holosol-native",

@@ -3,9 +3,12 @@
 //   GET https://holosol.xyz/fetch.mjs  (Drop-in createHolosolFetch + claimHolosolSession for web3.js / viem / ethers)
 
 export const HOSTED_FETCH_MJS = `// Holosol x402 v2 + Zero-SDK Drop-In Fetch Module (zero dependencies)
-// Usage:
-//   import { createHolosolFetch, claimHolosolSession } from "https://holosol.xyz/fetch.mjs";
+// Usage (Node 20+/Bun):
+//   curl -fsSL https://holosol.xyz/fetch.mjs -o holosol-fetch.mjs
+//   import { createHolosolFetch, claimHolosolSession } from "./holosol-fetch.mjs";
 //   const rpcFetch = createHolosolFetch({ sessionToken: process.env.HOLOSOL_SESSION_TOKEN });
+// Usage (Deno/browser):
+//   import { createHolosolFetch, claimHolosolSession } from "https://holosol.xyz/fetch.mjs";
 
 export const HOLOSOL_ORIGIN = "https://holosol.xyz";
 
@@ -168,11 +171,11 @@ export function createHolosolFetch(opts = {}) {
 export const HOSTED_PROXY_MJS = `#!/usr/bin/env node
 // Holosol x402 v2 + Zero-SDK Local JSON-RPC Bridge (Node 20+, zero npm dependencies)
 // Run directly:
-//   curl -fsSL https://holosol.xyz/proxy.mjs | node
+//   curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
 // Or with a funded Zero-SDK session token:
-//   HOLOSOL_SESSION_TOKEN=hs_... curl -fsSL https://holosol.xyz/proxy.mjs | node
+//   HOLOSOL_SESSION_TOKEN=hs_... curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
 // Or claim an on-chain deposit on startup (any of 14 chains: native gas or USDC/USDT/USDG):
-//   curl -fsSL https://holosol.xyz/proxy.mjs | node -- --claim-chain solana --claim-tx <txSig>
+//   curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module - --claim-chain solana --claim-tx <txSig>
 
 import http from "node:http";
 
@@ -240,9 +243,9 @@ const cfg = parseArgs(process.argv.slice(2));
 if (cfg.help) {
   console.log(\`Holosol x402 Local RPC Bridge (zero dependencies, Node 20+)
 Usage:
-  curl -fsSL https://holosol.xyz/proxy.mjs | node
-  curl -fsSL https://holosol.xyz/proxy.mjs | node - --session hs_...
-  curl -fsSL https://holosol.xyz/proxy.mjs | node - --claim-chain solana --claim-tx <txSig>
+  curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
+  curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module - --session hs_...
+  curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module - --claim-chain solana --claim-tx <txSig>
 
 Endpoints:
   Solana JSON-RPC : http://\${cfg.host}:\${cfg.solPort}/

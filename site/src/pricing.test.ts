@@ -395,20 +395,24 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
     expect(resp.headers.get("x-holosol-usage-mult")).toBeTruthy();
 
     const prHdr = resp.headers.get(HEADER_PAYMENT_REQUIRED)!;
-    expect(prHdr.length).toBeLessThanOrEqual(12288);
+    expect(prHdr.length).toBeLessThanOrEqual(8192);
     const pr = decodeHeaderJson<{
       x402Version: number;
       accepts: Array<{ amount: string }>;
       extensions: {
-        manifestUrl: string;
-        dynamicPricing: { creditsRequired: number; getMultipleAccountsKeys: number };
+        bazaar: unknown;
       };
     }>(prHdr);
     expect(pr.x402Version).toBe(2);
-    expect(pr.extensions.manifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
-    expect(pr.extensions.dynamicPricing.creditsRequired).toBe(51);
-    expect(pr.extensions.dynamicPricing.getMultipleAccountsKeys).toBe(500);
+    expect(pr.extensions.bazaar).toBeTruthy();
     expect(pr.accepts[0].amount).toBe(String(51 * 50));
+    const body = (await resp.json()) as {
+      x402ManifestUrl: string;
+      error: { data: { creditsRequired: number; getMultipleAccountsKeys: number } };
+    };
+    expect(body.x402ManifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
+    expect(body.error.data.creditsRequired).toBe(51);
+    expect(body.error.data.getMultipleAccountsKeys).toBe(500);
   });
 
   test("MCP server tools/list and holosol_rpc_quote work cleanly", async () => {
@@ -540,7 +544,12 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       };
     }>(rSol.headers.get(HEADER_PAYMENT_REQUIRED)!);
 
-    expect(prSol.accepts.length).toBe(15);
+    expect(prSol.accepts.length).toBe(14);
+    // #837: Base (eip155:8453) MUST come BEFORE Ethereum L1 (eip155:1) so default @x402/evm picks Base USDC
+    const idxBase = prSol.accepts.findIndex((a) => a.network === "eip155:8453");
+    const idxEth = prSol.accepts.findIndex((a) => a.network === "eip155:1");
+    expect(idxBase).toBeGreaterThanOrEqual(0);
+    expect(idxEth).toBeGreaterThan(idxBase);
     expect(prSol.accepts.some((a) => a.network === "eip155:1")).toBe(true);
     expect(prSol.accepts.some((a) => a.network === "eip155:10")).toBe(true);
     expect(prSol.accepts.some((a) => a.network === "eip155:143")).toBe(true);
@@ -627,6 +636,8 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
         callerTierMult: 1,
         feePerCallUsd: 0.0001,
       }).find((a) => a.network === "eip155:8453" && a.scheme === "exact")!;
+      // Pin hint to fac-a so fac-a 429 -> cooldown -> failover to fac-b is exercised deterministically
+      baseAccept.extra = { ...(baseAccept.extra ?? {}), facilitator: "https://fac-a.test" };
 
       const payPayload = {
         x402Version: 2,
@@ -836,9 +847,9 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     );
     expect(rLogs.status).toBe(402);
     const prHdr = rLogs.headers.get(HEADER_PAYMENT_REQUIRED)!;
-    expect(prHdr.length).toBeLessThanOrEqual(12288);
-    const pr = decodeHeaderJson<{ extensions: { dynamicPricing: { creditsRequired: number } } }>(prHdr);
-    expect(pr.extensions.dynamicPricing.creditsRequired).toBe(15);
+    expect(prHdr.length).toBeLessThanOrEqual(8192);
+    const bodyLogs = (await rLogs.json()) as { error: { data: { creditsRequired: number } } };
+    expect(bodyLogs.error.data.creditsRequired).toBe(15);
   });
 
   test("Cherry node fleet_reqs/fleet_rps/fleet_recent flow into pmf.stacc without polluting pmf.external", async () => {
@@ -1524,7 +1535,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
         x402ManifestUrl: string;
       };
       expect(body402.x402Version).toBe(2);
-      expect(body402.accepts.length).toBe(15);
+      expect(body402.accepts.length).toBe(14);
       expect(body402.extensions.bazaar).toBeTruthy();
       expect(body402.outputSchema.input).toBeTruthy();
       expect(body402.x402ManifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
@@ -2029,7 +2040,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
 
     try {
       const rt = createEdgeRuntime();
-      // Calls 1..5 for fresh external dev IP -> HTTP 200 with X-Holosol-Trial-Remaining 4..0
+      // Calls 1..5 for fresh external dev IP with explicit X-Holosol-Trial: 1 -> HTTP 200 with ZERO PAYMENT-RESPONSE
       for (let i = 1; i <= 5; i++) {
         const resp = await handleRpcPost(
           new Request("https://holosol.xyz/rpc", {
@@ -2038,6 +2049,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
               "content-type": "application/json",
               "cf-connecting-ip": "198.51.100.42",
               "user-agent": "solana-web3.js/1.95.0",
+              "x-holosol-trial": "1",
             },
             body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "getSlot", params: [] }),
           }),
@@ -2045,6 +2057,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
           rt
         );
         expect(resp.status).toBe(200);
+        expect(resp.headers.get("payment-response")).toBeNull();
         expect(resp.headers.get("x-holosol-plane")).toBe("dev-trial");
         expect(resp.headers.get("x-holosol-credits-charged")).toBe("0");
         expect(resp.headers.get("x-holosol-trial-remaining")).toBe(String(5 - i));
@@ -2058,6 +2071,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
             "content-type": "application/json",
             "cf-connecting-ip": "198.51.100.42",
             "user-agent": "solana-web3.js/1.95.0",
+            "x-holosol-trial": "1",
           },
           body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "getSlot", params: [] }),
         }),
@@ -2673,7 +2687,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         expect(j402.wares.parlay.spotlight.gameId).not.toBe(j402.wares.parlay.relevant.gameId);
       }
 
-      // 4. Valid POST /api/x402/arena/allocate grants first-contact trial & computes Kelly + custom (y, z) pairs
+      // 4. Valid POST /api/x402/arena/allocate with explicit X-Holosol-Trial: 1 grants trial & computes Kelly + custom (y, z) pairs (ZERO PAYMENT-RESPONSE)
       const rAlloc = await worker.fetch(
         new Request("https://holosol.xyz/api/x402/arena/allocate", {
           method: "POST",
@@ -2681,6 +2695,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
             "content-type": "application/json",
             "cf-connecting-ip": "198.51.100.238",
             "user-agent": "agent-allocator/1.0",
+            "x-holosol-trial": "1",
           },
           body: JSON.stringify({
             capitalUsd: 10000,
@@ -2691,6 +2706,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         TEST_ENV
       );
       expect(rAlloc.status).toBe(200);
+      expect(rAlloc.headers.get("payment-response")).toBeNull();
       const jAlloc = (await rAlloc.json()) as {
         allocatedUsd: number;
         cashReserveUsd: number;
@@ -2893,7 +2909,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
           headers: {
             "content-type": "application/json",
             "cf-connecting-ip": "198.51.100.244",
-            "user-agent": "lumiere-paycheck-prober/1.0",
+            "user-agent": "ext-evm-failover-client/1.0",
+            "x-holosol-trial": "1",
           },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
         }),
@@ -2903,6 +2920,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         { url: "https://base-rpc.publicnode.com", planeLabel: "evm-base" }
       );
       expect(resp.status).toBe(200);
+      expect(resp.headers.get("payment-response")).toBeNull();
       const j = (await resp.json()) as { result: string };
       expect(j.result).toBe("0x42b322c");
       expect(seenUrls[0]).toBe("https://base-rpc.publicnode.com");
@@ -2999,13 +3017,18 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         expect(j402.wares.parlay.relevant.gameId).not.toBe(j402.wares.parlay.spotlight.gameId);
       }
 
-      // 2. 3-call free trial (2 -> 1 -> 0 -> 402 on call 4) with Relay winning highest net output & unsigned tx
+      // 2. 3-call free trial with explicit X-Holosol-Trial: 1 (2 -> 1 -> 0 -> 402 on call 4, ZERO PAYMENT-RESPONSE)
       const bridgeIp = "198.51.100.249";
       for (let i = 1; i <= 3; i++) {
         const rOk = await worker.fetch(
           new Request("https://holosol.xyz/api/x402/bridge/quote", {
             method: "POST",
-            headers: { "content-type": "application/json", "cf-connecting-ip": bridgeIp, "user-agent": "agent-bridge/1.0" },
+            headers: {
+              "content-type": "application/json",
+              "cf-connecting-ip": bridgeIp,
+              "user-agent": "agent-bridge/1.0",
+              "x-holosol-trial": "1",
+            },
             body: JSON.stringify({
               fromChain: "solana",
               toChain: "base",
@@ -3019,6 +3042,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
           TEST_ENV
         );
         expect(rOk.status).toBe(200);
+        expect(rOk.headers.get("payment-response")).toBeNull();
         expect(rOk.headers.get("x-holosol-trial-remaining")).toBe(String(3 - i));
         const j = (await rOk.json()) as { winner: string; broadcast: boolean; routes: Array<{ provider: string; ok: boolean }>; bestRoute: { unsignedTx: unknown } };
         expect(j.winner).toBe("relay");
@@ -3029,7 +3053,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const r4 = await worker.fetch(
         new Request("https://holosol.xyz/api/x402/bridge/quote", {
           method: "POST",
-          headers: { "content-type": "application/json", "cf-connecting-ip": bridgeIp, "user-agent": "agent-bridge/1.0" },
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": bridgeIp,
+            "user-agent": "agent-bridge/1.0",
+            "x-holosol-trial": "1",
+          },
           body: JSON.stringify({ fromChain: "solana", toChain: "base", fromToken: "SOL", toToken: "ETH", amount: "1000000000" }),
         }),
         TEST_ENV
@@ -3149,7 +3178,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rBase = await handleRpcPost(
         new Request("https://holosol.xyz/evm/base", {
           method: "POST",
-          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77", "user-agent": "ext-bot/1.0" },
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77", "user-agent": "ext-bot/1.0", "x-holosol-trial": "1" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
         }),
         envWithFleet,
@@ -3158,6 +3187,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         { url: "https://base-rpc.publicnode.com", planeLabel: "evm-base" }
       );
       expect(rBase.status).toBe(200);
+      expect(rBase.headers.get("payment-response")).toBeNull();
       expect(rBase.headers.get("x-holosol-upstream")).toBe("cherry-chi1-evm");
       expect(rBase.headers.get("x-holosol-shard-plane")).toBe("evm-e8-local");
       expect(seenCalls[0].url).toBe("https://chi1.holosol.xyz/evm/base");
@@ -3166,7 +3196,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rEth = await handleRpcPost(
         new Request("https://holosol.xyz/evm/ethereum", {
           method: "POST",
-          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.78", "user-agent": "ext-bot/1.0" },
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.78", "user-agent": "ext-bot/1.0", "x-holosol-trial": "1" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_blockNumber", params: [] }),
         }),
         envWithFleet,
@@ -3184,7 +3214,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rFailover = await handleRpcPost(
         new Request("https://holosol.xyz/evm/base", {
           method: "POST",
-          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.79", "user-agent": "ext-bot/1.0" },
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.79", "user-agent": "ext-bot/1.0", "x-holosol-trial": "1" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "eth_blockNumber", params: [] }),
         }),
         envWithFleet,
@@ -3585,6 +3615,221 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         TEST_ENV
       );
       expect(cTagOnly.bucket).toBe("stacc");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#827/#828/#829/#835/#836/#837/#838/#840 Lumiere 402 strictness, <8KiB @x402 header, sovereign auto-chunk & claim failover, snapshot /s/<token> resume pass, and A2A v0.3.0", async () => {
+    const kvStore = new Map<string, string>();
+    const envFull: GatewayEnv = {
+      ...TEST_ENV,
+      HELIUS_RPC_URL: "https://helius.mock/?api-key=secret",
+      HOLOSOL_FLEET_TOKEN: "fleet_tok_841",
+      HOLOSOL_TELEMETRY_KV: {
+        async get(k) {
+          return kvStore.get(k) ?? null;
+        },
+        async put(k, v) {
+          kvStore.set(k, v);
+        },
+      },
+    };
+    const origFetch = globalThis.fetch;
+    const seenUrls: Array<{ url: string; auth: string | null; fleet: string | null }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const h = new Headers(init?.headers);
+      seenUrls.push({ url: u, auth: h.get("authorization"), fleet: h.get("x-holosol-fleet-token") });
+
+      // Helius returns 429; sovereign chi1 returns healthy 200
+      if (u.includes("helius.mock")) {
+        return new Response("Too Many Requests", { status: 429 });
+      }
+      if (u === "https://chi1.holosol.xyz/genesis.tar.bz2") {
+        return new Response("BZh91AY", { status: 200, headers: { "content-type": "application/x-bzip2", "accept-ranges": "bytes" } });
+      }
+      if (u === "https://chi1.holosol.xyz/snapshot.tar.bz2") {
+        if (h.get("x-holosol-fleet-token") === "fleet_tok_841") {
+          return new Response("SNAPBYTES", { status: 200, headers: { "content-type": "application/zstd", "accept-ranges": "bytes" } });
+        }
+        return new Response(JSON.stringify({ x402Version: 2 }), {
+          status: 402,
+          headers: { "content-type": "application/json", "payment-required": "e30=" },
+        });
+      }
+      if (u.startsWith("https://chi1.holosol.xyz/evm/base")) {
+        const bodyTxt = String(init?.body ?? "");
+        if (bodyTxt.includes("eth_getLogs")) {
+          return Response.json({ jsonrpc: "2.0", id: 1, result: [{ blockNumber: "0x100" }] });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x123" });
+      }
+      if (u === "https://chi1.holosol.xyz/" || u === "https://lt1.holosol.xyz/") {
+        const bodyTxt = String(init?.body ?? "");
+        if (bodyTxt.includes("getMultipleAccounts")) {
+          const p = JSON.parse(bodyTxt) as { params: [string[]] };
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { context: { slot: 481125000 }, value: p.params[0].map(() => null) },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: 481125000 });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 1, result: null });
+    }) as typeof fetch;
+
+    try {
+      // 1. Bare unpaid POST to /rpc and /evm/avalanche, /evm/base, /evm/ethereum -> immediate 402, ZERO PAYMENT-RESPONSE, <= 8192 B header, error FIRST in body
+      for (const path of ["/rpc", "/evm/avalanche", "/evm/base", "/evm/ethereum", "/evm/elysium"]) {
+        const isEvm = path.startsWith("/evm/");
+        const r = await worker.fetch(
+          new Request(`https://holosol.xyz${path}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "cf-connecting-ip": "198.51.100.188",
+              "user-agent": "LumierePayCheck/1.0",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: isEvm ? "eth_blockNumber" : "getSlot", params: [] }),
+          }),
+          envFull
+        );
+        expect(r.status).toBe(402);
+        expect(r.headers.get("payment-response")).toBeNull();
+        const prHdr = r.headers.get(HEADER_PAYMENT_REQUIRED)!;
+        expect(prHdr.length).toBeLessThanOrEqual(8192);
+        const decoded = decodeHeaderJson<{ accepts: Array<{ scheme: string; network: string; extra: Record<string, unknown> }> }>(prHdr);
+        // Every SVM accept has non-empty feePayer; Elysium has name/version; no Base batch-settlement without receiverAuthorizer
+        for (const acc of decoded.accepts) {
+          if (acc.network === SOLANA_MAINNET_CAIP2) {
+            expect(typeof acc.extra.feePayer).toBe("string");
+            expect(String(acc.extra.feePayer).length).toBeGreaterThan(20);
+          }
+          if (acc.network === "eip155:99901") {
+            expect(acc.extra.name).toBe("NOFLOWERS");
+            expect(acc.extra.version).toBe("1");
+          }
+          if (acc.network === "eip155:8453" && acc.scheme === "batch-settlement") {
+            expect(String(acc.extra.receiverAuthorizer ?? "")).toMatch(/^0x[0-9a-fA-F]{40}$/);
+          }
+        }
+        const rawText = await r.text();
+        expect(rawText.indexOf('"error"')).toBeLessThan(80); // error placed FIRST in 402 body (#835)
+        const parsed402 = JSON.parse(rawText) as { error: { message: string } };
+        if (path === "/evm/base") {
+          expect(parsed402.error.message).toContain('"chain":"base"');
+          expect(parsed402.error.message).toContain("/s/<token>/evm/base");
+        }
+      }
+
+      // 2. Lumiere UA even WITH X-Holosol-Trial: 1 STILL gets 402 (never dev-trial 200!)
+      const rLumOpt = await worker.fetch(
+        new Request("https://holosol.xyz/evm/avalanche", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.189",
+            "user-agent": "LumierePayCheck/1.0",
+            "x-holosol-trial": "1",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+        }),
+        envFull
+      );
+      expect(rLumOpt.status).toBe(402);
+      expect(rLumOpt.headers.get("payment-response")).toBeNull();
+
+      // 3. POST /rpc getHealth succeeds via sovereign chi1 even while Helius returns 429 (#827/#836)
+      const rHealth = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth", params: [] }),
+        }),
+        envFull
+      );
+      expect(rHealth.status).toBe(200);
+      expect(((await rHealth.json()) as { result: string }).result).toBe("ok");
+
+      // 4. #829 Auto-chunked 150-key getMultipleAccounts + 12k-block eth_getLogs route via sovereign chi1 (with fleet token) instead of Helius 429!
+      const keys150 = Array.from({ length: 150 }, (_, i) => `1111111111111111111111111111111${i % 10}`);
+      const rGma = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer fleet_tok_841" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "getMultipleAccounts", params: [keys150] }),
+        }),
+        envFull
+      );
+      expect(rGma.status).toBe(200);
+      expect(rGma.headers.get("payment-response")).toBeNull(); // internal key NEVER emits fake PAYMENT-RESPONSE
+      expect(rGma.headers.get("x-holosol-auto-chunks")).toBe("2");
+      const jGma = (await rGma.json()) as { result: { value: unknown[] } };
+      expect(jGma.result.value.length).toBe(150);
+
+      const rLogs = await worker.fetch(
+        new Request("https://holosol.xyz/evm/base", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer fleet_tok_841" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "eth_getLogs", params: [{ fromBlock: "0x1000", toBlock: "0x3ee0" }] }),
+        }),
+        envFull
+      );
+      expect(rLogs.status).toBe(200);
+      expect(rLogs.headers.get("x-holosol-shard-plane")).toBe("cherry-chi1-evm");
+
+      // 5. #828 Validator Snapshot Edge Routes: free /genesis.tar.bz2 -> 200, unpaid /snapshot.tar.bz2 -> 402, funded /s/<tok>/snapshot.tar.bz2 -> 200 + 24h Range resume pass
+      const rGen = await worker.fetch(new Request("https://holosol.xyz/genesis.tar.bz2"), envFull);
+      expect(rGen.status).toBe(200);
+      expect(await rGen.text()).toBe("BZh91AY");
+
+      const rSnap402 = await worker.fetch(new Request("https://holosol.xyz/snapshot.tar.bz2"), envFull);
+      expect(rSnap402.status).toBe(402);
+
+      // Seed funded session in KV and verify first GET debits 200 cr, second Range resume GET debits 0 cr!
+      const snapTok = "hs_snaptest1234567890";
+      kvStore.set(
+        `session:${snapTok}`,
+        JSON.stringify({ token: snapTok, payer: "ValidatorPayer111", credits: 250, createdAtMs: Date.now(), lastUsedAtMs: Date.now() })
+      );
+      const rSnap1 = await worker.fetch(new Request(`https://holosol.xyz/s/${snapTok}/snapshot.tar.bz2`), envFull);
+      expect(rSnap1.status).toBe(200);
+      expect(rSnap1.headers.get("x-holosol-credits-charged")).toBe("200");
+      expect(rSnap1.headers.get("x-holosol-credits-remaining")).toBe("50");
+      expect(rSnap1.headers.get("x-holosol-snapshot-resume-pass")).toBe("GRANTED-24h");
+      expect(rSnap1.headers.get("payment-response")).toBeTruthy();
+
+      const rSnap2 = await worker.fetch(
+        new Request(`https://holosol.xyz/s/${snapTok}/snapshot.tar.bz2`, { headers: { range: "bytes=1024-2048" } }),
+        envFull
+      );
+      expect(rSnap2.status).toBe(200);
+      expect(rSnap2.headers.get("x-holosol-credits-charged")).toBe("0");
+      expect(rSnap2.headers.get("x-holosol-snapshot-resume-pass")).toBe("HIT-24h");
+
+      // 6. #835/#836/#840: GET /x402/claim HTML unlock page, /proxy.js alias, A2A v0.3.0 agent-card.json
+      const rClaimHtml = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", { headers: { accept: "text/html,application/xhtml+xml" } }),
+        envFull
+      );
+      expect(rClaimHtml.status).toBe(200);
+      expect(rClaimHtml.headers.get("content-type")).toContain("text/html");
+      expect(await rClaimHtml.text()).toContain("HOLOSOL ZERO-SDK UNLOCK");
+
+      const rProxyJs = await worker.fetch(new Request("https://holosol.xyz/proxy.js"), envFull);
+      expect(rProxyJs.status).toBe(200);
+      expect(await rProxyJs.text()).toContain("--input-type=module");
+
+      const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), envFull);
+      expect(rCard.status).toBe(200);
+      const card = (await rCard.json()) as { protocolVersion: string; preferredTransport: string; securitySchemes: unknown; pulseUrl: string; hx402Mint: string };
+      expect(card.protocolVersion).toBe("0.3.0");
+      expect(card.preferredTransport).toBe("HTTP+JSON");
+      expect(card.securitySchemes).toBeTruthy();
+      expect(card.pulseUrl).toBe("https://holosol.xyz/pulse");
+      expect(card.hx402Mint).toBe("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
     } finally {
       globalThis.fetch = origFetch;
     }

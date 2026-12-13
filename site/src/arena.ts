@@ -516,7 +516,7 @@ export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGa
         liveSlot: ctx.chi1Slot > 0 ? ctx.chi1Slot : null,
         genesisUrl: "https://chi1.holosol.xyz/genesis.tar.bz2",
         incrementalUrl: "https://chi1.holosol.xyz/incremental-snapshot.tar.bz2",
-        latestManifest: "https://lt1.holosol.xyz/snapshots/latest.json",
+        latestManifest: "https://holosol.xyz/snapshots/latest.json",
       },
       activeGameState: {
         chi1Healthy: ctx.chi1Healthy,
@@ -1110,7 +1110,7 @@ function pickCompactObj(obj: Record<string, unknown>, maxKeys = 4): Record<strin
       out[k] = v;
       n++;
     } else if (typeof v === "string") {
-      out[k] = redactSecrets(v).slice(0, 36);
+      out[k] = redactSecrets(v).slice(0, 96);
       n++;
     }
   }
@@ -1243,7 +1243,7 @@ export function buildDynamicWaresPayload(
     activeGameState: pickCompactObj(g.activeGameState, 3),
     equilibrium: pickCompactObj(g.equilibrium, 2),
     x402Endpoint: g.endpoint,
-    verifyCurl: g.verifyCurl.slice(0, 64),
+    verifyCurl: g.verifyCurl.slice(0, 160),
   }));
 
   const parlay = selectTwoSlotParlay(activeGames, contextHint, nowMs, jitter);

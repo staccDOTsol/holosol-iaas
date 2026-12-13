@@ -99,11 +99,15 @@ export function withDiscoveryHeaders(
 
 export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot) {
   return {
+    protocolVersion: "0.3.0",
+    preferredTransport: "HTTP+JSON",
     name: "Holosol x402 Multi-Chain RPC Agent",
     description:
       "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.",
     url: "https://holosol.xyz",
     version: "2.0.0",
+    pulseUrl: "https://holosol.xyz/pulse",
+    hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
     provider: {
       organization: "Holosol",
       url: "https://holosol.xyz",
@@ -113,6 +117,20 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
       streaming: true,
       pushNotifications: false,
       stateTransitionHistory: false,
+    },
+    securitySchemes: {
+      x402v2: {
+        type: "apiKey",
+        in: "header",
+        name: "PAYMENT-SIGNATURE",
+        description: "Base64-encoded x402 v2 payment payload settling USDC/SOL/NOFLOWERS per call.",
+      },
+      holosolSession: {
+        type: "apiKey",
+        in: "header",
+        name: "X-Holosol-Session",
+        description: "Universal Zero-SDK hs_... session token minted via POST https://holosol.xyz/x402/claim.",
+      },
     },
     authentication: {
       schemes: ["x402-v2", "zero-sdk-plain-url", "Bearer"],
@@ -189,9 +207,9 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         id: "compact-snapshots-x402",
         name: "10 Gbps Solana Compact Snapshots over x402 v2",
         description:
-          "Direct 10 Gbps bare-metal Solana snapshot downloads with live manifest at https://lt1.holosol.xyz/snapshots/latest.json.",
+          "Direct 10 Gbps bare-metal Solana snapshot downloads with live manifest at https://holosol.xyz/snapshots/latest.json.",
         tags: ["solana", "snapshots", "x402", "agave"],
-        examples: ["GET https://lt1.holosol.xyz/snapshots/latest.json"],
+        examples: ["GET https://holosol.xyz/snapshots/latest.json"],
       },
     ],
     livePricing: {
@@ -303,7 +321,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Cross-Chain Bridge Quote (Relay.link + deBridge DLN): POST https://holosol.xyz/api/x402/bridge/quote ($0.0005, 3 free trials/10m, unsigned tx only)
 
 ## All 14 Supported Chains
-- Solana Mainnet: POST https://holosol.xyz/rpc (bare-metal: https://rpc.holosol.xyz, WSS: wss://rpc.holosol.xyz/ws, gRPC: https://grpc.holosol.xyz:443, Snapshots: https://lt1.holosol.xyz/snapshots/latest.json)
+- Solana Mainnet: POST https://holosol.xyz/rpc (bare-metal: https://rpc.holosol.xyz, WSS: wss://rpc.holosol.xyz/ws, gRPC: https://grpc.holosol.xyz:443, Snapshots: https://holosol.xyz/snapshots/latest.json)
 - 13 EVM Chains (POST https://holosol.xyz/evm/{chain}): base, ethereum, arbitrum, optimism, polygon, avalanche, bnb, monad, sei, xlayer, hyperevm, elysium, robinhood (alias: /evm/4663, chainId 0x1237)
 - Free Probes (0 cr, HTTP 200): getHealth, getVersion, eth_chainId
 
@@ -372,7 +390,7 @@ ${chainLines}
 - Solana WebSockets (WSS): \`wss://rpc.holosol.xyz/ws\` (bare-IP \`:8900\`)
 - Yellowstone / LaserStream gRPC: \`https://grpc.holosol.xyz:443\` (bare-IP \`:10000\`, \`geyser.Geyser/*\`)
 - Stream byte metering: \`1 credit / 64 KiB\` ingress+egress (\`$0.80/GB\` cold start dropping smoothly to \`$0.08/GB\` floor)
-- 10 Gbps Compact Snapshots: \`GET https://lt1.holosol.xyz/snapshots/latest.json\`
+- 10 Gbps Compact Snapshots: \`GET https://holosol.xyz/snapshots/latest.json\`
 
 ## 5. Real-Time Dynamic Break-Even Pricing
 - Live rate: \`$${pricing.liveUsdPerCredit.toFixed(6)}/credit\` (\`$${pricing.effectiveCostPer1k.toFixed(3)}/1k\` standard reads, dynamic break-even curve)
@@ -938,7 +956,11 @@ export async function handleMcpPost(
     );
   }
 
-  if (method === "notifications/initialized" || method === "ping") {
+  if (method === "notifications/initialized") {
+    return new Response(null, { status: 202, headers: cors });
+  }
+
+  if (method === "ping") {
     return Response.json({ jsonrpc: "2.0", id, result: {} }, { headers: cors });
   }
 
@@ -1143,12 +1165,21 @@ export async function handleMcpPost(
         );
       }
       const fwdHeaders = new Headers({ "content-type": "application/json" });
-      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "x-holosol-trial", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
         const val = request.headers.get(hName);
         if (val) fwdHeaders.set(hName, val);
       }
       if (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())) {
         fwdHeaders.set("x-holosol-session", args.sessionToken.trim());
+      } else if (
+        !fwdHeaders.has("x-holosol-trial") &&
+        !fwdHeaders.has("x-holosol-force-402") &&
+        !fwdHeaders.has("authorization") &&
+        !fwdHeaders.has("x-holosol-session") &&
+        !fwdHeaders.has("payment-signature") &&
+        !fwdHeaders.has("x-payment")
+      ) {
+        fwdHeaders.set("x-holosol-trial", "1");
       }
       const bodyPayload = {
         fromChain: typeof args.fromChain === "string" ? args.fromChain : "",
@@ -1200,12 +1231,21 @@ export async function handleMcpPost(
         );
       }
       const fwdHeaders = new Headers({ "content-type": "application/json" });
-      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "x-holosol-trial", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
         const val = request.headers.get(hName);
         if (val) fwdHeaders.set(hName, val);
       }
       if (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())) {
         fwdHeaders.set("x-holosol-session", args.sessionToken.trim());
+      } else if (
+        !fwdHeaders.has("x-holosol-trial") &&
+        !fwdHeaders.has("x-holosol-force-402") &&
+        !fwdHeaders.has("authorization") &&
+        !fwdHeaders.has("x-holosol-session") &&
+        !fwdHeaders.has("payment-signature") &&
+        !fwdHeaders.has("x-payment")
+      ) {
+        fwdHeaders.set("x-holosol-trial", "1");
       }
       const bodyPayload = {
         capitalUsd: typeof args.capitalUsd === "number" ? args.capitalUsd : Number(args.capitalUsd ?? 1000),
@@ -1416,13 +1456,24 @@ export async function handleMcpPost(
 
       const endpoint = isSolana ? "https://holosol.xyz/rpc" : `https://holosol.xyz/evm/${evmCanonical}`;
       const fwdHeaders = new Headers({ "content-type": "application/json" });
-      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
+      for (const hName of ["cf-connecting-ip", "user-agent", "x-holosol-force-402", "x-holosol-trial", "authorization", "x-holosol-session", "payment-signature", "x-payment"]) {
         const val = request.headers.get(hName);
         if (val) fwdHeaders.set(hName, val);
       }
       const sessionTokenArg = typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim())
         ? args.sessionToken.trim()
         : undefined;
+      if (
+        !sessionTokenArg &&
+        !fwdHeaders.has("x-holosol-trial") &&
+        !fwdHeaders.has("x-holosol-force-402") &&
+        !fwdHeaders.has("authorization") &&
+        !fwdHeaders.has("x-holosol-session") &&
+        !fwdHeaders.has("payment-signature") &&
+        !fwdHeaders.has("x-payment")
+      ) {
+        fwdHeaders.set("x-holosol-trial", "1");
+      }
       const synthReq = new Request(endpoint, {
         method: "POST",
         headers: fwdHeaders,
