@@ -2271,6 +2271,17 @@ async function routeRequest(
     return handleMcpPost(request, env, runtime, pricing, () => computeFleetStats(env));
   }
 
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/mcp") {
+    recordFunnelDiscovery(runtime, request, env, "/mcp", request.method);
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(buildMcpManifest(), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
   if (url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/x402") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     await refreshFacilitatorSupported(runtime.facilitators, env);

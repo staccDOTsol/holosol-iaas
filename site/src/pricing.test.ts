@@ -1358,6 +1358,17 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       const mcpManifest = (await rMcp.json()) as { tools: Array<{ name: string }> };
       expect(mcpManifest.tools.map((t) => t.name)).toContain("holosol_chains");
 
+      // #390: GET & HEAD /mcp return HTTP 200 MCP manifest for directory link-checkers
+      const rMcpGet = await worker.fetch(new Request("https://holosol.xyz/mcp"), TEST_ENV);
+      expect(rMcpGet.status).toBe(200);
+      expect(rMcpGet.headers.get("content-type")).toContain("application/json");
+      const mcpGetJson = (await rMcpGet.json()) as { endpoint: string; transport: string; tools: Array<{ name: string }> };
+      expect(mcpGetJson.endpoint).toBe("https://holosol.xyz/mcp");
+      expect(mcpGetJson.transport).toBe("streamable-http");
+      expect(mcpGetJson.tools.map((t) => t.name)).toContain("holosol_chains");
+      const rMcpHead = await worker.fetch(new Request("https://holosol.xyz/mcp", { method: "HEAD" }), TEST_ENV);
+      expect(rMcpHead.status).toBe(200);
+
       const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), TEST_ENV);
       expect(rCard.status).toBe(200);
       const card = (await rCard.json()) as { chains: Array<{ slug: string }> };
