@@ -3,7 +3,7 @@ use crate::{
         build_rpc_payment_required, outcome_to_payment_response, resolve_siwx_header,
         verify_and_settle,
     },
-    http_rpc::{RpcQuery, extract_api_key},
+    http_rpc::{RpcQuery, extract_api_key, extract_payment_header},
     state::{AppState, CachedRpcBody},
 };
 use axum::{
@@ -20,8 +20,8 @@ use holo_common::{
         is_cacheable_evm_response, known_evm_chain_id, supports_evm_archive_fallback,
     },
     rpc::{
-        JsonRpcPayload, JsonRpcRequest, dynamic_execution_credits, jsonrpc_error,
-        payment_required_jsonrpc_body,
+        JsonRpcPayload, JsonRpcRequest, MAX_JSONRPC_BATCH, dynamic_execution_credits,
+        jsonrpc_error, payment_required_jsonrpc_body,
     },
     x402::{
         HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -80,6 +80,18 @@ pub async fn handle_evm_rpc_post(
         .total_evm_requests
         .fetch_add(1, Ordering::Relaxed);
 
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return build_evm_402_response(
+            &state,
+            &chain,
+            Value::Null,
+            1,
+            0,
+            "evm_rpc",
+            Some("PAYMENT-SIGNATURE header or Zero-SDK /x402/claim session required".into()),
+        );
+    }
+
     let payload = match JsonRpcPayload::parse(&body) {
         Ok(p) => p,
         Err(e) => {
@@ -95,6 +107,17 @@ pub async fn handle_evm_rpc_post(
         return (
             StatusCode::BAD_REQUEST,
             Json(jsonrpc_error(Value::Null, -32600, "Empty JSON-RPC batch")),
+        )
+            .into_response();
+    }
+    if payload.requests().len() > MAX_JSONRPC_BATCH {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32600,
+                format!("JSON-RPC batch exceeds limit of {MAX_JSONRPC_BATCH}"),
+            )),
         )
             .into_response();
     }
@@ -131,10 +154,21 @@ pub async fn handle_evm_rpc_post(
     let mut settlement_resp: Option<PaymentResponse> = None;
     let mut paid_via_x402 = false;
 
-    if let Some(sig_hdr) = headers
-        .get(HEADER_PAYMENT_SIGNATURE)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(sig_res) = extract_payment_header(&headers) {
+        let sig_hdr = match sig_res {
+            Ok(s) => s,
+            Err(e) => {
+                return build_evm_402_response(
+                    &state,
+                    &chain,
+                    payload.first_id(),
+                    admission_floor,
+                    0,
+                    &methods_summary,
+                    Some(format!("invalid PAYMENT-SIGNATURE: {e}")),
+                );
+            }
+        };
         let pay_payload: PaymentPayload = match decode_header_json(sig_hdr) {
             Ok(p) => p,
             Err(e) => {
@@ -327,7 +361,6 @@ pub async fn handle_evm_health(
                             "status": "ok",
                             "chain": chain,
                             "chainId": chain_id,
-                            "upstreamUrl": upstream_url,
                             "blockNumberHex": hex_str,
                             "blockNumber": block_number,
                             "rttMs": rtt_ms,
@@ -341,25 +374,26 @@ pub async fn handle_evm_health(
                         "status": "degraded",
                         "chain": chain,
                         "chainId": chain_id,
-                        "upstreamUrl": upstream_url,
                         "rttMs": rtt_ms,
-                        "error": v.get("error").cloned().unwrap_or_else(|| json!("missing eth_blockNumber result")),
+                        "error": "upstream missing eth_blockNumber result",
                     })),
                 )
                     .into_response()
             }
-            Err(e) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "status": "degraded",
-                    "chain": chain,
-                    "chainId": chain_id,
-                    "upstreamUrl": upstream_url,
-                    "rttMs": rtt_ms,
-                    "error": format!("invalid JSON from upstream: {e}"),
-                })),
-            )
-                .into_response(),
+            Err(e) => {
+                warn!(chain = %chain, error = %e, "invalid JSON from EVM health upstream");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "status": "degraded",
+                        "chain": chain,
+                        "chainId": chain_id,
+                        "rttMs": rtt_ms,
+                        "error": "invalid JSON from upstream",
+                    })),
+                )
+                    .into_response()
+            }
         },
         Ok(r) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -367,24 +401,25 @@ pub async fn handle_evm_health(
                 "status": "degraded",
                 "chain": chain,
                 "chainId": chain_id,
-                "upstreamUrl": upstream_url,
                 "rttMs": rtt_ms,
-                "error": format!("upstream HTTP {}", r.status()),
+                "error": format!("upstream HTTP {}", r.status().as_u16()),
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "degraded",
-                "chain": chain,
-                "chainId": chain_id,
-                "upstreamUrl": upstream_url,
-                "rttMs": rtt_ms,
-                "error": format!("upstream unreachable: {e}"),
-            })),
-        )
-            .into_response(),
+        Err(e) => {
+            warn!(chain = %chain, error = %e, "EVM health upstream unreachable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "degraded",
+                    "chain": chain,
+                    "chainId": chain_id,
+                    "rttMs": rtt_ms,
+                    "error": "upstream unreachable",
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -565,7 +600,7 @@ async fn post_evm_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcReques
                     serde_json::to_vec(&jsonrpc_error(
                         req.id.clone(),
                         -32603,
-                        format!("EVM upstream read error: {e}"),
+                        "EVM upstream read error",
                     ))
                     .unwrap(),
                 )
@@ -577,7 +612,7 @@ async fn post_evm_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcReques
                 serde_json::to_vec(&jsonrpc_error(
                     req.id.clone(),
                     -32603,
-                    format!("EVM upstream unreachable ({url}): {e}"),
+                    "EVM upstream unreachable",
                 ))
                 .unwrap(),
             )

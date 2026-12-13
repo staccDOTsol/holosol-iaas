@@ -1169,7 +1169,10 @@ mod tests {
         assert_eq!(info["grpcEndpoint"], "https://grpc.holosol.xyz");
         assert_eq!(info["wsEndpoint"], "wss://rpc.holosol.xyz/ws");
         assert_eq!(info["streamEndpoint"], "https://rpc.holosol.xyz/x402/stream");
-        assert_eq!(info["ramRingCapacitySlots"], 4096);
+        assert_eq!(
+            info["ramRingCapacitySlots"],
+            crate::stream_hub::RAM_RING_CAPACITY_SLOTS
+        );
         assert_eq!(info["ramRingBufferedSlots"], 5);
         assert_eq!(info["headSlot"], 504);
         assert_eq!(info["firstSeenDedupedCount"], 1);

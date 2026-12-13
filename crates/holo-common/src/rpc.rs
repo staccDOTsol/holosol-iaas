@@ -30,6 +30,8 @@ fn default_jsonrpc() -> String {
     "2.0".to_string()
 }
 
+pub const MAX_JSONRPC_BATCH: usize = 500;
+
 #[derive(Debug, Clone)]
 pub enum JsonRpcPayload {
     Single(JsonRpcRequest),
@@ -73,7 +75,15 @@ impl JsonRpcPayload {
         let mut names: Vec<&str> = self.requests().iter().map(|r| r.method.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        names.join(",")
+        let joined = names.join(",");
+        if joined.len() <= 120 {
+            return joined;
+        }
+        let mut end = 117;
+        while !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &joined[..end])
     }
 }
 

@@ -156,9 +156,34 @@ pub fn build_rpc_payment_required(
                     { "chainId": cfg.elysium_network, "type": "eip191" }
                 ]
             },
-            "agentGuide": build_agent_guide(state)
+            "agentGuide": build_compact_agent_guide(state)
         })),
     }
+}
+
+/// Compact agent guide embedded in HTTP `PAYMENT-REQUIRED` headers so base64 size stays
+/// strictly <= 12,288 B (full verbose guide remains on `GET /.well-known/x402.json` and `/x402/pricing`).
+pub fn build_compact_agent_guide(state: &AppState) -> Value {
+    let base = state.cfg.public_url.trim_end_matches('/');
+    let chains: Vec<&String> = state.evm_upstreams.keys().collect();
+    json!({
+        "summary": "Holosol Multi-Chain Solana + EVM JSON-RPC over x402 v2 or Zero-SDK /x402/claim plain URL.",
+        "evmRpc": {
+            "urlTemplate": format!("{base}/evm/{{chain}}"),
+            "chains": chains,
+        },
+        "zeroSdkPlainUrl": {
+            "claimEndpoint": "https://holosol.xyz/x402/claim",
+            "sessionUrlTemplate": "https://holosol.xyz/s/{token}",
+            "evmSessionUrlTemplate": "https://holosol.xyz/s/{token}/evm/{chain}",
+        },
+        "discoveryUrls": {
+            "x402": "https://holosol.xyz/.well-known/x402.json",
+            "mcp": "https://holosol.xyz/mcp",
+            "llms": "https://holosol.xyz/llms.txt",
+            "pricing": format!("{base}/x402/pricing"),
+        }
+    })
 }
 
 /// Self-describing machine-readable instructions embedded in EVERY 402 reply,
@@ -575,7 +600,9 @@ async fn settle_solana_exact(
         .map_err(|e| format!("Solana tx signature verification failed: {e}"))?;
 
     // If gateway is designated feePayer in account_keys[0], co-sign slot 0!
-    if decoded.account_keys.first() == Some(&sponsor_pk) && decoded.signatures[0] == [0u8; 64] {
+    if decoded.account_keys.first() == Some(&sponsor_pk)
+        && decoded.signatures.first() == Some(&[0u8; 64])
+    {
         decoded
             .cosign_as_fee_payer(&state.fee_payer_key)
             .map_err(|e| format!("feePayer co-sign failed: {e}"))?;
@@ -610,7 +637,11 @@ async fn settle_solana_exact(
         .verify_payment_instruction(pay_to, min_required, is_spl)
         .map_err(|e| format!("payment instruction check failed: {e}"))?;
 
-    let tx_sig = bs58::encode(decoded.signatures[0]).into_string();
+    let first_sig = decoded
+        .signatures
+        .first()
+        .ok_or_else(|| "Solana tx missing signature".to_string())?;
+    let tx_sig = bs58::encode(first_sig).into_string();
     if state.settled_txs.contains_key(&tx_sig) {
         return Err(format!("Solana tx {tx_sig} already redeemed"));
     }
@@ -631,11 +662,17 @@ async fn settle_solana_exact(
             .json(&rpc_body)
             .send()
             .await
-            .map_err(|e| format!("local facilitator sendTransaction failed: {e}"))?;
+            .map_err(|e| {
+                warn!(error = %e, "local facilitator sendTransaction failed");
+                "local facilitator sendTransaction failed".to_string()
+            })?;
         let val: Value = resp
             .json()
             .await
-            .map_err(|e| format!("local facilitator bad JSON: {e}"))?;
+            .map_err(|e| {
+                warn!(error = %e, "local facilitator bad JSON");
+                "local facilitator returned invalid JSON".to_string()
+            })?;
         if let Some(err) = val.get("error") {
             return Err(format!("Solana settlement tx rejected by Bank: {err}"));
         }
@@ -729,9 +766,13 @@ pub fn verify_erc20_transfer_receipt(
             if t0 != ERC20_TRANSFER_TOPIC0 || t2 != expected_to_topic {
                 continue;
             }
-            // Enforce canonical 32-byte topic for `from` address as well
+            // Enforce canonical 32-byte ASCII hex topic for `from` address as well
             let t1_hex = t1.strip_prefix("0x").unwrap_or("");
-            if t1_hex.len() != 64 || !t1_hex[..24].chars().all(|c| c == '0') {
+            if t1_hex.len() != 64
+                || !t1_hex.is_ascii()
+                || !t1_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || !t1_hex[..24].bytes().all(|b| b == b'0')
+            {
                 continue;
             }
             let data_hex = log

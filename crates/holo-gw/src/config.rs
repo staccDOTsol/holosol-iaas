@@ -164,6 +164,10 @@ pub struct GwConfig {
     /// Hourly hardware burn rate for this node in EUR (exposed via `GET /metrics` for fleet P&L)
     #[arg(long, env = "HOLO_NODE_HOURLY_BURN_EUR", default_value_t = 0.0)]
     pub node_hourly_burn_eur: f64,
+
+    /// Max slots retained in the hot in-RAM stream replay ring (bounded for 64 GiB Agave co-residency)
+    #[arg(long, env = "HOLO_STREAM_RING_SLOTS", default_value_t = crate::stream_hub::RAM_RING_CAPACITY_SLOTS)]
+    pub stream_ring_slots: usize,
 }
 
 impl GwConfig {

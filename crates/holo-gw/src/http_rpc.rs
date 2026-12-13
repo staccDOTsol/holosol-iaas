@@ -15,8 +15,8 @@ use axum::{
 };
 use holo_common::{
     rpc::{
-        JsonRpcPayload, admission_floor_credits, dynamic_execution_credits, jsonrpc_error,
-        payment_required_jsonrpc_body, pricing_menu_json,
+        JsonRpcPayload, MAX_JSONRPC_BATCH, admission_floor_credits, dynamic_execution_credits,
+        jsonrpc_error, payment_required_jsonrpc_body, pricing_menu_json,
     },
     x402::{
         HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -87,6 +87,17 @@ pub async fn handle_rpc_post(
         .total_http_requests
         .fetch_add(1, Ordering::Relaxed);
 
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return build_402_response(
+            &state,
+            Value::Null,
+            1,
+            0,
+            "rpc",
+            Some("PAYMENT-SIGNATURE header or Zero-SDK /x402/claim session required".into()),
+        );
+    }
+
     let payload = match JsonRpcPayload::parse(&body) {
         Ok(p) => p,
         Err(e) => {
@@ -102,6 +113,17 @@ pub async fn handle_rpc_post(
         return (
             StatusCode::BAD_REQUEST,
             Json(jsonrpc_error(Value::Null, -32600, "Empty JSON-RPC batch")),
+        )
+            .into_response();
+    }
+    if payload.requests().len() > MAX_JSONRPC_BATCH {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32600,
+                format!("JSON-RPC batch exceeds limit of {MAX_JSONRPC_BATCH}"),
+            )),
         )
             .into_response();
     }
@@ -121,52 +143,20 @@ pub async fn handle_rpc_post(
     }
 
     // Step 1b: Zero-extra-popup `sendTransaction` Tip Piggyback!
-    // If this is a `sendTransaction` whose wire tx ALREADY includes a SOL/USDC transfer
-    // to Holosol's treasury, auto-credit 80% to the signer's wallet + 20% to `app:<name>`!
+    // Never credit before on-chain acceptance: hold as `pending_tip` to admit ONLY a pure
+    // `sendTransaction` call, and mint credits ONLY after upstream accepts without RPC error.
     let app_bucket = query.app_bucket_key();
     let mut tip_credits_minted: u64 = 0;
     let mut tip_user_session: Option<String> = None;
-
-    if let Some((payer, total_credits, tx_sig)) =
-        detect_sendtx_piggyback_tip(&state, &payload)
+    let pending_tip = if payload.requests().len() == 1
+        && payload.requests()[0].method == "sendTransaction"
     {
-        if !state.settled_txs.contains_key(&tx_sig) && total_credits >= admission_floor {
-            state
-                .settled_txs
-                .insert(tx_sig.clone(), chrono::Utc::now().timestamp());
-            let app_share = if app_bucket.is_some() {
-                total_credits / 5 // 20% kickback to dApp's anonymous read pool!
-            } else {
-                0
-            };
-            let user_share = total_credits.saturating_sub(app_share);
-            state
-                .metrics
-                .tip_credits_minted
-                .fetch_add(total_credits, Ordering::Relaxed);
-            let (user_key, _) = state.credit_wallet_with_grant(
-                format!("tip:user:{tx_sig}"),
-                &payer,
-                user_share,
-                0,
-            );
-            if let Some(ref app_k) = app_bucket
-                && app_share > 0
-            {
-                let _ = state.credit_wallet_with_grant(
-                    format!("tip:app:{tx_sig}"),
-                    app_k,
-                    app_share,
-                    0,
-                );
-            }
-            tip_credits_minted = total_credits;
-            tip_user_session = Some(user_key.clone());
-            if active_key.is_none() {
-                active_key = Some(user_key);
-            }
-        }
-    }
+        detect_sendtx_piggyback_tip(&state, &payload).filter(|(_, total_credits, tx_sig)| {
+            !state.settled_txs.contains_key(tx_sig) && *total_credits >= admission_floor
+        })
+    } else {
+        None
+    };
 
     // If visitor has no personal key yet, allow fallback to dApp's `?app=<name>` kickback pool!
     if active_key.is_none()
@@ -177,14 +167,24 @@ pub async fn handle_rpc_post(
         active_key = Some(app_wallet_key);
     }
 
-    // Step 2: Check whether caller attached `PAYMENT-SIGNATURE` (voucher / exact Solana / exact NOFLOWERS)
+    // Step 2: Check whether caller attached `PAYMENT-SIGNATURE` or `X-PAYMENT`
     let mut settlement_resp: Option<PaymentResponse> = None;
     let mut paid_via_x402 = false;
 
-    if let Some(sig_hdr) = headers
-        .get(HEADER_PAYMENT_SIGNATURE)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(sig_res) = extract_payment_header(&headers) {
+        let sig_hdr = match sig_res {
+            Ok(s) => s,
+            Err(e) => {
+                return build_402_response(
+                    &state,
+                    payload.first_id(),
+                    admission_floor,
+                    0,
+                    &methods_summary,
+                    Some(format!("invalid PAYMENT-SIGNATURE: {e}")),
+                );
+            }
+        };
         let pay_payload: PaymentPayload = match decode_header_json(sig_hdr) {
             Ok(p) => p,
             Err(e) => {
@@ -220,8 +220,10 @@ pub async fn handle_rpc_post(
     }
 
     // Step 3: If not paid directly via `PAYMENT-SIGNATURE`, reserve admission floor from prepaid session balance
+    // (or defer to `pending_tip` settlement post-broadcast when a valid piggyback tip is attached).
     let mut pre_reserved = admission_floor;
-    if !paid_via_x402 {
+    let admitted_via_pending_tip = !paid_via_x402 && active_key.is_none() && pending_tip.is_some();
+    if !paid_via_x402 && !admitted_via_pending_tip {
         let Some(ref k) = active_key else {
             return build_402_response(
                 &state,
@@ -247,6 +249,8 @@ pub async fn handle_rpc_post(
                 );
             }
         }
+    } else if admitted_via_pending_tip {
+        pre_reserved = 0;
     } else {
         pre_reserved = admission_floor;
     }
@@ -256,6 +260,46 @@ pub async fn handle_rpc_post(
     let routed = dispatch_rpc_payload(&state, &payload, active_key.as_deref()).await;
     let elapsed_us = t0.elapsed().as_micros() as u64;
     let resp_bytes = routed.body.len();
+
+    // Credit piggyback tip ONLY if upstream accepted the sendTransaction without JSON-RPC error!
+    if let Some((payer, total_credits, tx_sig)) = pending_tip {
+        let tx_accepted = serde_json::from_slice::<Value>(&routed.body)
+            .map(|v| v.get("error").is_none() && v.get("result").and_then(|r| r.as_str()).is_some())
+            .unwrap_or(false);
+        if tx_accepted && state.settled_txs.insert(tx_sig.clone(), chrono::Utc::now().timestamp()).is_none() {
+            let app_share = if app_bucket.is_some() {
+                total_credits / 5
+            } else {
+                0
+            };
+            let user_share = total_credits.saturating_sub(app_share);
+            state
+                .metrics
+                .tip_credits_minted
+                .fetch_add(total_credits, Ordering::Relaxed);
+            let (user_key, _) = state.credit_wallet_with_grant(
+                format!("tip:user:{tx_sig}"),
+                &payer,
+                user_share,
+                0,
+            );
+            if let Some(ref app_k) = app_bucket
+                && app_share > 0
+            {
+                let _ = state.credit_wallet_with_grant(
+                    format!("tip:app:{tx_sig}"),
+                    app_k,
+                    app_share,
+                    0,
+                );
+            }
+            tip_credits_minted = total_credits;
+            tip_user_session = Some(user_key.clone());
+            if active_key.is_none() {
+                active_key = Some(user_key);
+            }
+        }
+    }
 
     let actual_cost =
         dynamic_execution_credits(admission_floor, elapsed_us, resp_bytes, routed.cache_hit);
@@ -530,6 +574,13 @@ pub async fn handle_ws_ticket(
         .into_response()
 }
 
+pub fn extract_payment_header(headers: &HeaderMap) -> Option<Result<&str, &'static str>> {
+    let raw = headers
+        .get(HEADER_PAYMENT_SIGNATURE)
+        .or_else(|| headers.get("x-payment"))?;
+    Some(raw.to_str().map_err(|_| "non-UTF-8 payment header"))
+}
+
 pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let leaves: Vec<Value> = state
         .leaf_health
@@ -537,7 +588,6 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         .map(|e| {
             json!({
                 "index": *e.key(),
-                "httpUrl": e.http_url,
                 "healthy": e.healthy,
                 "slot": e.slot,
                 "rttMs": e.last_rtt_ms,
@@ -550,8 +600,8 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "feePayer": state.fee_payer_pubkey,
         "leaves": leaves,
         "evmChains": evm_chains,
-        "indexerUrl": state.cfg.indexer_url,
-        "archiveUrl": state.cfg.archive_endpoint(),
+        "indexerConfigured": !state.cfg.indexer_url.trim().is_empty(),
+        "archiveConfigured": !state.cfg.archive_endpoint().trim().is_empty(),
         "tenants": state.tenants.len(),
         "dedicatedNodes": state.dedicated_nodes.len(),
         "openVoucherChannels": state.voucher_channels.len(),
@@ -1235,5 +1285,129 @@ mod tests {
 
         let _ = std::fs::remove_file(&snap_fra);
         let _ = std::fs::remove_file(&snap_eu);
+    }
+
+    #[tokio::test]
+    async fn security_411_batch_cap_health_redaction_and_x_payment_utf8() {
+        use axum::routing::post;
+        let snap_path = format!("/tmp/holo-gw-sec411-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.leaf_urls = vec!["http://127.0.0.1:28899?api-key=secret_should_never_show".into()];
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/", post(handle_rpc_post))
+            .route("/health", get(handle_health))
+            .with_state(state);
+
+        // 0. Empty POST / returns 402 with PAYMENT-REQUIRED <= 12,288 B
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::PAYMENT_REQUIRED);
+        let pr_hdr = empty_resp.headers().get(HEADER_PAYMENT_REQUIRED).unwrap();
+        assert!(
+            pr_hdr.len() <= 12_288,
+            "PAYMENT-REQUIRED header {} B exceeds 12,288 B cap",
+            pr_hdr.len()
+        );
+
+        // 1. /health must never expose internal URLs
+        let h_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(h_resp.status(), StatusCode::OK);
+        let h_bytes = axum::body::to_bytes(h_resp.into_body(), 1024 * 1024).await.unwrap();
+        let h_str = String::from_utf8_lossy(&h_bytes);
+        assert!(!h_str.contains("httpUrl"));
+        assert!(!h_str.contains("indexerUrl"));
+        assert!(!h_str.contains("archiveUrl"));
+        assert!(!h_str.contains("secret_should_never_show"));
+
+        // 2. Oversized batch (>500) returns 400
+        let items: Vec<Value> = (0..501)
+            .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"getSlot"}))
+            .collect();
+        let b_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(serde_json::to_vec(&items).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. X-PAYMENT fallback & non-UTF-8 payment header rejected explicitly with 402
+        let x_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("x-payment", "not-valid-base64!!!")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(x_resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+        let non_utf8 = HeaderValue::from_bytes(&[0xff, 0xfe, 0xfd]).unwrap();
+        let u_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header(HEADER_PAYMENT_SIGNATURE, non_utf8)
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u_resp.status(), StatusCode::PAYMENT_REQUIRED);
+        let u_bytes = axum::body::to_bytes(u_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&u_bytes).contains("non-UTF-8"));
+
+        // 4. Non-ASCII 64-byte EVM topic in verify_erc20_transfer_receipt does not panic
+        let receipt = json!({
+            "status": "0x1",
+            "logs": [{
+                "address": "0xf761f24d99df4717de6ba8d5543b39440a6b726b",
+                "topics": [
+                    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                    format!("0x{}", "é".repeat(32)),
+                    "0x0000000000000000000000008a193833b5a78db53e70e3a4a4f9bbb5975f3fc1"
+                ],
+                "data": "0x100"
+            }]
+        });
+        assert!(
+            crate::facilitator::verify_erc20_transfer_receipt(
+                &receipt,
+                "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b",
+                "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
+                1
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_file(&snap_path);
     }
 }

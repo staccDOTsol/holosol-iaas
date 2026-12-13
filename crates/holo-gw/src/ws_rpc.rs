@@ -176,7 +176,7 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
             warn!(url = %upstream_url, error = %e, "upstream Solana WS connect failed");
             let _ = client_ws
                 .send(Message::Text(
-                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":format!("upstream WS unavailable: {e}")}})
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"upstream WS unavailable"}})
                         .to_string()
                         .into(),
                 ))

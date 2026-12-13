@@ -122,6 +122,9 @@ impl DecodedSolanaTx {
 
         let header = read_bytes(raw, &mut cur, 3)?;
         let num_required_signatures = header[0];
+        if num_required_signatures == 0 {
+            return Err(TxParseError::SignatureMismatch(signatures.len(), 1));
+        }
         if signatures.len() != num_required_signatures as usize {
             return Err(TxParseError::SignatureMismatch(
                 signatures.len(),
@@ -186,6 +189,9 @@ impl DecodedSolanaTx {
 
         let header = read_bytes(raw, &mut cur, 3)?;
         let num_required_signatures = header[0];
+        if num_required_signatures == 0 {
+            return Err(TxParseError::SignatureMismatch(0, 1));
+        }
 
         let mask_bytes: [u8; 4] = read_bytes(raw, &mut cur, 4)?
             .try_into()
@@ -275,7 +281,10 @@ impl DecodedSolanaTx {
             return Err(TxParseError::FeePayerMismatch);
         }
         let sig = fee_payer_key.sign(self.message_bytes()).to_bytes();
-        self.signatures[0] = sig;
+        let Some(slot0) = self.signatures.first_mut() else {
+            return Err(TxParseError::SignatureMismatch(0, 1));
+        };
+        *slot0 = sig;
 
         // Patch signature 0 directly in `self.raw` at `signatures_offset` (works for legacy, v0, and v1!).
         let start = self.signatures_offset;
@@ -289,8 +298,15 @@ impl DecodedSolanaTx {
     /// Verifies every required signer except an optional unsponsored slot 0 `fee_payer`
     /// (which the gateway will co-sign after verification).
     pub fn verify_signatures(&self, sponsor_pubkey: Option<[u8; 32]>) -> Result<(), TxParseError> {
+        let req_sigs = self.num_required_signatures as usize;
+        if req_sigs == 0 || self.signatures.len() != req_sigs {
+            return Err(TxParseError::SignatureMismatch(
+                self.signatures.len(),
+                req_sigs.max(1),
+            ));
+        }
         let msg = self.message_bytes();
-        for i in 0..(self.num_required_signatures as usize) {
+        for i in 0..req_sigs {
             let key = *self.account_keys.get(i).ok_or(TxParseError::Truncated)?;
             if i == 0 && sponsor_pubkey == Some(key) && self.signatures[0] == [0u8; 64] {
                 continue;
@@ -343,8 +359,12 @@ impl DecodedSolanaTx {
                     && u32::from_le_bytes(ix.data[0..4].try_into().unwrap()) == 2
                     && ix.account_indices.len() >= 2
                 {
+                    let from_idx = ix.account_indices[0] as usize;
+                    if from_idx >= self.num_required_signatures as usize {
+                        continue;
+                    }
                     let amount = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
-                    let from_k = self.account_keys.get(ix.account_indices[0] as usize);
+                    let from_k = self.account_keys.get(from_idx);
                     let to_k = self.account_keys.get(ix.account_indices[1] as usize);
                     if let (Some(from_k), Some(to_k)) = (from_k, to_k)
                         && to_k.as_slice() == target_bytes.as_slice()
@@ -364,9 +384,13 @@ impl DecodedSolanaTx {
             {
                 // SPL Transfer (opcode 3: [source, dest, authority], data = [3, amount:u64])
                 if ix.data.len() >= 9 && ix.data[0] == 3 && ix.account_indices.len() >= 3 {
+                    let auth_idx = ix.account_indices[2] as usize;
+                    if auth_idx >= self.num_required_signatures as usize {
+                        continue;
+                    }
                     let amount = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
                     let dest_k = self.account_keys.get(ix.account_indices[1] as usize);
-                    let auth_k = self.account_keys.get(ix.account_indices[2] as usize);
+                    let auth_k = self.account_keys.get(auth_idx);
                     if let (Some(dest_k), Some(auth_k)) = (dest_k, auth_k)
                         && dest_k.as_slice() == target_bytes.as_slice()
                         && amount >= min_amount
@@ -382,9 +406,13 @@ impl DecodedSolanaTx {
                 }
                 // SPL TransferChecked (opcode 12: [source, mint, dest, authority], data = [12, amount:u64, decimals:u8])
                 if ix.data.len() >= 10 && ix.data[0] == 12 && ix.account_indices.len() >= 4 {
+                    let auth_idx = ix.account_indices[3] as usize;
+                    if auth_idx >= self.num_required_signatures as usize {
+                        continue;
+                    }
                     let amount = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
                     let dest_k = self.account_keys.get(ix.account_indices[2] as usize);
-                    let auth_k = self.account_keys.get(ix.account_indices[3] as usize);
+                    let auth_k = self.account_keys.get(auth_idx);
                     if let (Some(dest_k), Some(auth_k)) = (dest_k, auth_k)
                         && dest_k.as_slice() == target_bytes.as_slice()
                         && amount >= min_amount
@@ -551,5 +579,52 @@ mod tests {
             .unwrap();
         assert_eq!(verified.amount, 750_000);
         assert_eq!(verified.payer, bs58::encode(payer_pk).into_string());
+    }
+
+    #[test]
+    fn zero_signature_tx_and_unsigned_payer_are_rejected() {
+        // 1. Legacy tx with 0 required signatures must be rejected (no panic on signatures[0])
+        let mut raw_zero = vec![0u8]; // sig_count = 0
+        raw_zero.extend_from_slice(&[0u8, 0u8, 0u8]); // header: num_required_signatures = 0
+        raw_zero.push(0u8); // key_count = 0
+        raw_zero.extend_from_slice(&[0u8; 32]); // blockhash
+        raw_zero.push(0u8); // ix_count = 0
+        assert!(DecodedSolanaTx::decode(&raw_zero).is_err());
+
+        // 2. Signed tx where System::Transfer `from` index is >= num_required_signatures (unsigned victim!)
+        let attacker = SigningKey::from_bytes(&[55u8; 32]);
+        let attacker_pk = attacker.verifying_key().to_bytes();
+        let victim_pk = [66u8; 32];
+        let dest_pk = [77u8; 32];
+        let dest_str = bs58::encode(dest_pk).into_string();
+        let sys_pk: [u8; 32] = bs58::decode(SYSTEM_PROGRAM_ID)
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut ix_data = Vec::with_capacity(12);
+        ix_data.extend_from_slice(&2u32.to_le_bytes());
+        ix_data.extend_from_slice(&500_000u64.to_le_bytes());
+        let mut msg = vec![1, 0, 1, 4]; // 1 required sig (attacker only!), 4 keys
+        msg.extend_from_slice(&attacker_pk); // idx 0 (signed)
+        msg.extend_from_slice(&victim_pk); // idx 1 (UNSIGNED!)
+        msg.extend_from_slice(&dest_pk); // idx 2
+        msg.extend_from_slice(&sys_pk); // idx 3
+        msg.extend_from_slice(&[1u8; 32]); // blockhash
+        msg.push(1); // 1 ix
+        msg.extend_from_slice(&[3, 2, 1, 2, ix_data.len() as u8]); // from=1 (unsigned!), to=2
+        msg.extend_from_slice(&ix_data);
+        let sig = attacker.sign(&msg).to_bytes();
+        let mut wire = vec![1];
+        wire.extend_from_slice(&sig);
+        wire.extend_from_slice(&msg);
+
+        let decoded = DecodedSolanaTx::decode(&wire).unwrap();
+        decoded.verify_signatures(None).unwrap();
+        assert!(
+            decoded
+                .verify_payment_instruction(&dest_str, 100_000, false)
+                .is_err()
+        );
     }
 }

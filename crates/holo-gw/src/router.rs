@@ -240,7 +240,7 @@ async fn post_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcRequest) -
                     serde_json::to_vec(&jsonrpc_error(
                         req.id.clone(),
                         -32603,
-                        format!("upstream read error: {e}"),
+                        "upstream RPC read error",
                     ))
                     .unwrap(),
                 )
@@ -252,7 +252,7 @@ async fn post_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcRequest) -
                 serde_json::to_vec(&jsonrpc_error(
                     req.id.clone(),
                     -32603,
-                    format!("upstream unreachable ({url}): {e}"),
+                    "upstream RPC unreachable",
                 ))
                 .unwrap(),
             )

@@ -1,4 +1,4 @@
-use crate::{config::GwConfig, stream_hub::{RAM_RING_CAPACITY_SLOTS, StreamHub}};
+use crate::{config::GwConfig, stream_hub::StreamHub};
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures_util::future::join_all;
@@ -291,19 +291,23 @@ impl AppState {
             .expect("reqwest client");
 
         let response_cache = Cache::builder()
-            .max_capacity(50_000)
+            .max_capacity(10_000)
             .time_to_live(Duration::from_secs(65))
             .build();
 
         let evm_response_cache = Cache::builder()
-            .max_capacity(50_000)
+            .max_capacity(10_000)
             .time_to_live(Duration::from_secs(65))
             .build();
         let evm_upstreams = cfg.parsed_evm_upstreams();
         let now_unix = chrono::Utc::now().timestamp();
         let metrics = GwMetrics::default();
         metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
-        let stream_hub = StreamHub::new(cfg.node_id.clone(), cfg.node_region_label(), RAM_RING_CAPACITY_SLOTS);
+        let stream_hub = StreamHub::new(
+            cfg.node_id.clone(),
+            cfg.node_region_label(),
+            cfg.stream_ring_slots.max(1),
+        );
 
         let state = Arc::new(Self {
             cfg: cfg.clone(),
