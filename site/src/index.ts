@@ -2023,6 +2023,16 @@ async function routeRequest(
     });
   }
 
+  if (url.pathname === "/.well-known/mcp-registry-auth") {
+    return new Response("v=MCPv1; k=ed25519; p=/+bmBvYF1Ll8AfcPd1uW4yZRdajzYYN0uZIv/3s5KMk=\n", {
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
   if (url.pathname === "/llms.txt") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);

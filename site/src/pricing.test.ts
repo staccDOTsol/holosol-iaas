@@ -1430,6 +1430,10 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(jAi.api.url).toBe("https://holosol.xyz/openapi.json");
       expect(jAi.x402_discovery_url).toBe("https://holosol.xyz/.well-known/x402.json");
 
+      const rMcpAuth = await worker.fetch(new Request("https://holosol.xyz/.well-known/mcp-registry-auth"), TEST_ENV);
+      expect(rMcpAuth.status).toBe(200);
+      expect((await rMcpAuth.text()).trim()).toBe("v=MCPv1; k=ed25519; p=/+bmBvYF1Ll8AfcPd1uW4yZRdajzYYN0uZIv/3s5KMk=");
+
       const body402 = (await rEmptySol.json()) as {
         x402Version: number;
         accepts: unknown[];
