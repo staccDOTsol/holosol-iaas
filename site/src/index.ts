@@ -2287,9 +2287,16 @@ async function routeRequest(
   }
 
   if (request.method === "POST" && url.pathname.startsWith("/s/")) {
-    const parts = url.pathname.slice(3).split("/").filter(Boolean);
-    if (parts.length === 1) {
-      const token = parts[0];
+    const rawSegs = url.pathname.slice(3).split("/").filter(Boolean);
+    const token = rawSegs[0] ?? "";
+    // Strict token format guard before handleRpcPost (prevents %2e%2e traversal returning 402 instead of 400)
+    if (!/^hs_[A-Za-z0-9_-]{8,80}$/.test(token)) {
+      return Response.json(
+        { error: "Invalid session token format", hint: "Mint a valid hs_... session token via POST https://holosol.xyz/x402/claim" },
+        { status: 400, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+    if (rawSegs.length === 1) {
       const beforeSettled = runtime.metrics.x402Settlements;
       const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
       const resp = await handleRpcPost(request, env, runtime, activeBurn, {
@@ -2301,9 +2308,9 @@ async function routeRequest(
       if (settledNow || droppedNow) schedulePersist(settledNow);
       return resp;
     }
-    if (parts.length === 3 && parts[1] === "evm") {
-      const token = parts[0];
-      const chain = parts[2].toLowerCase();
+    if (rawSegs.length === 3 && rawSegs[1] === "evm") {
+      const chain = rawSegs[2].toLowerCase();
+      const safeChain = chain.replace(/[^a-z0-9_-]/gi, "").slice(0, 24);
       const evmUrl =
         chain === "elysium"
           ? env.ELYSIUM_RPC
@@ -2312,7 +2319,7 @@ async function routeRequest(
             : undefined;
       if (!evmUrl) {
         return Response.json(
-          { error: `unsupported EVM chain '${chain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
+          { error: `unsupported EVM chain '${safeChain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
           { status: 404, headers: { "access-control-allow-origin": "*" } }
         );
       }
@@ -2335,6 +2342,63 @@ async function routeRequest(
     );
   }
 
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/rpc") {
+    recordFunnelDiscovery(runtime, request, env, "/rpc", request.method);
+    const meta = {
+      endpoint: "https://holosol.xyz/rpc",
+      chain: "solana",
+      name: "Solana Mainnet",
+      caip2: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+      usage: "POST JSON-RPC 2.0",
+      freeProbes: ["getHealth", "getVersion"],
+      freeTrialReadsPer10m: 5,
+      zeroSdkClaim: "https://holosol.xyz/x402/claim",
+      x402Manifest: "https://holosol.xyz/.well-known/x402.json",
+    };
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=60",
+      },
+    });
+  }
+
+  if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/evm/")) {
+    const segs = url.pathname.slice("/evm/".length).split("/").filter(Boolean);
+    if (segs.length !== 1) {
+      return Response.json({ error: "Not Found" }, { status: 404, headers: { "access-control-allow-origin": "*" } });
+    }
+    const slug = segs[0].toLowerCase();
+    const canonicalSlug = slug === "4663" ? "robinhood" : slug;
+    const entry = ALL_14_CHAINS.find((c) => c.family === "evm" && c.slug === canonicalSlug);
+    if (!entry) {
+      return Response.json({ error: "unsupported EVM chain" }, { status: 404, headers: { "access-control-allow-origin": "*" } });
+    }
+    recordFunnelDiscovery(runtime, request, env, `/evm/${canonicalSlug}`, request.method);
+    const meta = {
+      endpoint: `https://holosol.xyz/evm/${canonicalSlug}`,
+      chain: entry.slug,
+      name: entry.name,
+      caip2: entry.caip2,
+      chainIdHex: entry.chainIdHex,
+      usage: "POST JSON-RPC 2.0",
+      freeProbes: ["eth_chainId"],
+      freeTrialReadsPer10m: 5,
+      zeroSdkClaim: "https://holosol.xyz/x402/claim",
+      x402Manifest: "https://holosol.xyz/.well-known/x402.json",
+    };
+    return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=60",
+      },
+    });
+  }
+
   if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
     const beforeSettled = runtime.metrics.x402Settlements;
     const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
@@ -2354,6 +2418,7 @@ async function routeRequest(
       );
     }
     const chain = segs[0].toLowerCase();
+    const safeChain = chain.replace(/[^a-z0-9_-]/gi, "").slice(0, 24);
     const evmUrl =
       chain === "elysium"
         ? env.ELYSIUM_RPC
@@ -2362,7 +2427,7 @@ async function routeRequest(
           : undefined;
     if (!evmUrl) {
       return Response.json(
-        { error: `unsupported EVM chain '${chain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
+        { error: `unsupported EVM chain '${safeChain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
         { status: 404, headers: { "access-control-allow-origin": "*" } }
       );
     }

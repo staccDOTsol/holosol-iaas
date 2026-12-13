@@ -121,10 +121,10 @@ export const UNCAPPED_METHODS_DISCOVERY = {
 
 export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   ethereum: "https://ethereum-rpc.publicnode.com",
-  base: "https://mainnet.base.org",
+  base: "https://base-rpc.publicnode.com",
   arbitrum: "https://arb1.arbitrum.io/rpc",
   optimism: "https://mainnet.optimism.io",
-  polygon: "https://polygon-bor-rpc.publicnode.com",
+  polygon: "https://1rpc.io/matic",
   avalanche: "https://api.avax.network/ext/bc/C/rpc",
   bnb: "https://bsc-rpc.publicnode.com",
   monad: "https://rpc.monad.xyz",
@@ -134,6 +134,16 @@ export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   elysium: "https://rpc.montramarkets.xyz",
   robinhood: "https://rpc.mainnet.chain.robinhood.com",
   "4663": "https://rpc.mainnet.chain.robinhood.com",
+};
+
+export const EVM_FALLBACK_UPSTREAMS: Record<string, string[]> = {
+  ethereum: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.llamarpc.com"],
+  base: ["https://base-rpc.publicnode.com", "https://1rpc.io/base", "https://mainnet.base.org"],
+  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum-one-rpc.publicnode.com", "https://1rpc.io/arb"],
+  optimism: ["https://mainnet.optimism.io", "https://optimism-rpc.publicnode.com", "https://1rpc.io/op"],
+  polygon: ["https://1rpc.io/matic", "https://polygon.drpc.org", "https://polygon-rpc.com", "https://polygon-bor-rpc.publicnode.com"],
+  avalanche: ["https://api.avax.network/ext/bc/C/rpc", "https://avalanche-c-chain-rpc.publicnode.com"],
+  bnb: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
 };
 
 export const EVM_CHAIN_IDS_HEX: Record<string, string> = {
@@ -371,16 +381,24 @@ export async function getNativeSpotUsdPrice(symbol: string, nowMs = Date.now()):
 
 export const FREE_TRIAL_LIMIT = 5;
 export const FREE_TRIAL_WINDOW_MS = 10 * 60 * 1000;
-export const FREE_TRIAL_READ_METHODS = new Set<string>([
+export const CLAIM_LAUNCH_EPOCH_UNIX = 1797141600; // 2026-12-13 06:00 UTC cutoff: blocks historical tx scraping
+export const MAX_CLAIM_AGE_SECS = 7 * 24 * 3600; // 7 days (strictly < 90d KV TTL so expired locks can never replay)
+export const SOLANA_TRIAL_READ_METHODS = new Set<string>([
   "getSlot",
   "getBlockHeight",
   "getLatestBlockhash",
   "getBalance",
   "getAccountInfo",
+]);
+export const EVM_TRIAL_READ_METHODS = new Set<string>([
   "eth_blockNumber",
   "eth_gasPrice",
   "eth_getBalance",
   "eth_call",
+]);
+export const FREE_TRIAL_READ_METHODS = new Set<string>([
+  ...SOLANA_TRIAL_READ_METHODS,
+  ...EVM_TRIAL_READ_METHODS,
 ]);
 export const SESSION_KV_PREFIX = "session:";
 export const CLAIMED_TX_KV_PREFIX = "claimed:";
@@ -445,9 +463,20 @@ function shortFnvHash(input: string): string {
 
 function matchStaccDomain(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const lower = raw.toLowerCase();
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  let host = trimmed;
+  if (trimmed.includes("://")) {
+    try {
+      host = new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  } else {
+    host = trimmed.split("/")[0].split(":")[0];
+  }
   for (const d of STACC_DOMAINS) {
-    if (lower.includes(d)) return d;
+    if (host === d || host.endsWith(`.${d}`)) return d;
   }
   return null;
 }
@@ -697,6 +726,7 @@ export interface EdgeRuntime {
   metrics: EdgeMetricsState;
   sessions: Map<string, SessionLedgerEntry>;
   trialUsage: Map<string, { windowId: number; count: number }>;
+  inflightClaims: Set<string>;
   voucherSeqByChannel: Map<string, { seq: bigint; cumulative: bigint }>;
   settledTxs: Set<string>;
   rpcCache: Map<string, CacheEntry>;
@@ -765,6 +795,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     },
     sessions: new Map(),
     trialUsage: new Map(),
+    inflightClaims: new Set(),
     voucherSeqByChannel: new Map(),
     settledTxs: new Set(),
     rpcCache: new Map(),
@@ -828,7 +859,13 @@ function pushFunnelAttempt(
   runtime: EdgeRuntime,
   rec: FunnelAttemptRecord
 ): void {
-  runtime.funnel.recentAttempts.unshift(rec);
+  const safeRec: FunnelAttemptRecord = {
+    ...rec,
+    path: redactSecrets(rec.path),
+    ua: redactSecrets(rec.ua),
+    ...(rec.reason ? { reason: redactSecrets(rec.reason) } : {}),
+  };
+  runtime.funnel.recentAttempts.unshift(safeRec);
   if (runtime.funnel.recentAttempts.length > 25) {
     runtime.funnel.recentAttempts.length = 25;
   }
@@ -851,6 +888,8 @@ export function recordFunnelDropoff(
   const nowMs = opts.nowMs ?? Date.now();
   const state = runtime.funnel[bucket];
   const safeReason = redactSecrets(reason).slice(0, 96);
+  const safePath = redactSecrets(opts.path);
+  const safeUa = redactSecrets(opts.ua);
   const key = `${stage}:${safeReason}`;
   const existing = state.dropoffs.get(key);
   const tsIso = new Date(nowMs).toISOString();
@@ -858,7 +897,7 @@ export function recordFunnelDropoff(
     existing.count += 1;
     existing.lastSeen = tsIso;
     existing.sampleMethod = opts.method;
-    existing.sampleUa = opts.ua;
+    existing.sampleUa = safeUa;
     if (opts.facilitator) existing.facilitator = opts.facilitator;
   } else {
     if (state.dropoffs.size >= 64) {
@@ -871,7 +910,7 @@ export function recordFunnelDropoff(
       count: 1,
       lastSeen: tsIso,
       sampleMethod: opts.method,
-      sampleUa: opts.ua,
+      sampleUa: safeUa,
       ...(opts.facilitator ? { facilitator: opts.facilitator } : {}),
     });
   }
@@ -881,9 +920,9 @@ export function recordFunnelDropoff(
     stage,
     reason: safeReason,
     method: opts.method,
-    path: opts.path,
+    path: safePath,
     status: opts.status,
-    ua: opts.ua,
+    ua: safeUa,
     ...(opts.facilitator ? { facilitator: opts.facilitator } : {}),
   });
 }
@@ -1465,7 +1504,7 @@ export async function loadSessionByToken(
         // ignore edge cache read error
       }
     }
-    if (env.HOLOSOL_TELEMETRY_KV && candidates.length === 0) {
+    if (env.HOLOSOL_TELEMETRY_KV) {
       try {
         const raw = await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + clean);
         const parsed = parseEntry(raw);
@@ -1477,7 +1516,11 @@ export async function loadSessionByToken(
   }
 
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => (b.updatedAtMs ?? b.createdAtMs) - (a.updatedAtMs ?? a.createdAtMs));
+  candidates.sort((a, b) => {
+    const dt = (b.updatedAtMs ?? b.createdAtMs) - (a.updatedAtMs ?? a.createdAtMs);
+    if (dt !== 0) return dt;
+    return a.credits - b.credits; // conservative lower credits on timestamp tie
+  });
   const best = candidates[0];
   if (runtime.sessions.size >= 2000 && !runtime.sessions.has(best.token)) {
     const oldest = runtime.sessions.keys().next().value;
@@ -1618,6 +1661,69 @@ function bigIntToDecimalNumber(amount: bigint, decimals: number): number {
   return Number(whole) + Number(frac) / Number(scale);
 }
 
+function caip2ToCanonicalChain(network: string | undefined): string {
+  if (!network) return "solana";
+  if (network.startsWith("solana:")) return "solana";
+  for (const [slug, cfg] of Object.entries(EVM_CLAIM_CHAINS)) {
+    if (cfg.caip2 === network) return slug;
+  }
+  return network.replace(/[^a-z0-9_-]/gi, "_").toLowerCase();
+}
+
+async function lockClaimedTxInKv(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  canonicalChain: string,
+  txId: string,
+  meta: Record<string, unknown>,
+  failClosed = false
+): Promise<boolean> {
+  const canonicalTxId = canonicalChain === "solana" ? txId.trim() : txId.trim().toLowerCase();
+  if (!canonicalTxId) return true;
+  const replayKey = `${canonicalChain}:${canonicalTxId}`;
+  runtime.settledTxs.add(replayKey);
+  if (canonicalChain === "solana") runtime.settledTxs.add(canonicalTxId);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      await env.HOLOSOL_TELEMETRY_KV.put(
+        `${CLAIMED_TX_KV_PREFIX}${replayKey}`,
+        JSON.stringify(meta),
+        { expirationTtl: CLAIMED_TX_KV_TTL_SECS }
+      );
+    } catch {
+      if (failClosed) return false;
+    }
+  }
+  return true;
+}
+
+async function isTxAlreadyClaimed(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  canonicalChain: string,
+  txId: string
+): Promise<{ claimed: boolean; kvError?: boolean }> {
+  const canonicalTxId = canonicalChain === "solana" ? txId.trim() : txId.trim().toLowerCase();
+  const replayKey = `${canonicalChain}:${canonicalTxId}`;
+  if (runtime.settledTxs.has(replayKey) || (canonicalChain === "solana" && runtime.settledTxs.has(canonicalTxId))) {
+    return { claimed: true };
+  }
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const prev =
+        (await env.HOLOSOL_TELEMETRY_KV.get(`${CLAIMED_TX_KV_PREFIX}${replayKey}`)) ??
+        (canonicalChain === "solana" ? await env.HOLOSOL_TELEMETRY_KV.get(`${CLAIMED_TX_KV_PREFIX}${canonicalTxId}`) : null);
+      if (prev) {
+        runtime.settledTxs.add(replayKey);
+        return { claimed: true };
+      }
+    } catch {
+      return { claimed: false, kvError: true };
+    }
+  }
+  return { claimed: false };
+}
+
 export async function claimSession(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -1634,7 +1740,11 @@ export async function claimSession(
     };
   }
 
-  const rawTxId = String(input.txHash ?? input.txSig ?? input.signature ?? "").trim();
+  const rawTxId =
+    (typeof input.txHash === "string" && input.txHash.trim()) ||
+    (typeof input.txSig === "string" && input.txSig.trim()) ||
+    (typeof input.signature === "string" && input.signature.trim()) ||
+    "";
   const isSolana = canonicalChain === "solana";
   if (isSolana) {
     if (!/^[1-9A-HJ-NP-Za-km-z]{64,100}$/.test(rawTxId)) {
@@ -1679,355 +1789,442 @@ export async function claimSession(
 
   const canonicalTxId = isSolana ? rawTxId : rawTxId.toLowerCase();
   const replayKey = `${canonicalChain}:${canonicalTxId}`;
-  const kvReplayKey = `${CLAIMED_TX_KV_PREFIX}${replayKey}`;
 
-  // Replay guard: check both in-memory set and KV (and legacy Solana bare key)
-  if (runtime.settledTxs.has(replayKey) || (isSolana && runtime.settledTxs.has(canonicalTxId))) {
-    return { ok: false, status: 409, error: "tx already claimed", code: "REPLAY_REJECTED" };
+  // Synchronous in-flight mutex prevents concurrent duplicate claim races within the isolate
+  if (runtime.inflightClaims.has(replayKey)) {
+    return { ok: false, status: 409, error: "tx claim already in progress", code: "REPLAY_IN_FLIGHT" };
   }
-  if (env.HOLOSOL_TELEMETRY_KV) {
-    try {
-      const prevClaim =
-        (await env.HOLOSOL_TELEMETRY_KV.get(kvReplayKey)) ??
-        (isSolana ? await env.HOLOSOL_TELEMETRY_KV.get(CLAIMED_TX_KV_PREFIX + canonicalTxId) : null);
-      if (prevClaim) {
-        runtime.settledTxs.add(replayKey);
-        return { ok: false, status: 409, error: "tx already claimed", code: "REPLAY_REJECTED" };
+  runtime.inflightClaims.add(replayKey);
+
+  try {
+    // Fail-closed replay guard across isolate memory + KV
+    const replayCheck = await isTxAlreadyClaimed(env, runtime, canonicalChain, canonicalTxId);
+    if (replayCheck.kvError) {
+      return { ok: false, status: 503, error: "replay lock store unavailable; retry shortly", code: "REPLAY_STORE_UNAVAILABLE" };
+    }
+    if (replayCheck.claimed) {
+      return { ok: false, status: 409, error: "tx already claimed", code: "REPLAY_REJECTED" };
+    }
+
+    const nowUnix = Math.floor(nowMs / 1000);
+    let rail = "";
+    let assetSymbol = "";
+    let payer = isSolana ? "solana-payer" : "evm-payer";
+    let usdCredited = 0;
+    let deltaMicroUsdcToMetric = 0;
+    let deltaLamportsToMetric = 0;
+    let deltaNoflowersWeiToMetric = 0n;
+
+    if (isSolana) {
+      if (!env.HELIUS_RPC_URL) {
+        return { ok: false, status: 503, error: "Solana verification RPC unavailable" };
       }
-    } catch {
-      // fall through
-    }
-  }
-
-  let rail = "";
-  let assetSymbol = "";
-  let payer = isSolana ? "solana-payer" : "evm-payer";
-  let usdCredited = 0;
-  let deltaMicroUsdcToMetric = 0;
-  let deltaLamportsToMetric = 0;
-  let deltaNoflowersWeiToMetric = 0n;
-
-  if (isSolana) {
-    if (!env.HELIUS_RPC_URL) {
-      return { ok: false, status: 503, error: "Solana verification RPC unavailable" };
-    }
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 6000);
-    let txResp: Response;
-    try {
-      txResp = await fetch(env.HELIUS_RPC_URL, {
-        method: "POST",
-        signal: ac.signal,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "getTransaction",
-          params: [canonicalTxId, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }],
-        }),
-      });
-    } catch (err) {
-      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), env.HELIUS_RPC_URL);
-      return { ok: false, status: 502, error: `Solana verification RPC error: ${safeMsg}` };
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (!txResp.ok) {
-      return { ok: false, status: 502, error: `Solana verification RPC HTTP ${txResp.status}` };
-    }
-
-    const txData = (await txResp.json()) as {
-      result?: {
-        meta?: {
-          err?: unknown;
-          preBalances?: number[];
-          postBalances?: number[];
-          loadedAddresses?: { writable?: string[]; readonly?: string[] };
-          preTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
-          postTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
-        };
-        transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
-      } | null;
-    };
-
-    if (!txData.result) {
-      return { ok: false, status: 404, error: "Solana transaction not found or not yet confirmed" };
-    }
-    const meta = txData.result.meta;
-    if (!meta || meta.err !== null) {
-      return { ok: false, status: 400, error: "Solana transaction failed on-chain" };
-    }
-
-    const staticKeys = (txData.result.transaction?.message?.accountKeys ?? []).map((k) =>
-      typeof k === "string" ? k : String(k.pubkey ?? "")
-    );
-    const allKeys = [
-      ...staticKeys,
-      ...(meta.loadedAddresses?.writable ?? []),
-      ...(meta.loadedAddresses?.readonly ?? []),
-    ];
-    payer = staticKeys[0] || "solana-payer";
-
-    // Strict verified Solana stablecoin mint allowlist (USDC, USDT, USDG)
-    const solStables: Array<{ symbol: "USDC" | "USDT" | "USDG"; mint: string; ata: string; decimals: number }> = [
-      { symbol: "USDC", mint: USDC_MAINNET_MINT, ata: TREASURY_USDC_ATA, decimals: 6 },
-      { symbol: "USDT", mint: USDT_SOLANA_MINT, ata: TREASURY_USDT_ATA, decimals: 6 },
-      { symbol: "USDG", mint: USDG_SOLANA_MINT, ata: TREASURY_USDG_ATA, decimals: 6 },
-    ];
-
-    const matchedParts: string[] = [];
-    for (const st of solStables) {
-      const matchBal = (b: { accountIndex?: number; owner?: string; mint?: string }) =>
-        b.mint === st.mint &&
-        (b.owner === env.TREASURY_SOL ||
-          (typeof b.accountIndex === "number" && allKeys[b.accountIndex] === st.ata));
-      const pre = (meta.preTokenBalances ?? [])
-        .filter(matchBal)
-        .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
-      const post = (meta.postTokenBalances ?? [])
-        .filter(matchBal)
-        .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
-      const delta = post - pre;
-      if (delta > 0n) {
-        const usd = bigIntToDecimalNumber(delta, st.decimals);
-        usdCredited += usd;
-        matchedParts.push(st.symbol);
-        if (st.symbol === "USDC") deltaMicroUsdcToMetric += Number(delta);
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 6000);
+      let txResp: Response;
+      try {
+        txResp = await fetch(env.HELIUS_RPC_URL, {
+          method: "POST",
+          signal: ac.signal,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "getTransaction",
+            params: [canonicalTxId, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0, commitment: "confirmed" }],
+          }),
+        });
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), env.HELIUS_RPC_URL);
+        return { ok: false, status: 502, error: `Solana verification RPC error: ${safeMsg}` };
+      } finally {
+        clearTimeout(timer);
       }
-    }
 
-    const treasuryIdx = allKeys.indexOf(env.TREASURY_SOL);
-    const deltaLamports =
-      treasuryIdx >= 0 ? (meta.postBalances?.[treasuryIdx] ?? 0) - (meta.preBalances?.[treasuryIdx] ?? 0) : 0;
-    if (deltaLamports > 0) {
-      const solUsd = await getNativeSpotUsdPrice("SOL", nowMs);
-      usdCredited += (deltaLamports / 1e9) * solUsd;
-      deltaLamportsToMetric += deltaLamports;
-      matchedParts.push("SOL");
-    }
+      if (!txResp.ok) {
+        return { ok: false, status: 502, error: `Solana verification RPC HTTP ${txResp.status}` };
+      }
 
-    if (matchedParts.length === 0 || usdCredited <= 0) {
-      return {
-        ok: false,
-        status: 400,
-        error: "no verified USDC, USDT, USDG, or native SOL transfer to Holosol treasury found in txSig",
-        treasurySol: env.TREASURY_SOL,
-        treasuryUsdcAta: TREASURY_USDC_ATA,
-        treasuryUsdtAta: TREASURY_USDT_ATA,
-        treasuryUsdgAta: TREASURY_USDG_ATA,
+      const txData = (await txResp.json()) as {
+        result?: {
+          blockTime?: number | null;
+          meta?: {
+            err?: unknown;
+            preBalances?: number[];
+            postBalances?: number[];
+            loadedAddresses?: { writable?: string[]; readonly?: string[] };
+            preTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
+            postTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
+          };
+          transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
+        } | null;
       };
-    }
-    assetSymbol = matchedParts.join("+");
-    rail = matchedParts.map((s) => s.toLowerCase()).join("+");
-  } else {
-    const cfg = EVM_CLAIM_CHAINS[canonicalChain];
-    const rpcUrl = canonicalChain === "elysium" ? env.ELYSIUM_RPC : DEFAULT_EVM_UPSTREAMS[canonicalChain];
-    if (!cfg || !rpcUrl) {
-      return { ok: false, status: 503, error: `EVM RPC unavailable for chain '${canonicalChain}'` };
-    }
-    const payToEvm = (env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT).toLowerCase();
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 6000);
-    let receiptResp: Response;
-    let txObjResp: Response;
-    try {
-      [receiptResp, txObjResp] = await Promise.all([
-        fetch(rpcUrl, {
-          method: "POST",
-          signal: ac.signal,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: [canonicalTxId] }),
-        }),
-        fetch(rpcUrl, {
-          method: "POST",
-          signal: ac.signal,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_getTransactionByHash", params: [canonicalTxId] }),
-        }),
-      ]);
-    } catch (err) {
-      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), rpcUrl);
-      return { ok: false, status: 502, error: `EVM verification RPC error: ${safeMsg}` };
-    } finally {
-      clearTimeout(timer);
-    }
 
-    if (!receiptResp.ok || !txObjResp.ok) {
-      return { ok: false, status: 502, error: `EVM verification RPC HTTP ${!receiptResp.ok ? receiptResp.status : txObjResp.status}` };
-    }
+      if (!txData.result) {
+        return { ok: false, status: 404, error: "Solana transaction not found or not yet confirmed" };
+      }
+      const meta = txData.result.meta;
+      if (!meta || meta.err !== null) {
+        return { ok: false, status: 400, error: "Solana transaction failed on-chain" };
+      }
+      const blockTime = txData.result.blockTime;
+      if (typeof blockTime !== "number" || !Number.isFinite(blockTime)) {
+        return { ok: false, status: 400, error: "Solana transaction missing blockTime; wait for confirmation" };
+      }
+      if (blockTime < CLAIM_LAUNCH_EPOCH_UNIX || nowUnix - blockTime > MAX_CLAIM_AGE_SECS) {
+        return {
+          ok: false,
+          status: 400,
+          error: "Solana transaction is outside the 7-day / post-launch claim window",
+          code: "TX_TOO_OLD",
+        };
+      }
 
-    const receiptJson = (await receiptResp.json()) as {
-      result?: {
+      const staticKeys = (txData.result.transaction?.message?.accountKeys ?? []).map((k) =>
+        typeof k === "string" ? k : String(k.pubkey ?? "")
+      );
+      const allKeys = [
+        ...staticKeys,
+        ...(meta.loadedAddresses?.writable ?? []),
+        ...(meta.loadedAddresses?.readonly ?? []),
+      ];
+      payer = staticKeys[0] || "solana-payer";
+
+      const solStables: Array<{ symbol: "USDC" | "USDT" | "USDG"; mint: string; ata: string; decimals: number }> = [
+        { symbol: "USDC", mint: USDC_MAINNET_MINT, ata: TREASURY_USDC_ATA, decimals: 6 },
+        { symbol: "USDT", mint: USDT_SOLANA_MINT, ata: TREASURY_USDT_ATA, decimals: 6 },
+        { symbol: "USDG", mint: USDG_SOLANA_MINT, ata: TREASURY_USDG_ATA, decimals: 6 },
+      ];
+
+      const matchedParts: string[] = [];
+      for (const st of solStables) {
+        const matchBal = (b: { accountIndex?: number; owner?: string; mint?: string }) =>
+          b.mint === st.mint &&
+          (b.owner === env.TREASURY_SOL ||
+            (typeof b.accountIndex === "number" && allKeys[b.accountIndex] === st.ata));
+        const pre = (meta.preTokenBalances ?? [])
+          .filter(matchBal)
+          .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
+        const post = (meta.postTokenBalances ?? [])
+          .filter(matchBal)
+          .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
+        const delta = post - pre;
+        if (delta > 0n) {
+          const usd = bigIntToDecimalNumber(delta, st.decimals);
+          usdCredited += usd;
+          matchedParts.push(st.symbol);
+          if (st.symbol === "USDC") deltaMicroUsdcToMetric += Number(delta);
+        }
+      }
+
+      const treasuryIdx = allKeys.indexOf(env.TREASURY_SOL);
+      const deltaLamports =
+        treasuryIdx >= 0 ? (meta.postBalances?.[treasuryIdx] ?? 0) - (meta.preBalances?.[treasuryIdx] ?? 0) : 0;
+      if (deltaLamports > 0) {
+        const solUsd = await getNativeSpotUsdPrice("SOL", nowMs);
+        usdCredited += (deltaLamports / 1e9) * solUsd;
+        deltaLamportsToMetric += deltaLamports;
+        matchedParts.push("SOL");
+      }
+
+      if (matchedParts.length === 0 || usdCredited <= 0) {
+        return {
+          ok: false,
+          status: 400,
+          error: "no verified USDC, USDT, USDG, or native SOL transfer to Holosol treasury found in txSig",
+          treasurySol: env.TREASURY_SOL,
+          treasuryUsdcAta: TREASURY_USDC_ATA,
+          treasuryUsdtAta: TREASURY_USDT_ATA,
+          treasuryUsdgAta: TREASURY_USDG_ATA,
+        };
+      }
+      assetSymbol = matchedParts.join("+");
+      rail = matchedParts.map((s) => s.toLowerCase()).join("+");
+    } else {
+      const cfg = EVM_CLAIM_CHAINS[canonicalChain];
+      const primaryUrl = canonicalChain === "elysium" ? env.ELYSIUM_RPC : DEFAULT_EVM_UPSTREAMS[canonicalChain];
+      const rpcUrls =
+        canonicalChain === "elysium"
+          ? [env.ELYSIUM_RPC].filter(Boolean)
+          : EVM_FALLBACK_UPSTREAMS[canonicalChain] ?? (primaryUrl ? [primaryUrl] : []);
+      if (!cfg || rpcUrls.length === 0) {
+        return { ok: false, status: 503, error: `EVM RPC unavailable for chain '${canonicalChain}'` };
+      }
+      const payToEvm = (env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT).toLowerCase();
+
+      type EvmReceipt = {
         status?: string;
+        blockNumber?: string;
         from?: string;
         to?: string | null;
         logs?: Array<{ address?: string; topics?: string[]; data?: string }>;
-      } | null;
-    };
-    const txJson = (await txObjResp.json()) as {
-      result?: {
-        from?: string;
-        to?: string | null;
-        value?: string;
-      } | null;
-    };
+      };
+      type EvmTxObj = { from?: string; to?: string | null; value?: string };
 
-    const receipt = receiptJson.result;
-    if (!receipt) {
-      return { ok: false, status: 404, error: `EVM transaction not found or not yet confirmed on ${canonicalChain}` };
-    }
-    if (String(receipt.status ?? "").toLowerCase() !== "0x1") {
-      return { ok: false, status: 400, error: "EVM transaction reverted or failed on-chain (status != 0x1)" };
-    }
+      let workingRpcUrl = rpcUrls[0];
+      let receipt: EvmReceipt | null | undefined = undefined;
+      let txObj: EvmTxObj | null | undefined = undefined;
+      let lastRpcErr = "EVM verification RPC error";
 
-    const txObj = txJson.result;
-    payer = String(txObj?.from ?? receipt.from ?? "evm-payer");
-
-    // Build strict verified ERC-20 allowlist for this chain
-    const allowedTokens = new Map<string, ClaimTokenSpec>();
-    for (const t of cfg.tokens) {
-      allowedTokens.set(t.address.toLowerCase(), t);
-    }
-    if (canonicalChain === "elysium" && env.NOFLOWERS_CA) {
-      allowedTokens.set(env.NOFLOWERS_CA.toLowerCase(), {
-        symbol: "NOFLOWERS",
-        address: env.NOFLOWERS_CA,
-        decimals: 18,
-      });
-    }
-
-    const matchedParts: string[] = [];
-    const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
-    for (const log of logs) {
-      const addr = String(log.address ?? "").toLowerCase();
-      const spec = allowedTokens.get(addr);
-      if (!spec) continue; // Strict verified ERC-20 allowlist: spoofed contracts rejected!
-      if (
-        !Array.isArray(log.topics) ||
-        log.topics.length < 3 ||
-        String(log.topics[0] ?? "").toLowerCase() !== ERC20_TRANSFER_TOPIC0
-      ) {
-        continue;
-      }
-      const topicTo = String(log.topics[2] ?? "").toLowerCase();
-      if (!/^0x0{24}[0-9a-f]{40}$/.test(topicTo)) continue;
-      if (`0x${topicTo.slice(-40)}` !== payToEvm) continue;
-
-      const amt = parseHexBigIntStrict(log.data);
-      if (amt <= 0n) continue;
-
-      if (spec.symbol === "NOFLOWERS") {
-        usdCredited += Number(amt) / NOFLOWERS_WEI_PER_USD;
-        deltaNoflowersWeiToMetric += amt;
-      } else {
-        const usd = bigIntToDecimalNumber(amt, spec.decimals);
-        usdCredited += usd;
-        if (spec.symbol === "USDC") deltaMicroUsdcToMetric += Math.round(usd * 1_000_000);
-      }
-      if (!matchedParts.includes(spec.symbol)) matchedParts.push(spec.symbol);
-    }
-
-    // Native gas transfer to EVM treasury
-    if (txObj && typeof txObj.to === "string" && txObj.to.toLowerCase() === payToEvm) {
-      const valWei = parseHexBigIntStrict(txObj.value);
-      if (valWei > 0n) {
-        const nativeSpot = await getNativeSpotUsdPrice(cfg.nativeSymbol, nowMs);
-        const nativeUnits = bigIntToDecimalNumber(valWei, 18);
-        const nativeUsd = nativeUnits * nativeSpot;
-        if (nativeUsd > 0) {
-          usdCredited += nativeUsd;
-          if (!matchedParts.includes(cfg.nativeSymbol)) matchedParts.push(cfg.nativeSymbol);
+      for (const candidateUrl of rpcUrls) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 5000);
+        try {
+          // Single JSON-RPC batch cuts RPC pressure in half and avoids 429s on public EVM nodes
+          const batchResp = await fetch(candidateUrl, {
+            method: "POST",
+            signal: ac.signal,
+            headers: { "content-type": "application/json", accept: "application/json", "user-agent": "holosol-x402/2" },
+            body: JSON.stringify([
+              { jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: [canonicalTxId] },
+              { jsonrpc: "2.0", id: 2, method: "eth_getTransactionByHash", params: [canonicalTxId] },
+            ]),
+          });
+          if (!batchResp.ok) {
+            lastRpcErr = `EVM verification RPC HTTP ${batchResp.status}`;
+            continue;
+          }
+          const batchJson = (await batchResp.json()) as unknown;
+          if (Array.isArray(batchJson)) {
+            const rItem = batchJson.find((x) => x && typeof x === "object" && (x as { id?: number }).id === 1) as { result?: EvmReceipt | null; error?: unknown } | undefined;
+            const tItem = batchJson.find((x) => x && typeof x === "object" && (x as { id?: number }).id === 2) as { result?: EvmTxObj | null; error?: unknown } | undefined;
+            if (rItem?.error && !rItem.result) {
+              lastRpcErr = "EVM RPC returned error on receipt lookup";
+              continue;
+            }
+            workingRpcUrl = candidateUrl;
+            receipt = rItem?.result ?? null;
+            txObj = tItem?.result ?? null;
+            break;
+          }
+          // Fallback if a single-call mock or node doesn't support JSON-RPC batch arrays
+          const [rResp, tResp] = await Promise.all([
+            fetch(candidateUrl, {
+              method: "POST",
+              signal: ac.signal,
+              headers: { "content-type": "application/json", "user-agent": "holosol-x402/2" },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionReceipt", params: [canonicalTxId] }),
+            }),
+            fetch(candidateUrl, {
+              method: "POST",
+              signal: ac.signal,
+              headers: { "content-type": "application/json", "user-agent": "holosol-x402/2" },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_getTransactionByHash", params: [canonicalTxId] }),
+            }),
+          ]);
+          if (!rResp.ok || !tResp.ok) {
+            lastRpcErr = `EVM verification RPC HTTP ${!rResp.ok ? rResp.status : tResp.status}`;
+            continue;
+          }
+          receipt = ((await rResp.json()) as { result?: EvmReceipt | null }).result ?? null;
+          txObj = ((await tResp.json()) as { result?: EvmTxObj | null }).result ?? null;
+          workingRpcUrl = candidateUrl;
+          break;
+        } catch (err) {
+          lastRpcErr = `EVM verification RPC error: ${redactSecrets(err instanceof Error ? err.message : String(err), candidateUrl)}`;
+        } finally {
+          clearTimeout(timer);
         }
       }
+
+      if (receipt === undefined) {
+        return { ok: false, status: 502, error: lastRpcErr };
+      }
+      if (!receipt) {
+        return { ok: false, status: 404, error: `EVM transaction not found or not yet confirmed on ${canonicalChain}` };
+      }
+      if (String(receipt.status ?? "").toLowerCase() !== "0x1") {
+        return { ok: false, status: 400, error: "EVM transaction reverted or failed on-chain (status != 0x1)" };
+      }
+
+      // Enforce post-launch + max-age block timestamp cutoff (prevents historical tx scraping & >90d replay)
+      if (!receipt.blockNumber || !/^0x[0-9a-fA-F]+$/.test(receipt.blockNumber)) {
+        return { ok: false, status: 400, error: "EVM transaction receipt missing blockNumber" };
+      }
+      let blockTsUnix = -1;
+      const acBlk = new AbortController();
+      const blkTimer = setTimeout(() => acBlk.abort(), 4500);
+      try {
+        const blkResp = await fetch(workingRpcUrl, {
+          method: "POST",
+          signal: acBlk.signal,
+          headers: { "content-type": "application/json", "user-agent": "holosol-x402/2" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "eth_getBlockByNumber", params: [receipt.blockNumber, false] }),
+        });
+        if (blkResp.ok) {
+          const blkJson = (await blkResp.json()) as { result?: { timestamp?: string } | null };
+          const tsHex = blkJson.result?.timestamp;
+          if (typeof tsHex === "string" && /^0x[0-9a-fA-F]+$/.test(tsHex)) {
+            blockTsUnix = Number(BigInt(tsHex));
+          }
+        }
+      } catch {
+        blockTsUnix = -1;
+      } finally {
+        clearTimeout(blkTimer);
+      }
+      if (!Number.isFinite(blockTsUnix) || blockTsUnix < CLAIM_LAUNCH_EPOCH_UNIX || nowUnix - blockTsUnix > MAX_CLAIM_AGE_SECS) {
+        return {
+          ok: false,
+          status: 400,
+          error: "EVM transaction block timestamp is missing or outside the 7-day / post-launch claim window",
+          code: "TX_TOO_OLD",
+        };
+      }
+
+      payer = String(txObj?.from ?? receipt.from ?? "evm-payer");
+
+      const allowedTokens = new Map<string, ClaimTokenSpec>();
+      for (const t of cfg.tokens) {
+        allowedTokens.set(t.address.toLowerCase(), t);
+      }
+      if (canonicalChain === "elysium" && env.NOFLOWERS_CA) {
+        allowedTokens.set(env.NOFLOWERS_CA.toLowerCase(), {
+          symbol: "NOFLOWERS",
+          address: env.NOFLOWERS_CA,
+          decimals: 18,
+        });
+      }
+
+      const matchedParts: string[] = [];
+      const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
+      for (const log of logs) {
+        const addr = String(log.address ?? "").toLowerCase();
+        const spec = allowedTokens.get(addr);
+        if (!spec) continue;
+        if (
+          !Array.isArray(log.topics) ||
+          log.topics.length !== 3 ||
+          String(log.topics[0] ?? "").toLowerCase() !== ERC20_TRANSFER_TOPIC0
+        ) {
+          continue;
+        }
+        const topicFrom = String(log.topics[1] ?? "").toLowerCase();
+        const topicTo = String(log.topics[2] ?? "").toLowerCase();
+        if (!/^0x0{24}[0-9a-f]{40}$/.test(topicFrom) || !/^0x0{24}[0-9a-f]{40}$/.test(topicTo)) continue;
+        const fromAddr = `0x${topicFrom.slice(-40)}`;
+        const toAddr = `0x${topicTo.slice(-40)}`;
+        if (toAddr !== payToEvm || fromAddr === payToEvm) continue;
+
+        const amt = parseHexBigIntStrict(log.data);
+        if (amt <= 0n) continue;
+
+        if (spec.symbol === "NOFLOWERS") {
+          usdCredited += Number(amt) / NOFLOWERS_WEI_PER_USD;
+          deltaNoflowersWeiToMetric += amt;
+        } else {
+          const usd = bigIntToDecimalNumber(amt, spec.decimals);
+          usdCredited += usd;
+          if (spec.symbol === "USDC") deltaMicroUsdcToMetric += Math.round(usd * 1_000_000);
+        }
+        if (!matchedParts.includes(spec.symbol)) matchedParts.push(spec.symbol);
+      }
+
+      if (txObj && typeof txObj.to === "string" && txObj.to.toLowerCase() === payToEvm && String(txObj.from ?? "").toLowerCase() !== payToEvm) {
+        const valWei = parseHexBigIntStrict(txObj.value);
+        if (valWei > 0n) {
+          const nativeSpot = await getNativeSpotUsdPrice(cfg.nativeSymbol, nowMs);
+          const nativeUnits = bigIntToDecimalNumber(valWei, 18);
+          const nativeUsd = nativeUnits * nativeSpot;
+          if (nativeUsd > 0) {
+            usdCredited += nativeUsd;
+            if (!matchedParts.includes(cfg.nativeSymbol)) matchedParts.push(cfg.nativeSymbol);
+          }
+        }
+      }
+
+      if (matchedParts.length === 0 || usdCredited <= 0) {
+        return {
+          ok: false,
+          status: 400,
+          error: `no verified native ${cfg.nativeSymbol} or allowlisted ERC-20 (USDC/USDT/USDG${canonicalChain === "elysium" ? "/NOFLOWERS" : ""}) transfer to Holosol EVM treasury found on ${canonicalChain}`,
+          treasuryEvm: env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT,
+        };
+      }
+      assetSymbol = matchedParts.join("+");
+      rail = `${canonicalChain}:${matchedParts.map((s) => s.toLowerCase()).join("+")}`;
     }
 
-    if (matchedParts.length === 0 || usdCredited <= 0) {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
+    const creditsMinted = Math.floor(usdCredited / pricing.liveUsdPerCredit);
+    if (creditsMinted < 1) {
       return {
         ok: false,
         status: 400,
-        error: `no verified native ${cfg.nativeSymbol} or allowlisted ERC-20 (USDC/USDT/USDG${canonicalChain === "elysium" ? "/NOFLOWERS" : ""}) transfer to Holosol EVM treasury found on ${canonicalChain}`,
-        treasuryEvm: env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT,
+        error: `deposit $${usdCredited.toFixed(6)} is below 1-credit minimum ($${pricing.liveUsdPerCredit.toFixed(6)})`,
+        code: "BELOW_ONE_CREDIT",
       };
     }
-    assetSymbol = matchedParts.join("+");
-    rail = `${canonicalChain}:${matchedParts.map((s) => s.toLowerCase()).join("+")}`;
-  }
 
-  if (usdCredited < 0.00001) {
-    return { ok: false, status: 400, error: "deposit below $0.00001 minimum" };
-  }
-
-  const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
-  const creditsMinted = Math.max(1, Math.floor(usdCredited / pricing.liveUsdPerCredit));
-
-  // Atomic replay lock before minting session credits
-  runtime.settledTxs.add(replayKey);
-  if (isSolana) runtime.settledTxs.add(canonicalTxId);
-  if (env.HOLOSOL_TELEMETRY_KV) {
-    try {
-      await env.HOLOSOL_TELEMETRY_KV.put(
-        kvReplayKey,
-        JSON.stringify({ claimedAtMs: nowMs, chain: canonicalChain, rail, usdCredited, creditsMinted }),
-        { expirationTtl: CLAIMED_TX_KV_TTL_SECS }
-      );
-    } catch {
-      // Best-effort KV replay lock
+    // Fail-closed replay lock in KV BEFORE minting session credits
+    const locked = await lockClaimedTxInKv(
+      env,
+      runtime,
+      canonicalChain,
+      canonicalTxId,
+      { claimedAtMs: nowMs, chain: canonicalChain, rail, usdCredited, creditsMinted },
+      true
+    );
+    if (!locked) {
+      return { ok: false, status: 503, error: "failed to persist replay lock; retry shortly", code: "REPLAY_LOCK_FAILED" };
     }
-  }
 
-  let session: SessionLedgerEntry;
-  if (existingSession) {
-    existingSession.credits += creditsMinted;
-    existingSession.usdDeposited = Number(((existingSession.usdDeposited ?? 0) + usdCredited).toFixed(6));
-    session = existingSession;
-  } else {
-    const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
-    session = {
-      token,
-      payer,
-      credits: creditsMinted,
-      createdAtMs: nowMs,
+    let session: SessionLedgerEntry;
+    if (existingSession) {
+      existingSession.credits += creditsMinted;
+      existingSession.usdDeposited = Number(((existingSession.usdDeposited ?? 0) + usdCredited).toFixed(6));
+      session = existingSession;
+    } else {
+      const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+      session = {
+        token,
+        payer,
+        credits: creditsMinted,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        rail,
+        usdDeposited: Number(usdCredited.toFixed(6)),
+      };
+      if (runtime.sessions.size >= 2000) {
+        const oldest = runtime.sessions.keys().next().value;
+        if (oldest) runtime.sessions.delete(oldest);
+      }
+      runtime.sessions.set(token, session);
+    }
+    await saveSessionToKv(env, session);
+
+    if (deltaMicroUsdcToMetric > 0) runtime.metrics.usdcMicroSettled += deltaMicroUsdcToMetric;
+    if (deltaLamportsToMetric > 0) runtime.metrics.solLamportsSettled += deltaLamportsToMetric;
+    if (deltaNoflowersWeiToMetric > 0n) runtime.metrics.noflowersWeiSettled += deltaNoflowersWeiToMetric;
+    runtime.metrics.x402Settlements += 1;
+    runtime.metrics.settledRevenueUsd += usdCredited;
+    const bucket = input.request ? classifyCaller(input.request, env, payer).bucket : "external";
+    recordBucketPaid(runtime, bucket, 0, usdCredited, nowMs);
+
+    const origin = (input.origin ?? "https://holosol.xyz").replace(/\/$/, "");
+    const { rpcUrl, evmUrls } = buildSessionUrls(session.token, origin);
+
+    return {
+      ok: true,
+      txSig: canonicalTxId,
+      txHash: canonicalTxId,
+      chain: canonicalChain,
       rail,
-      usdDeposited: Number(usdCredited.toFixed(6)),
+      assetSymbol,
+      payer,
+      usdCredited: Number(usdCredited.toFixed(6)),
+      liveUsdPerCredit: pricing.liveUsdPerCredit,
+      creditsMinted,
+      creditsRemaining: session.credits,
+      token: session.token,
+      rpcUrl,
+      evmUrls,
+      topUpEndpoint: `${origin}/x402/claim`,
+      note: "One universal session token works across Solana (rpcUrl) AND all 13 EVM chains (evmUrls[chain]) in unmodified web3.js, viem, ethers, MetaMask, Rabby, solana-cli, or cast. Zero x402 SDK required.",
     };
-    if (runtime.sessions.size >= 2000) {
-      const oldest = runtime.sessions.keys().next().value;
-      if (oldest) runtime.sessions.delete(oldest);
-    }
-    runtime.sessions.set(token, session);
+  } finally {
+    runtime.inflightClaims.delete(replayKey);
   }
-  await saveSessionToKv(env, session);
-
-  if (deltaMicroUsdcToMetric > 0) runtime.metrics.usdcMicroSettled += deltaMicroUsdcToMetric;
-  if (deltaLamportsToMetric > 0) runtime.metrics.solLamportsSettled += deltaLamportsToMetric;
-  if (deltaNoflowersWeiToMetric > 0n) runtime.metrics.noflowersWeiSettled += deltaNoflowersWeiToMetric;
-  runtime.metrics.x402Settlements += 1;
-  runtime.metrics.settledRevenueUsd += usdCredited;
-  const bucket = input.request ? classifyCaller(input.request, env, payer).bucket : "external";
-  recordBucketPaid(runtime, bucket, 0, usdCredited, nowMs);
-
-  const origin = (input.origin ?? "https://holosol.xyz").replace(/\/$/, "");
-  const { rpcUrl, evmUrls } = buildSessionUrls(session.token, origin);
-
-  return {
-    ok: true,
-    txSig: canonicalTxId,
-    txHash: canonicalTxId,
-    chain: canonicalChain,
-    rail,
-    assetSymbol,
-    payer,
-    usdCredited: Number(usdCredited.toFixed(6)),
-    liveUsdPerCredit: pricing.liveUsdPerCredit,
-    creditsMinted,
-    creditsRemaining: session.credits,
-    token: session.token,
-    rpcUrl,
-    evmUrls,
-    topUpEndpoint: `${origin}/x402/claim`,
-    note: "One universal session token works across Solana (rpcUrl) AND all 13 EVM chains (evmUrls[chain]) in unmodified web3.js, viem, ethers, MetaMask, Rabby, solana-cli, or cast. Zero x402 SDK required.",
-  };
 }
 
 export const claimSolanaSession = claimSession;
@@ -3125,7 +3322,11 @@ async function verifyAndSettlePayment(
     if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
       return { ok: false, error: "invalid Elysium txHash" };
     }
-    if (runtime.settledTxs.has(txHash.toLowerCase())) {
+    const replayChk = await isTxAlreadyClaimed(env, runtime, "elysium", txHash);
+    if (replayChk.kvError) {
+      return { ok: false, error: "replay lock store unavailable" };
+    }
+    if (replayChk.claimed) {
       return { ok: false, error: "Elysium txHash already settled" };
     }
     const ac = new AbortController();
@@ -3181,7 +3382,17 @@ async function verifyAndSettlePayment(
     if (matchedWei < minWei || matchedWei <= 0n) {
       return { ok: false, error: "NOFLOWERS transfer amount below required live price" };
     }
-    runtime.settledTxs.add(txHash.toLowerCase());
+    const lockedEly = await lockClaimedTxInKv(
+      env,
+      runtime,
+      "elysium",
+      txHash,
+      { settledAtMs: Date.now(), source: "x402-native-elysium" },
+      true
+    );
+    if (!lockedEly) {
+      return { ok: false, error: "failed to persist replay lock" };
+    }
     const usdSettled = Number(matchedWei) / NOFLOWERS_WEI_PER_USD;
     const creditsMinted = Math.max(quote.totalCredits, Math.floor(usdSettled / pricing.liveUsdPerCredit));
     runtime.metrics.noflowersWeiSettled += matchedWei;
@@ -3208,7 +3419,11 @@ async function verifyAndSettlePayment(
     if (!txSig || txSig.length < 64) {
       return { ok: false, error: "provide confirmed Solana tx signature in payload.signature" };
     }
-    if (runtime.settledTxs.has(txSig)) {
+    const replayChk = await isTxAlreadyClaimed(env, runtime, "solana", txSig);
+    if (replayChk.kvError) {
+      return { ok: false, error: "replay lock store unavailable" };
+    }
+    if (replayChk.claimed) {
       return { ok: false, error: "Solana tx signature already settled" };
     }
     if (!env.HELIUS_RPC_URL) {
@@ -3292,7 +3507,17 @@ async function verifyAndSettlePayment(
       return { ok: false, error: "unsupported Solana exact asset" };
     }
 
-    runtime.settledTxs.add(txSig);
+    const lockedSol = await lockClaimedTxInKv(
+      env,
+      runtime,
+      "solana",
+      txSig,
+      { settledAtMs: Date.now(), source: "x402-native-solana" },
+      true
+    );
+    if (!lockedSol) {
+      return { ok: false, error: "failed to persist replay lock" };
+    }
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.settledRevenueUsd += usdSettled;
     const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
@@ -3930,8 +4155,9 @@ export async function handleRpcPost(
   const nowMs = Date.now();
   const firstId = reqs[0].id ?? null;
 
-  // Free healthcheck / Chainlist / x402scan probes (getHealth, getVersion, eth_chainId)
-  if (!isBatch && reqs.length === 1) {
+  // Free healthcheck / Chainlist / x402scan probes (getHealth, getVersion, eth_chainId).
+  // Skip on plain-URL /s/:token routes so unknown/expired session tokens are NEVER masked as 200 ok.
+  if (!isBatch && reqs.length === 1 && !upstreamOverride?.sessionTokenOverride) {
     const m = reqs[0].method;
     const freeHeaders = {
       "content-type": "application/json; charset=utf-8",
@@ -4446,11 +4672,14 @@ export async function handleRpcPost(
     );
     const rawUa = request.headers.get("user-agent") ?? "";
     const isScannerOrX402Ua = /x402|agentcash|bazaar|holosol-session|holosol-probe|pay\/|solana-pay/i.test(rawUa);
+    const allowedTrialMethods = isEvmRoute ? EVM_TRIAL_READ_METHODS : SOLANA_TRIAL_READ_METHODS;
+    const isOversizedEthCall = reqs.length === 1 && reqs[0].method === "eth_call" && rawBody.length > 2048;
     const trialMethodEligible =
       !wasSynthesizedEmptyProbe &&
       !isBatch &&
       reqs.length === 1 &&
-      FREE_TRIAL_READ_METHODS.has(reqs[0].method);
+      !isOversizedEthCall &&
+      allowedTrialMethods.has(reqs[0].method);
 
     const eligibleForTrial =
       trialMethodEligible &&
@@ -4559,6 +4788,37 @@ export async function handleRpcPost(
     );
   }
 
+  // Pre-upstream synchronous credit reservation prevents concurrent TOCTOU amplification on low-credit sessions
+  let reservedSessionCredits = 0;
+  if (activeSession && !authorizedByInternalKey && !pendingFacilitatorSettle && !isDevTrial) {
+    reservedSessionCredits = cachedBody !== null ? METHOD_CREDIT_WEIGHTS.cache_hit : quote.totalCredits;
+    if (activeSession.credits < reservedSessionCredits) {
+      return build402Response(
+        env,
+        runtime,
+        pricing,
+        quote,
+        firstId,
+        resourceUrl,
+        methodsSummary,
+        activeSession.credits,
+        `Session credits exhausted (${activeSession.credits} < ${reservedSessionCredits}). Top up at https://holosol.xyz/x402/claim or pay per-call via x402 v2`,
+        affinityChainSlug,
+        classification.bucket
+      );
+    }
+    activeSession.credits = Math.max(0, activeSession.credits - reservedSessionCredits);
+    await saveSessionToKv(env, activeSession);
+  }
+
+  const refundReservedCredits = async () => {
+    if (activeSession && reservedSessionCredits > 0) {
+      activeSession.credits += reservedSessionCredits;
+      reservedSessionCredits = 0;
+      await saveSessionToKv(env, activeSession);
+    }
+  };
+
   // Execute: cache hit, auto-chunked getMultipleAccounts, batch with auto-chunking, or direct upstream forward
   const execStarted = Date.now();
   let responseBody: string;
@@ -4578,6 +4838,7 @@ export async function handleRpcPost(
     }
   } else {
     if (!upstreamUrl) {
+      await refundReservedCredits();
       return Response.json(
         {
           jsonrpc: "2.0",
@@ -4596,6 +4857,7 @@ export async function handleRpcPost(
         const res = await executeUncappedItem(reqs[0], upstreamUrl);
         upstream429 = res.upstream429;
         if (!res.ok) {
+          await refundReservedCredits();
           recordMethodUsage(runtime, reqs[0].method, {
             execMs: Date.now() - execStarted,
             cacheHit: false,
@@ -4605,7 +4867,7 @@ export async function handleRpcPost(
             runtime.funnel[classification.bucket].settleFailed += 1;
             recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
               method: methodsSummary,
-              path: url.pathname,
+              path: safePath,
               status: res.status === 429 ? 429 : 502,
               ua: reqUa,
               facilitator: facilitatedName ?? undefined,
@@ -4654,6 +4916,7 @@ export async function handleRpcPost(
         upstream429 = upstream.status === 429;
         responseBody = await upstream.text();
         if (!upstream.ok) {
+          await refundReservedCredits();
           for (const r of reqs) {
             recordMethodUsage(runtime, r.method, {
               execMs: Date.now() - execStarted,
@@ -4665,7 +4928,7 @@ export async function handleRpcPost(
             runtime.funnel[classification.bucket].settleFailed += 1;
             recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
               method: methodsSummary,
-              path: url.pathname,
+              path: safePath,
               status: upstream.status === 429 ? 429 : 502,
               ua: reqUa,
               facilitator: facilitatedName ?? undefined,
@@ -4702,12 +4965,13 @@ export async function handleRpcPost(
         }
       }
     } catch (err) {
+      await refundReservedCredits();
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), upstreamUrl);
       if (!authorizedByInternalKey) {
         runtime.funnel[classification.bucket].settleFailed += 1;
         recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
           method: methodsSummary,
-          path: url.pathname,
+          path: safePath,
           status: 502,
           ua: reqUa,
           facilitator: facilitatedName ?? undefined,
@@ -4780,6 +5044,23 @@ export async function handleRpcPost(
         classification.bucket
       );
     }
+    // Lock settled facilitator tx in KV + memory so observers can NEVER double-claim it via /x402/claim!
+    if (settleRes.transaction) {
+      const settledChain = caip2ToCanonicalChain(settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2);
+      const lockP = lockClaimedTxInKv(
+        env,
+        runtime,
+        settledChain,
+        settleRes.transaction,
+        { settledAtMs: finishMs, source: "x402-facilitator", facilitator: settleRes.facilitatorName ?? facilitatedName ?? "pool" },
+        false
+      );
+      if (upstreamOverride?.waitUntil) {
+        upstreamOverride.waitUntil(lockP);
+      } else {
+        await lockP;
+      }
+    }
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.usdcMicroSettled += quote.usdcMicroAmount;
     recordPaidCredits(runtime, creditsCharged, quote.feePerCallUsd, finishMs);
@@ -4810,14 +5091,12 @@ export async function handleRpcPost(
       facilitator: facilitatedUrl,
     };
   } else if (activeSession) {
-    activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
-    creditsRemaining = activeSession.credits;
-    const saveSessP = saveSessionToKv(env, activeSession);
-    if (upstreamOverride?.waitUntil) {
-      upstreamOverride.waitUntil(saveSessP);
-    } else {
-      await saveSessP;
+    // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
+    if (reservedSessionCredits === 0) {
+      activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
+      await saveSessionToKv(env, activeSession);
     }
+    creditsRemaining = activeSession.credits;
     recordPaidCredits(runtime, creditsCharged, 0, finishMs);
     recordBucketPaid(runtime, classification.bucket, creditsCharged, nativeUsdSettled, finishMs);
     recordCallerUsage(runtime, activeSession.payer, creditsCharged, cacheHit, finishMs);

@@ -1604,144 +1604,193 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     const treasuryPad = "0x" + "0".repeat(24) + "8a193833b5a78db53e70e3a4a4f9bbb5975f3fc1";
     const transferTopic0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const nowHexTs = `0x${nowUnix.toString(16)}`;
+    const sigOldHistorical = "9".repeat(88);
+    const sigDust = "8".repeat(88);
+
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (input, init) => {
       const url = String(input);
       const bodyStr = typeof init?.body === "string" ? init.body : "";
-      const body = bodyStr ? (JSON.parse(bodyStr) as { method?: string; params?: unknown[] }) : {};
-
-      if (body.method === "getTransaction") {
-        const sig = String(body.params?.[0] ?? "");
-        if (sig === sigUsdc) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: {
-              meta: {
-                err: null,
-                preBalances: [1000000, 500000],
-                postBalances: [995000, 500000],
-                preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "100000" } }],
-                postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1100000" } }],
-              },
-              transaction: { message: { accountKeys: ["ExternalSolPayer111111111111111111111111111", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
-            },
-          });
-        }
-        if (sig === sigUsdg) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: {
-              meta: {
-                err: null,
-                preBalances: [1000000, 500000],
-                postBalances: [995000, 500000],
-                preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "0" } }],
-                postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "500000" } }],
-              },
-              transaction: { message: { accountKeys: ["ExternalSolPayer222222222222222222222222222", "Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC"] } },
-            },
-          });
-        }
-        if (sig === sigFail) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: { meta: { err: { InstructionError: [0, "Custom"] } }, transaction: { message: { accountKeys: ["A"] } } },
-          });
-        }
-        if (sig === sigWrongTo) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: {
-              meta: {
-                err: null,
-                preBalances: [1000000, 500000],
-                postBalances: [900000, 600000],
-                preTokenBalances: [{ accountIndex: 1, owner: "RandomOtherWallet11111111111111111111111111", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
-                postTokenBalances: [{ accountIndex: 1, owner: "RandomOtherWallet11111111111111111111111111", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }],
-              },
-              transaction: { message: { accountKeys: ["Payer", "RandomOtherWallet11111111111111111111111111"] } },
-            },
-          });
-        }
-        return Response.json({ jsonrpc: "2.0", id: 1, result: null });
-      }
-
-      if (body.method === "eth_getTransactionReceipt") {
-        const h = String(body.params?.[0] ?? "").toLowerCase();
-        if (h === hashBaseUsdc.toLowerCase()) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: {
-              status: "0x1",
-              from: "0x1111111111111111111111111111111111111111",
-              logs: [
-                {
-                  address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // Base USDC
-                  topics: [transferTopic0, "0x0000000000000000000000001111111111111111111111111111111111111111", treasuryPad],
-                  data: "0x00000000000000000000000000000000000000000000000000000000000f4240", // 1.00 USDC
+      const parsedBody = bodyStr ? JSON.parse(bodyStr) : {};
+      const handleOne = (body: { id?: unknown; method?: string; params?: unknown[] }) => {
+        if (body.method === "getTransaction") {
+          const sig = String(body.params?.[0] ?? "");
+          if (sig === sigUsdc) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                blockTime: nowUnix,
+                meta: {
+                  err: null,
+                  preBalances: [1000000, 500000],
+                  postBalances: [995000, 500000],
+                  preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "100000" } }],
+                  postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1100000" } }],
                 },
-              ],
-            },
-          });
-        }
-        if (h === hashRhUsdgUpper.toLowerCase()) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: {
-              status: "0x1",
-              from: "0x2222222222222222222222222222222222222222",
-              logs: [
-                {
-                  address: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168", // Robinhood 4663 USDG
-                  topics: [transferTopic0, "0x0000000000000000000000002222222222222222222222222222222222222222", treasuryPad],
-                  data: "0x00000000000000000000000000000000000000000000000000000000000003e8", // $0.001 USDG -> 20 cr
+                transaction: { message: { accountKeys: ["ExternalSolPayer111111111111111111111111111", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+              },
+            };
+          }
+          if (sig === sigUsdg) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                blockTime: nowUnix,
+                meta: {
+                  err: null,
+                  preBalances: [1000000, 500000],
+                  postBalances: [995000, 500000],
+                  preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "0" } }],
+                  postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "500000" } }],
                 },
-              ],
-            },
-          });
-        }
-        if (h === hashBaseReverted.toLowerCase()) {
-          return Response.json({ jsonrpc: "2.0", id: 1, result: { status: "0x0", from: "0x1111", logs: [] } });
-        }
-        if (h === hashFakeErc20.toLowerCase()) {
-          return Response.json({
-            jsonrpc: "2.0",
-            id: 1,
-            result: {
-              status: "0x1",
-              from: "0x3333333333333333333333333333333333333333",
-              logs: [
-                {
-                  address: "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", // Spoofed fake ERC-20!
-                  topics: [transferTopic0, "0x0000000000000000000000003333333333333333333333333333333333333333", treasuryPad],
-                  data: "0x0000000000000000000000000000000000000000000000000000000005f5e100",
+                transaction: { message: { accountKeys: ["ExternalSolPayer222222222222222222222222222", "Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC"] } },
+              },
+            };
+          }
+          if (sig === sigOldHistorical) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                blockTime: 1700000000, // Pre-launch historical tx MUST be rejected!
+                meta: {
+                  err: null,
+                  preBalances: [1000000, 500000],
+                  postBalances: [995000, 500000],
+                  preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
+                  postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }],
                 },
-              ],
-            },
-          });
+                transaction: { message: { accountKeys: ["OldPayer", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+              },
+            };
+          }
+          if (sig === sigDust) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                blockTime: nowUnix,
+                meta: {
+                  err: null,
+                  preBalances: [1000000, 500000],
+                  postBalances: [995000, 500000],
+                  preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
+                  postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "10" } }], // $0.00001 < 1 cr ($0.00005)
+                },
+                transaction: { message: { accountKeys: ["DustPayer", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+              },
+            };
+          }
+          if (sig === sigFail) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: { blockTime: nowUnix, meta: { err: { InstructionError: [0, "Custom"] } }, transaction: { message: { accountKeys: ["A"] } } },
+            };
+          }
+          if (sig === sigWrongTo) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                blockTime: nowUnix,
+                meta: {
+                  err: null,
+                  preBalances: [1000000, 500000],
+                  postBalances: [900000, 600000],
+                  preTokenBalances: [{ accountIndex: 1, owner: "RandomOtherWallet11111111111111111111111111", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
+                  postTokenBalances: [{ accountIndex: 1, owner: "RandomOtherWallet11111111111111111111111111", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }],
+                },
+                transaction: { message: { accountKeys: ["Payer", "RandomOtherWallet11111111111111111111111111"] } },
+              },
+            };
+          }
+          return { jsonrpc: "2.0", id: body.id ?? 1, result: null };
         }
-        return Response.json({ jsonrpc: "2.0", id: 1, result: null });
-      }
 
-      if (body.method === "eth_getTransactionByHash") {
-        return Response.json({ jsonrpc: "2.0", id: 2, result: { from: "0x1111111111111111111111111111111111111111", to: "0x0000", value: "0x0" } });
-      }
-      if (body.method === "getSlot") {
-        return Response.json({ jsonrpc: "2.0", id: 1, result: 480900111 });
-      }
-      if (body.method === "eth_blockNumber") {
-        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x1a2b3c" });
-      }
+        if (body.method === "eth_getTransactionReceipt") {
+          const h = String(body.params?.[0] ?? "").toLowerCase();
+          if (h === hashBaseUsdc.toLowerCase()) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                status: "0x1",
+                blockNumber: "0x1234",
+                from: "0x1111111111111111111111111111111111111111",
+                logs: [
+                  {
+                    address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    topics: [transferTopic0, "0x0000000000000000000000001111111111111111111111111111111111111111", treasuryPad],
+                    data: "0x00000000000000000000000000000000000000000000000000000000000f4240",
+                  },
+                ],
+              },
+            };
+          }
+          if (h === hashRhUsdgUpper.toLowerCase()) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                status: "0x1",
+                blockNumber: "0x1234",
+                from: "0x2222222222222222222222222222222222222222",
+                logs: [
+                  {
+                    address: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
+                    topics: [transferTopic0, "0x0000000000000000000000002222222222222222222222222222222222222222", treasuryPad],
+                    data: "0x00000000000000000000000000000000000000000000000000000000000003e8",
+                  },
+                ],
+              },
+            };
+          }
+          if (h === hashBaseReverted.toLowerCase()) {
+            return { jsonrpc: "2.0", id: body.id ?? 1, result: { status: "0x0", blockNumber: "0x1234", from: "0x1111", logs: [] } };
+          }
+          if (h === hashFakeErc20.toLowerCase()) {
+            return {
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                status: "0x1",
+                blockNumber: "0x1234",
+                from: "0x3333333333333333333333333333333333333333",
+                logs: [
+                  {
+                    address: "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                    topics: [transferTopic0, "0x0000000000000000000000003333333333333333333333333333333333333333", treasuryPad],
+                    data: "0x0000000000000000000000000000000000000000000000000000000005f5e100",
+                  },
+                ],
+              },
+            };
+          }
+          return { jsonrpc: "2.0", id: body.id ?? 1, result: null };
+        }
+        if (body.method === "eth_getTransactionByHash") {
+          return { jsonrpc: "2.0", id: body.id ?? 2, result: { from: "0x1111111111111111111111111111111111111111", to: "0x0000", value: "0x0" } };
+        }
+        if (body.method === "eth_getBlockByNumber") {
+          return { jsonrpc: "2.0", id: body.id ?? 3, result: { timestamp: nowHexTs } };
+        }
+        if (body.method === "getSlot") return { jsonrpc: "2.0", id: body.id ?? 1, result: 480900111 };
+        if (body.method === "eth_blockNumber") return { jsonrpc: "2.0", id: body.id ?? 1, result: "0x1a2b3c" };
+        return { jsonrpc: "2.0", id: body.id ?? 1, result: "ok" };
+      };
+
       if (url.includes("coingecko.com")) {
         return Response.json({ solana: { usd: 140 }, ethereum: { usd: 2000 } });
       }
-      return Response.json({ jsonrpc: "2.0", id: 1, result: "ok" });
+      if (Array.isArray(parsedBody)) {
+        return Response.json(parsedBody.map((item) => handleOne(item)));
+      }
+      return Response.json(handleOne(parsedBody));
     }) as typeof fetch;
 
     try {
@@ -1878,8 +1927,10 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(JSON.stringify(jEx)).not.toContain(jRh.token);
       expect(redactSecrets(`POST https://holosol.xyz/s/${jRh.token}/evm/base`)).toBe("POST https://holosol.xyz/s/[REDACTED]/evm/base");
 
-      // 7. Adversarial claim rejections: failed Solana tx, wrong recipient, reverted EVM tx, spoofed fake ERC-20, path traversal, bad hex
+      // 7. Adversarial claim rejections: historical pre-launch tx, dust < 1 cr, failed Solana tx, wrong recipient, reverted EVM tx, spoofed fake ERC-20, path traversal, bad hex
       for (const badBody of [
+        { chain: "solana", txSig: sigOldHistorical },
+        { chain: "solana", txSig: sigDust },
         { chain: "solana", txSig: sigFail },
         { chain: "solana", txSig: sigWrongTo },
         { chain: "base", txHash: hashBaseReverted },
@@ -1898,16 +1949,41 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         expect(rBad.status).toBe(400);
       }
 
-      // Path traversal on /s/ -> clean 402/404, never 500
-      const rTrav = await worker.fetch(
-        new Request("https://holosol.xyz/s/hs_unknown_token_1234", {
+      // #429.7: Path traversal on /s/%2e%2e%2fetc -> 400 (not 402); unknown valid token + getHealth -> 402 (not 200 ok)
+      const rPctTrav = await worker.fetch(
+        new Request("https://holosol.xyz/s/%2e%2e%2fetc", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
         }),
         envWithKv
       );
-      expect(rTrav.status).toBe(402);
+      expect(rPctTrav.status).toBe(400);
+
+      const rUnknownHealth = await worker.fetch(
+        new Request("https://holosol.xyz/s/hs_unknown_token_1234", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth", params: [] }),
+        }),
+        envWithKv
+      );
+      expect(rUnknownHealth.status).toBe(402);
+
+      // #421: GET & HEAD on /rpc and /evm/<chain> return 200 JSON metadata for awesome-list link-checkers
+      for (const p of ["/rpc", "/evm/base", "/evm/robinhood", "/evm/4663"]) {
+        const rGet = await worker.fetch(new Request(`https://holosol.xyz${p}`, { method: "GET" }), envWithKv);
+        expect(rGet.status).toBe(200);
+        const rHead = await worker.fetch(new Request(`https://holosol.xyz${p}`, { method: "HEAD" }), envWithKv);
+        expect(rHead.status).toBe(200);
+      }
+
+      // #429.8: Spoofed Origin containing "holosol.xyz" in query string MUST stay external (not stacc)
+      const spoofedClass = classifyCaller(
+        new Request("https://holosol.xyz/rpc", { headers: { origin: "https://evil.example/?q=holosol.xyz" } }),
+        envWithKv
+      );
+      expect(spoofedClass.bucket).toBe("external");
     } finally {
       globalThis.fetch = origFetch;
     }
