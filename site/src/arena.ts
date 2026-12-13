@@ -102,12 +102,39 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
   },
 ];
 
+export type ArenaPlayClass = "capital_game" | "infra_savings";
+
+export const INFRA_SAVINGS_GAME_IDS = new Set<string>([
+  "holosol:uncapped-rpc-arb",
+  "holosol:snapshot-fastboot",
+  "wave0:cc-vrf-randomness",
+  "wave0:atomic-settle-base",
+  "aichat:inference-arb",
+]);
+
+export function classifyPlayClass(
+  gameId: string,
+  rawCategory?: unknown,
+  rawPlayClass?: unknown
+): ArenaPlayClass {
+  const idLower = String(gameId || "").trim().toLowerCase();
+  if (INFRA_SAVINGS_GAME_IDS.has(idLower)) return "infra_savings";
+  const pc = String(rawPlayClass ?? "").trim().toLowerCase();
+  if (pc === "infra_savings" || pc === "infra-savings" || pc === "cost-savings") return "infra_savings";
+  const cat = String(rawCategory ?? "").trim().toLowerCase();
+  if (cat === "infra-edge" || cat === "infra-savings" || cat === "infra_savings" || cat === "cost-savings") {
+    return "infra_savings";
+  }
+  return "capital_game";
+}
+
 export interface ArenaGameEntry {
   gameId: string;
   product: string;
   name: string;
   origin: string;
   category: "capital-game" | "infra-edge";
+  playClass: ArenaPlayClass;
   chains: string[];
   endpoint: string;
   method: "POST" | "GET";
@@ -207,6 +234,9 @@ export interface ArenaSnapshot {
   onchainRegistry: typeof ONCHAIN_SBFV3_REGISTRY;
   evmWave2Registry: typeof ONCHAIN_EVM_WAVE2_REGISTRY;
   origins: ArenaOriginStatus[];
+  topPlayableGame: ArenaGameEntry | null;
+  capitalPlayableGames: ArenaGameEntry[];
+  infraBenchmarks: ArenaGameEntry[];
   playableGames: ArenaGameEntry[];
   readOnlyOrPausedGames: ArenaGameEntry[];
   games: ArenaGameEntry[];
@@ -234,6 +264,7 @@ export interface CompactWareCombo {
 export interface CompactActiveGameState {
   gameId: string;
   product: string;
+  playClass?: ArenaPlayClass;
   chains?: string[];
   playableNow: boolean;
   evBps: number | null;
@@ -382,12 +413,12 @@ function clamp(n: number, lo: number, hi: number): number {
 }
 
 function scoreGameForRanking(g: ArenaGameEntry): number {
-  // Primary sort key: capital-game with positive verified EV/APR ahead of infra-edge or zero-EV games.
+  // Primary sort key: genuine capital_game with positive verified EV/APR strictly ahead of infra_savings benchmarks (#788).
   const ev = g.expectedValueBps ?? 0;
   const apr = g.netAprPct ?? 0;
   const base = ev > 0 ? ev : apr > 0 ? apr * 10 : ev;
   if (!g.playableNow) return base - 1_000_000;
-  return g.category === "capital-game" ? base + 50_000 : base;
+  return g.playClass === "capital_game" ? base + 100_000 : base;
 }
 
 function sanitizeHeaderValue(raw: string): string {
@@ -407,6 +438,7 @@ export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGa
       name: "100x+ Auto-Chunked 14-Chain SuperRPC Cost Arbitrage",
       origin: "https://holosol.xyz",
       category: "infra-edge",
+      playClass: "infra_savings",
       chains: [
         "solana",
         "base",
@@ -463,6 +495,7 @@ export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGa
       name: "chi-1 Compact Solana Snapshot Fast-Boot (10G x402 Range Stream)",
       origin: "https://chi1.holosol.xyz",
       category: "infra-edge",
+      playClass: "infra_savings",
       chains: ["solana"],
       endpoint: "https://chi1.holosol.xyz/snapshot.tar.bz2",
       method: "GET",
@@ -563,12 +596,14 @@ function normalizeSiblingGame(
           ...(netAprPct !== null ? { netAprPct } : {}),
         };
 
+  const playClass = classifyPlayClass(gameId, raw.category, raw.playClass);
   return {
     gameId,
     product: cfg.product,
     name,
     origin: cfg.origin,
-    category: "capital-game",
+    category: playClass === "infra_savings" ? "infra-edge" : "capital-game",
+    playClass,
     chains,
     endpoint: redactSecrets(endpoint),
     method,
@@ -806,7 +841,7 @@ export function computeYzMatrix(
   maxPairs = 32
 ): YzPairScore[] {
   const pairs: YzPairScore[] = [];
-  const candidateGames = games.filter((g) => g.category === "capital-game" || g.gameId === "holosol:uncapped-rpc-arb");
+  const candidateGames = games.filter((g) => g.playClass === "capital_game");
   for (const g of candidateGames) {
     for (const z of baseAssets) {
       const chainMatches =
@@ -1021,6 +1056,9 @@ export async function fetchArenaSnapshot(
   ].sort((a, b) => scoreGameForRanking(b) - scoreGameForRanking(a));
 
   const playableGames = allGames.filter((g) => g.playableNow);
+  const capitalPlayableGames = playableGames.filter((g) => g.playClass === "capital_game");
+  const infraBenchmarks = allGames.filter((g) => g.playClass === "infra_savings");
+  const topPlayableGame = capitalPlayableGames[0] ?? null;
   const readOnlyOrPausedGames = allGames.filter((g) => !g.playableNow);
   const baseAssets = resolveFleetBaseAssets(allGames);
   const yzMatrix = computeYzMatrix(allGames, baseAssets);
@@ -1045,6 +1083,9 @@ export async function fetchArenaSnapshot(
     onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
     evmWave2Registry: ONCHAIN_EVM_WAVE2_REGISTRY,
     origins,
+    topPlayableGame,
+    capitalPlayableGames,
+    infraBenchmarks,
     playableGames,
     readOnlyOrPausedGames,
     games: allGames,
@@ -1084,7 +1125,8 @@ export function selectTwoSlotParlay(
 ): TwoSlotParlay {
   const ctxNorm = String(contextHint || "solana").trim().toLowerCase();
   const playable = activeGames.filter((g) => g.playableNow);
-  const pool = playable.length > 0 ? playable : activeGames;
+  const capitalOnly = playable.filter((g) => g.playClass !== "infra_savings" && !INFRA_SAVINGS_GAME_IDS.has(g.gameId.toLowerCase()));
+  const pool = capitalOnly.length > 0 ? capitalOnly : playable.length > 0 ? playable : activeGames;
   if (pool.length === 0) {
     return { context: ctxNorm, relevant: null, spotlight: null };
   }
@@ -1162,7 +1204,12 @@ export function buildDynamicWaresPayload(
     .filter((o) => o.status === "live")
     .map((o) => o.mcpUrl);
 
-  const topLiveGames: CompactWareGame[] = snapshot.playableGames.slice(0, 5).map((g) => ({
+  const playerPool =
+    snapshot.capitalPlayableGames.length > 0
+      ? snapshot.capitalPlayableGames
+      : snapshot.playableGames;
+
+  const topLiveGames: CompactWareGame[] = playerPool.slice(0, 5).map((g) => ({
     gameId: g.gameId,
     product: g.product,
     evBps: g.expectedValueBps,
@@ -1171,22 +1218,23 @@ export function buildDynamicWaresPayload(
     verify: g.verifyCurl.slice(0, 100),
   }));
 
-  // Preserve top playable games across distinct products first, then remaining high-EV games
+  // Preserve top playable capital_game entries across distinct products first (never infra_savings benchmarks in player parlay)
   const seenProducts = new Set<string>();
   const diversePlayable: ArenaGameEntry[] = [];
-  for (const g of snapshot.playableGames) {
+  for (const g of playerPool) {
     if (!seenProducts.has(g.product)) {
       seenProducts.add(g.product);
       diversePlayable.push(g);
     }
   }
-  for (const g of snapshot.playableGames) {
+  for (const g of playerPool) {
     if (!diversePlayable.includes(g)) diversePlayable.push(g);
   }
 
   const activeGames: CompactActiveGameState[] = diversePlayable.slice(0, 6).map((g) => ({
     gameId: g.gameId,
     product: g.product,
+    playClass: g.playClass,
     chains: g.chains.slice(0, 2),
     playableNow: g.playableNow,
     evBps: g.expectedValueBps,
@@ -1377,6 +1425,8 @@ export function computeArenaAllocation(
       : null;
 
   const eligible = snapshot.playableGames.filter((g) => {
+    // Strictly exclude infra_savings cost-savings benchmarks from player Kelly capital allocation (#788)
+    if (g.playClass === "infra_savings") return false;
     const hasPositiveEdge =
       (g.expectedValueBps !== null && g.expectedValueBps > 0) ||
       (g.netAprPct !== null && g.netAprPct > 0);
@@ -1385,8 +1435,8 @@ export function computeArenaAllocation(
     return true;
   });
 
-  const capitalEligible = eligible.filter((g) => g.category === "capital-game");
-  const infraEligible = eligible.filter((g) => g.category === "infra-edge");
+  const capitalEligible = eligible.filter((g) => g.playClass === "capital_game");
+  const infraEligible: ArenaGameEntry[] = [];
 
   // Compute raw Kelly fractions: f_i = edge / downside_variance_proxy
   interface ScoredLeg {
@@ -1496,7 +1546,7 @@ export function computeArenaAllocation(
   });
 
   const baseAssetsUsed = resolveFleetBaseAssets(snapshot.games, input.baseAssets);
-  const yzPairs = computeYzMatrix(snapshot.playableGames, baseAssetsUsed, 16);
+  const yzPairs = computeYzMatrix(snapshot.capitalPlayableGames, baseAssetsUsed, 16);
 
   return {
     schema: "holosol.arena.allocation.v1",

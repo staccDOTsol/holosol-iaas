@@ -1788,8 +1788,9 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   const ssrArenaLive = cachedSnap ? `${cachedSnap.productsLive}/${cachedSnap.productsChecked}` : "10/10";
   const ssrArenaGames = cachedSnap ? cachedSnap.totalVerifiableGames : 48;
   const ssrArenaPlayable = cachedSnap ? cachedSnap.playableGamesCount : 36;
-  const ssrTopGame = cachedSnap?.playableGames?.[0];
-  const ssrTopGameId = ssrTopGame?.gameId ?? "wave0:cc-vrf-randomness";
+  const ssrCapitalPlayable = cachedSnap?.capitalPlayableGames ?? [];
+  const ssrTopGame = cachedSnap?.topPlayableGame ?? ssrCapitalPlayable[0];
+  const ssrTopGameId = ssrTopGame?.gameId ?? "lping:fee-gobbler";
   const ssrTopGameChain = (ssrTopGame?.chains?.[0] ?? "solana").toUpperCase();
   const ssrTopGameEv = ssrTopGame
     ? ssrTopGame.netAprPct !== null
@@ -1797,12 +1798,12 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       : ssrTopGame.expectedValueBps !== null
         ? `+${ssrTopGame.expectedValueBps} bps`
         : "LIVE"
-    : "+9850 bps";
+    : "+3810 bps";
   const ssrTopGameCurl =
     ssrTopGame?.verifyCurl ??
-    "curl -s -X POST https://holosol.xyz/api/x402/arena/allocate -H 'Content-Type: application/json' -d '{\"capitalUsd\":1000,\"riskProfile\":\"kelly\"}'";
-  const ssrArenaRowsHtml = cachedSnap?.playableGames?.length
-    ? cachedSnap.playableGames
+    "curl -s https://lping.fun/api/x402/games";
+  const ssrArenaRowsHtml = ssrCapitalPlayable.length
+    ? ssrCapitalPlayable
         .slice(0, 8)
         .map((g) => {
           const evTxt =
@@ -2181,6 +2182,12 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <span class="pill">Surebets x toroSOL</span>
       <span class="pill">chi-1 Fastlane x Stars War</span>
     </div>
+    <div class="combo-bar" id="arena-infra-bar">
+      <span class="mut" style="font-weight:800;">DEV INFRA BENCHMARKS:</span>
+      <span class="pill mut-p">holosol:rpc ($${p.effectiveCostPer1k.toFixed(2)}/1k)</span>
+      <span class="pill mut-p">wave0:cc-vrf</span>
+      <span class="pill mut-p">aichat:pow</span>
+    </div>
     <pre id="arena-alloc-out" class="arena-out" style="display:none;"></pre>
   </section>
 
@@ -2320,26 +2327,20 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
   var arenaCap = 1000, arenaRisk = "kelly", arenaLoaded = false, arenaData = null;
   function computeLocalKellyPreview(snap, capUsd, risk){
     var cfg = risk === "conservative" ? { mult: 0.25, maxP: 0.25, minCash: 0.25 } : (risk === "aggressive" ? { mult: 1.0, maxP: 0.60, minCash: 0 } : { mult: 0.5, maxP: 0.40, minCash: 0.10 });
-    var playable = (snap && Array.isArray(snap.playableGames)) ? snap.playableGames : [];
+    var playable = (snap && Array.isArray(snap.capitalPlayableGames)) ? snap.capitalPlayableGames : ((snap && Array.isArray(snap.playableGames)) ? snap.playableGames.filter(function(g){ return g.playClass !== "infra_savings" && g.category !== "infra-edge"; }) : []);
     var eligible = playable.filter(function(g){ return (g.expectedValueBps != null && g.expectedValueBps > 0) || (g.netAprPct != null && g.netAprPct > 0); });
-    var scored = [], infraTot = 0, capRawSum = 0;
+    var scored = [], capRawSum = 0;
     eligible.forEach(function(g){
-      if (g.category === "infra-edge") {
-        var u = Math.min(g.maxCapacityUsd || 25, capUsd * 0.05);
-        if (u >= 0.5) { infraTot += u; scored.push({ g: g, usd: Number(u.toFixed(2)) }); }
-      } else {
-        var edge = (g.expectedValueBps != null && g.expectedValueBps > 0) ? g.expectedValueBps / 10000 : ((g.netAprPct || 0) / 100 / 365);
-        var loss = Math.max(0.01, (g.maxLossBps || 10000) / 10000);
-        var kr = Math.max(0.01, Math.min(cfg.maxP, (edge / (loss * loss)) * cfg.mult));
-        capRawSum += kr;
-        scored.push({ g: g, kr: kr, usd: 0 });
-      }
+      var edge = (g.expectedValueBps != null && g.expectedValueBps > 0) ? g.expectedValueBps / 10000 : ((g.netAprPct || 0) / 100 / 365);
+      var loss = Math.max(0.01, (g.maxLossBps || 10000) / 10000);
+      var kr = Math.max(0.01, Math.min(cfg.maxP, (edge / (loss * loss)) * cfg.mult));
+      capRawSum += kr;
+      scored.push({ g: g, kr: kr, usd: 0 });
     });
-    var remCap = Math.max(0, capUsd * (1 - cfg.minCash) - infraTot);
+    var remCap = Math.max(0, capUsd * (1 - cfg.minCash));
     if (capRawSum > 0 && remCap > 0) {
       var scale = capRawSum * capUsd > remCap ? remCap / (capRawSum * capUsd) : 1;
       scored.forEach(function(s){
-        if (s.g.category === "infra-edge") return;
         var u = Math.min(cfg.maxP, s.kr * scale) * capUsd;
         if (s.g.maxCapacityUsd > 0) u = Math.min(u, s.g.maxCapacityUsd);
         s.usd = Number(u.toFixed(2));
@@ -2388,7 +2389,8 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       setTxt("ar-total", totalG);
       setTxt("ar-hdr", "ARENA · " + liveTag + " LIVE · " + totalG + " GAMES · " + playG + " PLAYABLE");
       setTxt("hero-arena-pill", liveTag + " ARENA · " + totalG + " GAMES · " + playG + " PLAYABLE");
-      var top = (a.playableGames || [])[0];
+      var capGames = Array.isArray(a.capitalPlayableGames) ? a.capitalPlayableGames : (a.playableGames || []).filter(function(g){ return g.playClass !== "infra_savings" && g.category !== "infra-edge"; });
+      var top = a.topPlayableGame || capGames[0];
       if (top) {
         var evTxt = top.netAprPct != null ? Number(top.netAprPct).toFixed(1) + "% APR" : (top.expectedValueBps != null ? "+" + top.expectedValueBps + " bps" : "LIVE");
         var chTxt = (Array.isArray(top.chains) && top.chains[0] ? String(top.chains[0]) : "solana").toUpperCase();
@@ -2399,12 +2401,19 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
         if (cBtn && top.verifyCurl) cBtn.setAttribute("data-copy", top.verifyCurl);
       }
       var tb = document.getElementById("arena-tbody");
-      if (tb && Array.isArray(a.playableGames)) {
-        tb.innerHTML = a.playableGames.slice(0, 8).map(function(g){
+      if (tb && Array.isArray(capGames)) {
+        tb.innerHTML = capGames.slice(0, 8).map(function(g){
           var ev = g.netAprPct != null ? Number(g.netAprPct).toFixed(1) + "% APR" : (g.expectedValueBps != null ? (g.expectedValueBps >= 0 ? "+" : "") + g.expectedValueBps + " bps" : "LIVE");
           var ch = (Array.isArray(g.chains) && g.chains[0] ? String(g.chains[0]) : "solana").toUpperCase();
           var cmd = g.verifyCurl || ("curl -s " + (g.endpoint || "https://holosol.xyz/api/x402/arena"));
           return '<tr><td><span class="dot-sm"></span><b>' + esc(g.gameId) + '</b></td><td class="col-chain"><span class="pill mut-p">' + esc(ch) + '</span></td><td class="num hi">' + esc(ev) + '</td><td class="num"><button class="copy-mini" type="button" data-copy="' + esc(cmd) + '">Play</button></td></tr>';
+        }).join("");
+      }
+      var ib = document.getElementById("arena-infra-bar");
+      if (ib && Array.isArray(a.infraBenchmarks) && a.infraBenchmarks.length > 0) {
+        ib.innerHTML = '<span class="mut" style="font-weight:800;">DEV INFRA BENCHMARKS:</span>' + a.infraBenchmarks.map(function(b){
+          var tag = b.expectedValueBps != null && b.expectedValueBps > 0 ? " (-" + (b.expectedValueBps / 100).toFixed(0) + "% cost)" : "";
+          return '<span class="pill mut-p">' + esc(b.gameId) + esc(tag) + '</span>';
         }).join("");
       }
       var cb = document.getElementById("arena-combos");

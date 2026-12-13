@@ -3484,4 +3484,87 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
   });
+
+  test("#788 separates infra_savings benchmarks from capital_game player EV in Arena, Kelly, and wares parlay", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("wave0-games")) {
+        return new Response(
+          JSON.stringify({
+            schema: "holosol.game.v1",
+            games: [
+              { id: "wave0:cc-vrf-randomness", name: "cc-vrf", playableNow: true, expectedValueBps: 9850, chains: ["solana"] },
+              { id: "wave0:stachype-floor", name: "StacHYPE Floor", playableNow: true, expectedValueBps: 645, chains: ["hyperevm"] },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.includes("lping.fun")) {
+        return new Response(
+          JSON.stringify({
+            schema: "holosol.game.v1",
+            games: [
+              { id: "lping:fee-gobbler", name: "LP Fee Gobbler", playableNow: true, expectedValueBps: 3810, chains: ["solana"] },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.includes("aichat.fyi") || u.includes("qwencoin-games")) {
+        return new Response(
+          JSON.stringify({
+            schema: "holosol.game.v1",
+            games: [
+              { id: "aichat:inference-arb", name: "Inference Arb", playableNow: true, expectedValueBps: 9582, chains: ["bitcoin"] },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ schema: "holosol.game.v1", games: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const rAr = await worker.fetch(new Request("https://holosol.xyz/api/x402/arena?fresh=1"), TEST_ENV);
+      expect(rAr.status).toBe(200);
+      const ar = (await rAr.json()) as {
+        topPlayableGame: { gameId: string; playClass: string };
+        capitalPlayableGames: Array<{ gameId: string; playClass: string }>;
+        infraBenchmarks: Array<{ gameId: string; playClass: string }>;
+      };
+      // #1 featured player game MUST be real capital_game (lping:fee-gobbler +3810 bps), NEVER cc-vrf (+9850) or rpc-arb (+9883) or inference-arb (+9582)
+      expect(ar.topPlayableGame.gameId).toBe("lping:fee-gobbler");
+      expect(ar.topPlayableGame.playClass).toBe("capital_game");
+      expect(ar.capitalPlayableGames.every((g) => g.playClass === "capital_game")).toBe(true);
+      expect(ar.infraBenchmarks.some((g) => g.gameId === "holosol:uncapped-rpc-arb" && g.playClass === "infra_savings")).toBe(true);
+      expect(ar.infraBenchmarks.some((g) => g.gameId === "wave0:cc-vrf-randomness" && g.playClass === "infra_savings")).toBe(true);
+      expect(ar.infraBenchmarks.some((g) => g.gameId === "aichat:inference-arb" && g.playClass === "infra_savings")).toBe(true);
+
+      // Kelly preview excludes ALL infra_savings benchmarks from allocation legs
+      const rPrev = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/arena/preview?capitalUsd=1000&riskProfile=kelly"),
+        TEST_ENV
+      );
+      expect(rPrev.status).toBe(200);
+      const prev = (await rPrev.json()) as { legs: Array<{ gameId: string }> };
+      expect(prev.legs.length).toBeGreaterThan(0);
+      for (const leg of prev.legs) {
+        expect(["holosol:uncapped-rpc-arb", "wave0:cc-vrf-randomness", "aichat:inference-arb"]).not.toContain(leg.gameId);
+      }
+
+      // wares.json parlay excludes infra_savings from player spotlight
+      const rW = await worker.fetch(new Request("https://holosol.xyz/api/x402/wares.json?fresh=1"), TEST_ENV);
+      expect(rW.status).toBe(200);
+      const w = (await rW.json()) as { parlay: { relevant: { gameId: string } | null; spotlight: { gameId: string } | null } };
+      expect(["holosol:uncapped-rpc-arb", "wave0:cc-vrf-randomness", "aichat:inference-arb"]).not.toContain(w.parlay.relevant?.gameId);
+      expect(["holosol:uncapped-rpc-arb", "wave0:cc-vrf-randomness", "aichat:inference-arb"]).not.toContain(w.parlay.spotlight?.gameId);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
