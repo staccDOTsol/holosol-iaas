@@ -80,6 +80,7 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     product: "aichat",
     name: "aichat.fyi / Qwencoin PoW & L402",
     origin: "https://aichat.fyi",
+    fallbackOrigin: "https://qwencoin-games.jarettrsdunn.workers.dev",
     gamesUrl: "https://aichat.fyi/api/x402/games",
     mcpUrl: "https://aichat.fyi/mcp",
     chains: ["bitcoin", "solana"],
