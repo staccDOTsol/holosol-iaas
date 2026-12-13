@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "holosol-x402-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lightweight drop-in x402 v2 reqwest client & RPC middleware for Holosol SuperRPC (Solana + 13 EVM chains)"
+
+[dependencies]
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
