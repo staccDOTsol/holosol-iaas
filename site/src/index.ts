@@ -117,6 +117,7 @@ const DEFAULT_CHERRY_CREDIT_EUR = 220.47;
 const CHERRY_CREDIT_KV_KEY = "cherry:credit:v1";
 const CHERRY_CREDIT_CACHE_TTL_MS = 60_000;
 const CHERRY_API_SYNC_TTL_MS = 5 * 60_000;
+const PULSE_UPSTREAM_ORIGIN = "https://holosol-pulse.jarettrsdunn.workers.dev";
 
 interface CherryCreditRecord {
   creditEur: number;
@@ -1575,6 +1576,9 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     arenaAllocateEndpoint: `${edgeOrigin}/api/x402/arena/allocate`,
     bridgeQuoteEndpoint: `${edgeOrigin}/api/x402/bridge/quote`,
     waresEndpoint: `${edgeOrigin}/api/x402/wares.json`,
+    pulseUrl: `${edgeOrigin}/pulse`,
+    pulseSseEndpoint: `${edgeOrigin}/pulse/sse`,
+    pulseOrigin: PULSE_UPSTREAM_ORIGIN,
     t22VerifyEndpoint: `${edgeOrigin}/api/x402/t22/{mint}`,
     x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
     canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
@@ -2029,6 +2033,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <span class="pill" id="hero-sov">${heroSovLabel}</span>
       <span class="pill">22 sBPFv3 + 20 EVM LIVE</span>
       <button type="button" class="pill pill-btn" id="hero-arena-pill" data-lens-jump="arena">${ssrArenaLive} ARENA · ${ssrArenaGames} GAMES · ${ssrArenaPlayable} PLAYABLE</button>
+      <a class="pill pill-btn" id="hero-pulse-link" href="/pulse" style="text-decoration:none;">LIVE SSE PULSE</a>
     </div>
     <div class="hero-actions">
       <button type="button" class="pill pill-btn pill-cyan" id="hero-bridge-btn">BRIDGE QUOTE (SOL &lt;-&gt; BASE)</button>
@@ -2838,6 +2843,55 @@ async function routeRequest(
       ctx.waitUntil(p);
     }
   };
+
+  if (url.pathname === "/pulse" || url.pathname.startsWith("/pulse/") || url.pathname === "/sse") {
+    const targetUrl = `${PULSE_UPSTREAM_ORIGIN}${url.pathname}${url.search}`;
+    const fwdHeaders = new Headers();
+    for (const hName of [
+      "accept",
+      "content-type",
+      "user-agent",
+      "last-event-id",
+      "payment-signature",
+      "x-payment",
+      "x-holosol-force-402",
+      "x-holosol-session",
+      "x-holosol-source",
+      "origin",
+    ]) {
+      const val = request.headers.get(hName);
+      if (val) fwdHeaders.set(hName, val);
+    }
+    const cfIp = request.headers.get("cf-connecting-ip");
+    if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
+    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    try {
+      const up = await fetch(targetUrl, {
+        method: request.method,
+        headers: fwdHeaders,
+        body: hasBody ? request.body : undefined,
+        redirect: "manual",
+      });
+      const outHdrs = new Headers(up.headers);
+      outHdrs.set("access-control-allow-origin", "*");
+      const ct = (outHdrs.get("content-type") ?? "").toLowerCase();
+      if (ct.includes("text/event-stream") || url.pathname === "/sse" || url.pathname === "/pulse/sse" || url.pathname === "/pulse/api/stream/sse") {
+        outHdrs.set("cache-control", "no-cache, no-transform");
+        outHdrs.set("x-accel-buffering", "no");
+      }
+      // Stream ReadableStream directly with ZERO buffering for SSE
+      return new Response(request.method === "HEAD" ? null : up.body, {
+        status: up.status,
+        statusText: up.statusText,
+        headers: outHdrs,
+      });
+    } catch {
+      return Response.json(
+        { error: "Holosol Pulse SSE upstream unavailable", upstream: PULSE_UPSTREAM_ORIGIN },
+        { status: 502, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+  }
 
   if (url.pathname === "/x402/claim") {
     if (request.method === "POST") {

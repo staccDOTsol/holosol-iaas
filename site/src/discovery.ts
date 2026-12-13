@@ -291,6 +291,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 
 ## Discovery Manifests (Free HTTP 200)
 - x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402)
+- Live 4-Vector SSE Pulse Stream: https://holosol.xyz/pulse (SSE: https://holosol.xyz/pulse/sse · upstream: https://holosol-pulse.jarettrsdunn.workers.dev)
 - Zero-SDK Claim Info / Mint: GET/POST https://holosol.xyz/x402/claim
 - Full Agent Guide: https://holosol.xyz/llms-full.txt
 - A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
@@ -726,6 +727,12 @@ export function buildOpenApiSpec() {
       },
       "/api/x402/wares.json": {
         get: { summary: "Fetch Compact Dynamic Aggregate Wares Feed", security: [], responses: { "200": { description: "Compact <=3.5 KiB dynamic wares JSON" } } },
+      },
+      "/pulse": {
+        get: { summary: "Open Live 4-Vector SSE Pulse Stream", security: [], responses: { "200": { description: "Live 4-vector SSE UI (toroSOL NAV/Time, House 5 vs Outside, Holosol Infra, x402)" } } },
+      },
+      "/pulse/sse": {
+        get: { summary: "Stream Live 4-Vector Holosol SSE Events", security: [], responses: { "200": { description: "Zero-buffered text/event-stream emitting snapshot, tick, onchain, gamestate, holosol, x402, players, and discovered frames" } } },
       },
       "/api/x402/t22/{mint}": {
         get: {

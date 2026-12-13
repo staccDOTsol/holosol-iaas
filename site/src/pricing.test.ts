@@ -3446,4 +3446,42 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
   });
+
+  test("#770/#784 zero-buffered /pulse, /pulse/sse, and /sse proxy passes ReadableStream + SSE headers cleanly", async () => {
+    const origFetch = globalThis.fetch;
+    const seenUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(u);
+      const stream = new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(new TextEncoder().encode("id: 1\nevent: snapshot\ndata: {\"ok\":true}\n\n"));
+          ctrl.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      });
+    }) as typeof fetch;
+
+    try {
+      for (const path of ["/pulse", "/pulse/sse", "/sse"]) {
+        const r = await worker.fetch(new Request(`https://holosol.xyz${path}`), TEST_ENV);
+        expect(r.status).toBe(200);
+        expect(r.headers.get("content-type")).toContain("text/event-stream");
+        expect(r.headers.get("cache-control")).toBe("no-cache, no-transform");
+        expect(r.headers.get("x-accel-buffering")).toBe("no");
+        const txt = await r.text();
+        expect(txt).toContain("event: snapshot");
+      }
+      expect(seenUrls).toEqual([
+        "https://holosol-pulse.jarettrsdunn.workers.dev/pulse",
+        "https://holosol-pulse.jarettrsdunn.workers.dev/pulse/sse",
+        "https://holosol-pulse.jarettrsdunn.workers.dev/sse",
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
