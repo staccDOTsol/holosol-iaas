@@ -63,7 +63,11 @@ impl WaresCache {
         let Some(obj) = val.as_object() else {
             return false;
         };
-        if !obj.contains_key("arena") && !obj.contains_key("claim") && !obj.contains_key("topLiveGames") {
+        if !obj.contains_key("arena")
+            && !obj.contains_key("claim")
+            && !obj.contains_key("topLiveGames")
+            && !obj.contains_key("activeGames")
+        {
             return false;
         }
         let header_str = obj
@@ -102,6 +106,28 @@ pub fn default_wares_body() -> Value {
             "chi1Snapshot": "https://chi1.holosol.xyz/snapshot.tar.bz2",
             "treasuryAta": "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"
         },
+        "activeGames": [
+            {
+                "gameId": "holosol:chi1-fastboot-snapshots",
+                "product": "holosol",
+                "playableNow": true,
+                "activeGameState": {
+                    "network": "solana-mainnet-beta",
+                    "genesisUrl": "https://chi1.holosol.xyz/genesis.tar.bz2",
+                    "snapshotUrl": "https://chi1.holosol.xyz/snapshot.tar.bz2",
+                    "incrementalUrl": "https://chi1.holosol.xyz/incremental-snapshot.tar.bz2",
+                    "manifestUrl": "https://chi1.holosol.xyz/snapshots/latest.json",
+                    "rangeStreaming": true
+                },
+                "equilibrium": {
+                    "strategy": "DIRECT_RANGE_STREAM_COMPACT_SNAPSHOT_AND_LOCAL_RPC",
+                    "fullSnapshotCostCredits": 200,
+                    "incrementalSnapshotCostCredits": 20,
+                    "verifyCurl": "curl -s https://chi1.holosol.xyz/snapshots/latest.json"
+                },
+                "x402Endpoint": "https://chi1.holosol.xyz/snapshot.tar.bz2"
+            }
+        ],
         "topEvHeader": DEFAULT_TOP_EV_HEADER,
         "source": "fallback"
     })
@@ -166,12 +192,33 @@ pub async fn wares_headers_middleware(
     resp
 }
 
-/// Inserts `"wares"` cleanly into a JSON object value (for 402/404 response bodies).
+/// Inserts `"wares"` cleanly into a JSON object value (for 402/404 response bodies),
+/// enriching fallback `activeGames[0].activeGameState` with this node's live slot & health.
 pub fn inject_wares_into_json(mut body: Value, state: &AppState) -> Value {
     if let Some(obj) = body.as_object_mut() {
-        obj.insert("wares".into(), state.wares.body());
+        obj.insert("wares".into(), enrich_wares_with_live_slot(state.wares.body(), state));
     }
     body
+}
+
+pub fn enrich_wares_with_live_slot(mut wares: Value, state: &AppState) -> Value {
+    if wares.get("source").and_then(|v| v.as_str()) == Some("fallback") {
+        let live_slot = state
+            .leaf_health
+            .iter()
+            .filter(|e| e.healthy)
+            .map(|e| e.slot)
+            .max()
+            .unwrap_or(0);
+        if let Some(arr) = wares.get_mut("activeGames").and_then(|v| v.as_array_mut())
+            && let Some(first) = arr.first_mut()
+            && let Some(gs) = first.get_mut("activeGameState").and_then(|v| v.as_object_mut())
+        {
+            gs.insert("slot".into(), json!(live_slot));
+            gs.insert("node".into(), json!(state.cfg.node_id));
+        }
+    }
+    wares
 }
 
 #[cfg(test)]
