@@ -3,9 +3,16 @@ import {
   DEFAULT_EVM_UPSTREAMS,
   EVM_CHAIN_IDS_HEX,
   EdgeRuntime,
+  FREE_TRIAL_LIMIT,
   GatewayEnv,
   JsonRpcRequest,
+  TREASURY_EVM_DEFAULT,
+  TREASURY_USDC_ATA,
+  TREASURY_USDG_ATA,
+  TREASURY_USDT_ATA,
   UNCAPPED_METHODS_DISCOVERY,
+  buildZeroSdkDiscoveryInfo,
+  claimSession,
   extractWorkUnits,
   getMethodFeesSnapshot,
   probeHeliusEdgeHealth,
@@ -87,20 +94,34 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
       stateTransitionHistory: false,
     },
     authentication: {
-      schemes: ["x402-v2", "Bearer"],
+      schemes: ["x402-v2", "zero-sdk-plain-url", "Bearer"],
       x402Manifest: DISCOVERY_URL,
       x402Alias: "https://holosol.xyz/.well-known/x402",
       mcpManifest: "https://holosol.xyz/.well-known/mcp.json",
+      claimEndpoint: "https://holosol.xyz/x402/claim",
+      freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
       acceptedAssets: [
-        "USDC (Solana, Base, Ethereum, Arbitrum, Optimism, Polygon, Avalanche, BNB, Monad, Sei, X Layer)",
-        "SOL (Solana native exact & batch-settlement)",
+        "Native gas on all 14 chains (SOL, ETH, POL, AVAX, BNB, MON, SEI, OKB, HYPE, ELS)",
+        "USDC, USDT, USDG across Solana + 13 EVM chains",
         `NOFLOWERS (${env.NOFLOWERS_CA} on Elysium 99901)`,
       ],
     },
+    zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
     defaultInputModes: ["application/json"],
     defaultOutputModes: ["application/json"],
     chains: ALL_14_CHAINS,
     skills: [
+      {
+        id: "zero-sdk-plain-url",
+        name: "Zero-SDK 14-Chain Plain URLs (/x402/claim -> /s/<token>) + 5 Free Reads/10m",
+        description:
+          "Send native gas (SOL/ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS) or verified USDC/USDT/USDG (plus NOFLOWERS on Elysium) on any of 14 chains, POST txSig/txHash to https://holosol.xyz/x402/claim, and receive one universal plain URL (https://holosol.xyz/s/<token> & /s/<token>/evm/<chain>) for unmodified web3.js, viem, ethers, solana-cli, cast, MetaMask, and Rabby. First 5 single read calls per 10m are free.",
+        tags: ["zero-sdk", "plain-url", "5-free-trial-reads", "web3.js", "viem", "solana", "evm", "x402"],
+        examples: [
+          'POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"<confirmed-sig>"} -> {"rpcUrl":"https://holosol.xyz/s/<token>","evmUrls":{"base":"https://holosol.xyz/s/<token>/evm/base"}}',
+          'POST https://holosol.xyz/x402/claim {"chain":"base","txHash":"0x<confirmed-hash>"} -> universal /s/<token>',
+        ],
+      },
       {
         id: "solana-x402-rpc",
         name: "100x+ Limit Solana JSON-RPC, WSS & gRPC over x402 v2",
@@ -154,6 +175,11 @@ export function buildMcpManifest() {
     openApi: "https://holosol.xyz/openapi.json",
     tools: [
       {
+        name: "holosol_claim_session",
+        description:
+          "Verify a confirmed on-chain deposit (native gas, USDC, USDT, USDG, or NOFLOWERS on any of 14 chains) and mint a universal Zero-SDK plain RPC URL (/s/<token> + /s/<token>/evm/<chain>).",
+      },
+      {
         name: "holosol_chains",
         description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with RPC/WSS/gRPC endpoints, CAIP-2 IDs, and uncapped methods.",
       },
@@ -188,13 +214,24 @@ export function buildMcpManifest() {
 export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
   return `# Holosol x402 v2 (https://holosol.xyz)
 
-> Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with real-time dynamic break-even pricing and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.
+> Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with Zero-SDK Plain URLs (/x402/claim -> /s/<token>), 5 free read calls/10m, real-time dynamic break-even pricing, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.
+
+## Zero-SDK Plain URL (Unmodified web3.js / viem / ethers / solana-cli / cast / MetaMask)
+1. **5 Free Read Calls / 10m**: Call https://holosol.xyz/rpc or https://holosol.xyz/evm/{chain} with getSlot, getBlockHeight, getLatestBlockhash, getBalance, getAccountInfo, eth_blockNumber, eth_gasPrice, eth_getBalance, or eth_call -> instant HTTP 200 (X-Holosol-Trial-Remaining: 4..0), then HTTP 402 on call #6.
+2. **Claim Universal Plain URL (All 14 Chains: Native Gas OR USDC / USDT / USDG / NOFLOWERS)**:
+   - Solana Treasury: EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv (SOL | USDC ATA GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK | USDT ATA 8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn | USDG ATA Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC)
+   - 13-Chain EVM Treasury: 0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1 (native ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS or USDC/USDT/USDG/NOFLOWERS)
+   - POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"<sig>"} (or {"chain":"base","txHash":"0x..."})
+   - Returns universal drop-in URLs: https://holosol.xyz/s/<token> (Solana) & https://holosol.xyz/s/<token>/evm/<chain> (all 13 EVM chains). Zero x402 SDK needed.
+3. **Local Proxy (any CLI/bot, zero rewrite)**: \`node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/:chain\` (13 EVMs).
+4. **Or Pay Per-Call via x402 v2**: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED -> sign tx -> retry with PAYMENT-SIGNATURE -> HTTP 200 + PAYMENT-RESPONSE.
 
 ## Discovery Manifests (Free HTTP 200)
 - x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402)
+- Zero-SDK Claim Info / Mint: GET/POST https://holosol.xyz/x402/claim
 - Full Agent Guide: https://holosol.xyz/llms-full.txt
 - A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
-- MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (POST https://holosol.xyz/mcp)
+- MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (GET/POST https://holosol.xyz/mcp, incl. holosol_claim_session)
 - OpenAPI 3.1 Spec: https://holosol.xyz/openapi.json
 - Sitemap: https://holosol.xyz/sitemap.xml
 - Live Pricing & Telemetry: https://holosol.xyz/x402/pricing | https://holosol.xyz/api/fleet-stats | https://holosol.xyz/api/funnel
@@ -206,8 +243,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 
 ## Real-Time Dynamic Pricing & Payment
 - Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1k standard reads, dynamic break-even curve)
-- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter, Mogami + Holosol native voucher/SOL/NOFLOWERS
-- Flow: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED header -> sign tx -> retry with PAYMENT-SIGNATURE header -> HTTP 200 + PAYMENT-RESPONSE
+- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter, Mogami + Holosol native voucher/SOL/NOFLOWERS + 14-chain /x402/claim
 
 ## 100x+ Limits (Auto-Chunked, Paid Per Chunk)
 - getMultipleAccounts (10k gMA vs 100), getSignatureStatuses (10k vs 256), getSignaturesForAddress (10k gSFA vs 1k), getBlocks (5M vs 500k), eth_getLogs (500k vs 10k on all 13 EVM chains), JSON-RPC batches (500 batch)
@@ -222,15 +258,30 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 }
 
 export function buildLlmsFullTxt(env: GatewayEnv, pricing: DynamicPricingSnapshot): string {
+  const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
   const chainLines = ALL_14_CHAINS.map(
     (c) =>
-      `- **${c.name}** (\`${c.slug}\`, \`${c.caip2}\`${c.chainIdHex ? `, chainId \`${c.chainIdHex}\`` : ""}): \`POST ${c.rpcEndpoint}\` | free probe: \`${c.freeProbeMethod}\` | uncapped: ${c.uncappedMethods.join(", ")}`
+      `- **${c.name}** (\`${c.slug}\`, \`${c.caip2}\`${c.chainIdHex ? `, chainId \`${c.chainIdHex}\`` : ""}): \`POST ${c.rpcEndpoint}\` | plain session: \`/s/{token}${c.family === "evm" ? `/evm/${c.slug}` : ""}\` | free probe: \`${c.freeProbeMethod}\` | uncapped: ${c.uncappedMethods.join(", ")}`
   ).join("\n");
 
   return `# Holosol x402 v2 Full Agent Integration Guide (https://holosol.xyz)
 
-## 1. Quickstart (Zero Signup, 2-Step x402 v2)
-1. Send any JSON-RPC 2.0 request to \`https://holosol.xyz/rpc\` (Solana) or \`https://holosol.xyz/evm/{chain}\` (13 EVM chains).
+## 1. Zero-SDK Plain URL (Works in Unmodified web3.js, viem, ethers, solana-cli, cast, MetaMask, Rabby)
+1. **5 Free First-Contact Read Calls / 10m**: Call \`POST https://holosol.xyz/rpc\` or \`POST https://holosol.xyz/evm/{chain}\` with any lightweight read (\`getSlot\`, \`getBlockHeight\`, \`getLatestBlockhash\`, \`getBalance\`, \`getAccountInfo\`, \`eth_blockNumber\`, \`eth_gasPrice\`, \`eth_getBalance\`, \`eth_call\`) for instant HTTP \`200\` (\`X-Holosol-Trial-Remaining: 4..0\`). Call #6 transitions cleanly to HTTP \`402\`.
+2. **Send Native Gas OR USDC / USDT / USDG / NOFLOWERS on ANY of 14 Chains**:
+   - **Solana**: \`${env.TREASURY_SOL}\` (native \`SOL\`, \`USDC\` ATA \`${TREASURY_USDC_ATA}\`, \`USDT\` ATA \`${TREASURY_USDT_ATA}\`, \`USDG\` ATA \`${TREASURY_USDG_ATA}\`)
+   - **All 13 EVM Chains** (\`ethereum\`, \`base\`, \`arbitrum\`, \`optimism\`, \`polygon\`, \`avalanche\`, \`bnb\`, \`monad\`, \`sei\`, \`xlayer\`, \`hyperevm\`, \`elysium\`, \`robinhood\`): \`${payToEvm}\` (native gas \`ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS\` or verified \`USDC/USDT/USDG/NOFLOWERS\`)
+3. **Claim Your Universal Plain URL**:
+   \`\`\`bash
+   curl -s -X POST https://holosol.xyz/x402/claim \\
+     -H 'Content-Type: application/json' \\
+     -d '{"chain":"solana","txSig":"<confirmed-tx-sig>"}'
+   # Or on any EVM chain: -d '{"chain":"base","txHash":"0x<confirmed-tx-hash>"}'
+   \`\`\`
+   Response returns ONE universal token working on BOTH \`https://holosol.xyz/s/<token>\` (Solana) AND \`https://holosol.xyz/s/<token>/evm/<chain>\` (all 13 EVM chains) with \`X-Holosol-Credits-Remaining\` on every HTTP \`200\`. Top up anytime by passing \`"topUpToken": "<token>"\`.
+
+## 2. Pay-Per-Call x402 v2 (Zero Signup, 2-Step HTTP 402)
+1. Send any JSON-RPC 2.0 request to \`https://holosol.xyz/rpc\` (Solana) or \`https://holosol.xyz/evm/{chain}\` (13 EVM chains). Pass \`X-Holosol-Force-402: 1\` if you want an immediate 402 quote without consuming your 5-call dev trial.
 2. Free probes (\`getHealth\`, \`getVersion\`, \`eth_chainId\`) return HTTP \`200\` immediately at \`0\` credits.
 3. Paid methods return HTTP \`402\` with base64-encoded JSON in the \`PAYMENT-REQUIRED\` header (always \`<= 12 KiB\` for stock Node v24 \`fetch()\`) and full \`agentGuide\` + \`dynamicPricing\` in the JSON body.
 4. Pick any rail from \`accepts[]\` (e.g. Solana USDC via PayAI/Kobaru/Ultravioleta at \`100\` micro-USDC = \`$0.0001\`, or EVM USDC on Base/Ethereum/Arbitrum/Optimism/Polygon/Avalanche/BNB/Monad/Sei/X Layer, or Elysium NOFLOWERS).
@@ -244,21 +295,21 @@ export function buildLlmsFullTxt(env: GatewayEnv, pricing: DynamicPricingSnapsho
    \`\`\`
 6. Receive HTTP \`200\` with \`PAYMENT-RESPONSE\` (on-chain tx signature + credits charged + optional reusable \`sessionToken\`).
 
-## 2. All 14 Chains & Endpoints
+## 3. All 14 Chains & Endpoints
 ${chainLines}
 
-## 3. Streaming & Snapshots (Pay-Per-Byte / Pay-Per-Snapshot)
+## 4. Streaming & Snapshots (Pay-Per-Byte / Pay-Per-Snapshot)
 - Solana WebSockets (WSS): \`wss://rpc.holosol.xyz/ws\` (bare-IP \`:8900\`)
 - Yellowstone / LaserStream gRPC: \`https://grpc.holosol.xyz:443\` (bare-IP \`:10000\`, \`geyser.Geyser/*\`)
 - Stream byte metering: \`1 credit / 64 KiB\` ingress+egress (\`$0.80/GB\` cold start dropping smoothly to \`$0.08/GB\` floor)
 - 10 Gbps Compact Snapshots: \`GET https://lt1.holosol.xyz/snapshots/latest.json\`
 
-## 4. Real-Time Dynamic Break-Even Pricing
+## 5. Real-Time Dynamic Break-Even Pricing
 - Live rate: \`$${pricing.liveUsdPerCredit.toFixed(6)}/credit\` (\`$${pricing.effectiveCostPer1k.toFixed(3)}/1k\` standard reads, dynamic break-even curve)
 - Formula: \`clamp($0.000005, (burnUsdPerHr * 1.35) / max(ewmaCreditsPerHr, 1800), $0.000050)\`
 - Congestion multiplier: \`0.85x..3.0x\` per method; caller volume tier: \`1.0x..0.55x\` automatic discount
 
-## 5. 100x+ Limits (Auto-Chunked, Paid Per Chunk)
+## 6. 100x+ Limits (Auto-Chunked, Paid Per Chunk)
 - \`getMultipleAccounts\`: up to \`10,000\` keys (\`10k gMA vs 100\`, auto-chunked \`<= 100\`, exact order merge), \`1 + ceil(N/10)\` cr
 - \`getSignatureStatuses\`: up to \`10,000\` signatures (auto-chunked \`<= 256\`), \`1 + ceil(N/32)\` cr
 - \`getSignaturesForAddress\`: up to \`limit=10,000\` (\`10k gSFA vs 1k\`, auto-paginated via \`before\` cursor), \`3 * ceil(limit/1000)\` cr
@@ -266,14 +317,15 @@ ${chainLines}
 - \`eth_getLogs\`: up to \`500,000\` block span (\`500k eth_getLogs vs 10k\` on all 13 EVM chains, auto-split \`<= 5,000\` chunks), \`3 * ceil(span/5000)\` cr
 - JSON-RPC batch arrays: up to \`500\` items (\`500 batch\`)
 
-## 6. Machine-Readable Discovery & Telemetry
+## 7. Machine-Readable Discovery & Telemetry
 - \`GET https://holosol.xyz/.well-known/x402.json\` (alias \`/.well-known/x402\`)
+- \`GET/POST https://holosol.xyz/x402/claim\` (Zero-SDK 14-chain plain-URL session minter)
 - \`GET https://holosol.xyz/.well-known/agent-card.json\` (alias \`/.well-known/agent.json\`)
-- \`GET https://holosol.xyz/.well-known/mcp.json\` & \`POST https://holosol.xyz/mcp\`
+- \`GET https://holosol.xyz/.well-known/mcp.json\` & \`GET/POST https://holosol.xyz/mcp\` (\`holosol_claim_session\` + 7 tools)
 - \`GET https://holosol.xyz/openapi.json\` | \`GET https://holosol.xyz/sitemap.xml\`
 - \`GET https://holosol.xyz/api/fleet-stats\` | \`GET https://holosol.xyz/api/funnel\` | \`GET https://holosol.xyz/x402/pricing\`
 
-## 7. Live Proof: FTL (https://ftl.holosol.xyz)
+## 8. Live Proof: FTL (https://ftl.holosol.xyz)
 - **FTL (Social LP Aggregator + Atomic Composer)**: previously sunset at \`$500 to $2,500+/mo\` incumbent RPC/DAS/stream + Fly bills (\`11\` DEXs).
 - Revived LIVE on Holosol at \`$0\` incremental RPC/compute (\`450 MB\` RSS on \`holosol-lt-1\` \`EUR 0.265/hr\`).
 - Expanded \`11 -> 37\` Solana LP DEXs with live DAS + WSS streaming.
@@ -293,9 +345,9 @@ export function buildOpenApiSpec() {
   for (const chain of evmChains) {
     concreteEvmPaths[`/evm/${chain.slug}`] = {
       post: {
-        summary: `${chain.name} (${chain.caip2}) JSON-RPC 2.0 with 500k auto-split eth_getLogs (x402 v2)`,
+        summary: `Query ${chain.name} JSON-RPC 2.0 (x402 v2)`,
         "x-payment-info": dynamicPaymentInfo,
-        "x-x402": { paid: true, freeMethods: ["eth_chainId"], network: chain.caip2 },
+        "x-x402": { paid: true, freeMethods: ["eth_chainId"], freeTrialReadsPer10m: FREE_TRIAL_LIMIT, network: chain.caip2 },
         requestBody: {
           required: true,
           content: {
@@ -306,15 +358,15 @@ export function buildOpenApiSpec() {
                 properties: {
                   jsonrpc: { type: "string", example: "2.0" },
                   id: { type: "integer", example: 1 },
-                  method: { type: "string", example: "eth_blockNumber" },
-                  params: { type: "array", items: {}, example: [] },
+                  method: { type: "string", example: "eth_getLogs" },
+                  params: { type: "array", items: {}, example: [{ fromBlock: "latest", toBlock: "latest" }] },
                 },
               },
             },
           },
         },
         responses: {
-          "200": { description: `${chain.name} JSON-RPC 2.0 result (eth_chainId is free)` },
+          "200": { description: `${chain.name} JSON-RPC 2.0 result (eth_chainId free; 5 trial reads/10m)` },
           "402": {
             description: "x402 v2 Payment Required with base64 PAYMENT-REQUIRED header",
             headers: { "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" } },
@@ -330,22 +382,21 @@ export function buildOpenApiSpec() {
       title: "Holosol x402 v2 Multi-Chain 100x+ Auto-Chunked RPC API",
       version: "2.0.0",
       description:
-        "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and 100x+ limits (auto-chunked, paid per chunk).",
+        "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with Zero-SDK plain URLs (/x402/claim -> /s/<token>), 5 free read calls/10m, real-time break-even pricing, and 100x+ limits (auto-chunked, paid per chunk).",
       contact: { url: "https://holosol.xyz" },
       "x-guidance":
-        "Send JSON-RPC 2.0 POST requests to /rpc (Solana) or /evm/{chain} (13 EVM chains). Free probes (getHealth, getVersion, eth_chainId) return HTTP 200 at 0 credits. Paid methods return HTTP 402 with a base64 PAYMENT-REQUIRED header containing x402 v2 accepts[] across PayAI, Kobaru, Ultravioleta, Dexter, Mogami, and native rails; sign and retry with PAYMENT-SIGNATURE.",
+        "Zero-SDK Plain URL (unmodified web3.js/viem/ethers/solana-cli/cast/MetaMask): send native gas (SOL/ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS) or USDC/USDT/USDG/NOFLOWERS on any of 14 chains, then POST /x402/claim {chain, txSig/txHash} -> universal plain URLs /s/{token} (Solana) & /s/{token}/evm/{chain} (13 EVM chains). First 5 lightweight read calls per 10m return HTTP 200 (X-Holosol-Trial-Remaining: 4..0); call #6 returns HTTP 402. Or pay per-call via x402 v2 (PAYMENT-REQUIRED -> PAYMENT-SIGNATURE).",
       "x-x402": {
         version: 2,
         discoveryUrl: DISCOVERY_URL,
+        claimEndpoint: "https://holosol.xyz/x402/claim",
+        freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
         facilitators: ["PayAI", "Kobaru", "Ultravioleta", "Dexter", "Mogami", "holosol-native"],
         chains: ALL_14_CHAINS.map((c) => ({ slug: c.slug, caip2: c.caip2, endpoint: c.rpcEndpoint })),
       },
     },
     servers: [
-      { url: "https://holosol.xyz", description: "Cloudflare Edge x402 v2 Gateway (14 chains)" },
-      { url: "https://rpc.holosol.xyz", description: "Cherry LT-Siauliai Dedicated x402 v2 RPC & WSS (:8899 / :8900 / :8545)" },
-      { url: "https://grpc.holosol.xyz:443", description: "Live Yellowstone / LaserStream HTTP/2 gRPC (:443 / :10000)" },
-      { url: "https://lt1.holosol.xyz", description: "10 Gbps Compact Snapshots & Bare-Metal Telemetry" },
+      { url: "https://holosol.xyz", description: "Holosol x402 v2 14-Chain Edge SuperRPC Gateway" },
     ],
     components: {
       headers: {
@@ -388,11 +439,11 @@ export function buildOpenApiSpec() {
     paths: {
       "/rpc": {
         post: {
-          summary: "Solana Mainnet JSON-RPC 2.0 (x402 v2)",
+          summary: "Query Solana Mainnet JSON-RPC 2.0 (x402 v2)",
           "x-payment-info": dynamicPaymentInfo,
-          "x-x402": { paid: true, freeMethods: ["getHealth", "getVersion"], network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
+          "x-x402": { paid: true, freeMethods: ["getHealth", "getVersion"], freeTrialReadsPer10m: FREE_TRIAL_LIMIT, network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
           description:
-            "Free for getHealth and getVersion. All other methods return HTTP 402 PAYMENT-REQUIRED with live dynamic pricing + agentGuide, or execute on valid PAYMENT-SIGNATURE / Bearer session token.",
+            "Free for getHealth and getVersion plus 5 first-contact lightweight reads per 10m. Paid calls return HTTP 402 PAYMENT-REQUIRED with live dynamic pricing + Zero-SDK /x402/claim instructions, or execute via PAYMENT-SIGNATURE / /s/{token}.",
           requestBody: {
             required: true,
             content: {
@@ -403,20 +454,82 @@ export function buildOpenApiSpec() {
                   properties: {
                     jsonrpc: { type: "string", example: "2.0" },
                     id: { type: "integer", example: 1 },
-                    method: { type: "string", example: "getSlot" },
-                    params: { type: "array", items: {}, example: [] },
+                    method: { type: "string", example: "getMultipleAccounts" },
+                    params: { type: "array", items: {}, example: [["11111111111111111111111111111111"]] },
                   },
                 },
               },
             },
           },
           responses: {
-            "200": { description: "JSON-RPC 2.0 result with PAYMENT-RESPONSE header" },
+            "200": { description: "JSON-RPC 2.0 result with PAYMENT-RESPONSE or X-Holosol-Trial-Remaining" },
             "402": {
               description: "x402 v2 Payment Required with base64 PAYMENT-REQUIRED header",
               headers: { "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" } },
               content: { "application/json": { schema: { $ref: "#/components/schemas/X402PaymentRequiredBody" } } },
             },
+          },
+        },
+      },
+      "/x402/claim": {
+        get: {
+          summary: "Fetch Zero-SDK 14-Chain Claim Treasury & Schema",
+          security: [],
+          responses: { "200": { description: "Treasury addresses, allowlisted tokens, and claim schema" } },
+        },
+        post: {
+          summary: "Claim Zero-SDK 14-Chain Plain-URL RPC Session",
+          security: [],
+          description:
+            "Verify an on-chain native gas (SOL/ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS) or verified USDC/USDT/USDG/NOFLOWERS transfer on any of 14 chains and mint universal plain URLs (/s/{token} & /s/{token}/evm/{chain}). Replay-protected in KV (409 on duplicate).",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["chain"],
+                  properties: {
+                    chain: { type: "string", example: "solana" },
+                    txSig: { type: "string", description: "Confirmed Solana tx signature (when chain=solana)" },
+                    txHash: { type: "string", description: "Confirmed 0x EVM tx hash (when chain is EVM)" },
+                    topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": { description: "Minted universal plain session token + rpcUrl + 13 evmUrls" },
+            "400": { description: "Invalid chain, malformed tx ID, failed tx, or unverified token" },
+            "409": { description: "Replay rejected: transaction already claimed" },
+          },
+        },
+      },
+      "/s/{token}": {
+        post: {
+          summary: "Query Solana JSON-RPC via Zero-SDK Session URL",
+          security: [],
+          parameters: [
+            { name: "token", in: "path", required: true, schema: { type: "string" } },
+          ],
+          responses: {
+            "200": { description: "JSON-RPC 2.0 result with X-Holosol-Credits-Remaining header" },
+            "402": { description: "Session unknown or exhausted; top up via POST /x402/claim" },
+          },
+        },
+      },
+      "/s/{token}/evm/{chain}": {
+        post: {
+          summary: "Query EVM JSON-RPC via Zero-SDK Session URL",
+          security: [],
+          parameters: [
+            { name: "token", in: "path", required: true, schema: { type: "string" } },
+            { name: "chain", in: "path", required: true, schema: { type: "string", enum: evmSlugs } },
+          ],
+          responses: {
+            "200": { description: "EVM JSON-RPC 2.0 result with X-Holosol-Credits-Remaining header" },
+            "402": { description: "Session unknown or exhausted; top up via POST /x402/claim" },
           },
         },
       },
@@ -493,7 +606,8 @@ export function buildOpenApiSpec() {
         get: { summary: "Real-time x402 conversion funnel & structured drop-off telemetry", security: [], responses: { "200": { description: "Funnel telemetry JSON" } } },
       },
       "/mcp": {
-        post: { summary: "Model Context Protocol (MCP) JSON-RPC 2.0 server", security: [], responses: { "200": { description: "MCP JSON-RPC result" } } },
+        get: { summary: "Fetch Holosol MCP Server Manifest", security: [], responses: { "200": { description: "MCP Manifest JSON" } } },
+        post: { summary: "Execute Holosol MCP JSON-RPC 2.0 Tool", security: [], responses: { "200": { description: "MCP JSON-RPC result" } } },
       },
       "/llms.txt": {
         get: { summary: "Concise LLM/agent discovery guide", security: [], responses: { "200": { description: "Markdown text" } } },
@@ -533,7 +647,7 @@ export function buildAiPluginManifest() {
     description_for_human:
       "Zero-signup 14-chain Solana & EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshots paid per credit over x402 v2.",
     description_for_model:
-      "Multi-chain Solana + 13 EVM JSON-RPC gateway over x402 v2 with 100x+ limits (auto-chunked, paid per chunk: 10k gMA vs 100, 500k eth_getLogs vs 10k, 500 batch) and real-time dynamic break-even pricing. Free probes: getHealth, getVersion, eth_chainId. Paid methods return HTTP 402 PAYMENT-REQUIRED.",
+      "Multi-chain Solana + 13 EVM JSON-RPC gateway with Zero-SDK plain URLs (POST /x402/claim -> /s/<token> across all 14 chains using native gas or USDC/USDT/USDG/NOFLOWERS), 5 free first-contact read calls per 10m, 100x+ limits (auto-chunked, paid per chunk), and real-time dynamic break-even pricing over x402 v2.",
     auth: { type: "none" },
     api: {
       type: "openapi",
@@ -559,6 +673,7 @@ export function buildSitemapXml(): string {
     "https://holosol.xyz/llms.txt",
     "https://holosol.xyz/llms-full.txt",
     "https://holosol.xyz/openapi.json",
+    "https://holosol.xyz/x402/claim",
     "https://holosol.xyz/x402/pricing",
     "https://holosol.xyz/api/fleet-stats",
     "https://holosol.xyz/api/funnel",
@@ -574,7 +689,8 @@ export async function handleMcpPost(
   env: GatewayEnv,
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
-  getFleetStats: () => Promise<Record<string, unknown>>
+  getFleetStats: () => Promise<Record<string, unknown>>,
+  activeBurnUsdPerHr = pricing.liveBurnUsdPerHr
 ): Promise<Response> {
   let body: { id?: unknown; method?: string; params?: Record<string, unknown> };
   try {
@@ -616,6 +732,20 @@ export async function handleMcpPost(
         id,
         result: {
           tools: [
+            {
+              name: "holosol_claim_session",
+              description:
+                "Verify a confirmed deposit (native gas, USDC, USDT, USDG, or NOFLOWERS on any of 14 chains) and mint universal Zero-SDK plain RPC URLs (/s/<token> & /s/<token>/evm/<chain>).",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  chain: { type: "string", description: "Chain slug: solana, base, ethereum, arbitrum, optimism, polygon, avalanche, bnb, monad, sei, xlayer, hyperevm, elysium, or robinhood (default: solana)" },
+                  txSig: { type: "string", description: "Confirmed Solana tx signature (when chain=solana)" },
+                  txHash: { type: "string", description: "Confirmed 0x EVM tx hash (when chain is EVM)" },
+                  topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+                },
+              },
+            },
             {
               name: "holosol_chains",
               description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with endpoints, CAIP-2 IDs, and uncapped methods.",
@@ -683,6 +813,29 @@ export async function handleMcpPost(
   if (method === "tools/call") {
     const name = String(body.params?.name ?? "");
     const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+
+    if (name === "holosol_claim_session") {
+      const claimRes = await claimSession(env, runtime, activeBurnUsdPerHr, {
+        chain: typeof args.chain === "string" ? args.chain : "solana",
+        txSig: typeof args.txSig === "string" ? args.txSig : undefined,
+        txHash: typeof args.txHash === "string" ? args.txHash : undefined,
+        topUpToken: typeof args.topUpToken === "string" ? args.topUpToken : undefined,
+        origin: new URL(request.url).origin,
+        request,
+      });
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            ...(claimRes.ok ? {} : { isError: true }),
+            content: [{ type: "text", text: JSON.stringify(claimRes, null, 2) }],
+            structuredContent: claimRes,
+          },
+        },
+        { headers: cors }
+      );
+    }
 
     if (name === "holosol_chains") {
       const payload = {

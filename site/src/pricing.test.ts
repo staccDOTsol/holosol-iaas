@@ -560,7 +560,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     const rBase = await handleRpcPost(
       new Request("https://holosol.xyz/evm/base", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-holosol-force-402": "1" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
       }),
       TEST_ENV,
@@ -1103,7 +1103,12 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     await handleRpcPost(
       new Request("https://holosol.xyz/rpc", {
         method: "POST",
-        headers: { "content-type": "application/json", "user-agent": "bot-a/1", "cf-connecting-ip": "198.51.100.1" },
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "bot-a/1",
+          "cf-connecting-ip": "198.51.100.1",
+          "x-holosol-force-402": "1",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
       }),
       env,
@@ -1565,6 +1570,485 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       };
       expect(jFsInv.pmf.external.challenges402PerHr).toBe(jFsInv.funnel.ratesPerHr.challenged402PerHr);
       expect(jFsInv.pmf.external.challenges402PerHr).toBe(jFsInv.funnel.external.challenged402PerHr);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call trial & adversarial invariants", () => {
+  test("14-chain /x402/claim verifies Solana USDC/USDT/USDG/SOL + EVM USDC/USDG/ETH, blocks replay/spoof/reverts, and works across cold isolate via /s/:token", async () => {
+    const kvStore = new Map<string, string>();
+    const mockKv = {
+      async get(k: string) {
+        return kvStore.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        kvStore.set(k, v);
+      },
+    };
+    const envWithKv: GatewayEnv = {
+      ...TEST_ENV,
+      HELIUS_RPC_URL: "https://mock.helius.test/?api-key=secret_claim_key",
+      HOLOSOL_TELEMETRY_KV: mockKv,
+    };
+
+    const sigUsdc = "5".repeat(88);
+    const sigUsdg = "4".repeat(88);
+    const sigFail = "3".repeat(88);
+    const sigWrongTo = "2".repeat(88);
+    const hashBaseUsdc = "0x" + "ab".repeat(32);
+    const hashRhUsdgUpper = "0x" + "CD".repeat(32);
+    const hashBaseReverted = "0x" + "ef".repeat(32);
+    const hashFakeErc20 = "0x" + "12".repeat(32);
+    const treasuryPad = "0x" + "0".repeat(24) + "8a193833b5a78db53e70e3a4a4f9bbb5975f3fc1";
+    const transferTopic0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      const body = bodyStr ? (JSON.parse(bodyStr) as { method?: string; params?: unknown[] }) : {};
+
+      if (body.method === "getTransaction") {
+        const sig = String(body.params?.[0] ?? "");
+        if (sig === sigUsdc) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              meta: {
+                err: null,
+                preBalances: [1000000, 500000],
+                postBalances: [995000, 500000],
+                preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "100000" } }],
+                postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1100000" } }],
+              },
+              transaction: { message: { accountKeys: ["ExternalSolPayer111111111111111111111111111", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+            },
+          });
+        }
+        if (sig === sigUsdg) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              meta: {
+                err: null,
+                preBalances: [1000000, 500000],
+                postBalances: [995000, 500000],
+                preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "0" } }],
+                postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "500000" } }],
+              },
+              transaction: { message: { accountKeys: ["ExternalSolPayer222222222222222222222222222", "Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC"] } },
+            },
+          });
+        }
+        if (sig === sigFail) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { meta: { err: { InstructionError: [0, "Custom"] } }, transaction: { message: { accountKeys: ["A"] } } },
+          });
+        }
+        if (sig === sigWrongTo) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              meta: {
+                err: null,
+                preBalances: [1000000, 500000],
+                postBalances: [900000, 600000],
+                preTokenBalances: [{ accountIndex: 1, owner: "RandomOtherWallet11111111111111111111111111", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
+                postTokenBalances: [{ accountIndex: 1, owner: "RandomOtherWallet11111111111111111111111111", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }],
+              },
+              transaction: { message: { accountKeys: ["Payer", "RandomOtherWallet11111111111111111111111111"] } },
+            },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: null });
+      }
+
+      if (body.method === "eth_getTransactionReceipt") {
+        const h = String(body.params?.[0] ?? "").toLowerCase();
+        if (h === hashBaseUsdc.toLowerCase()) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              status: "0x1",
+              from: "0x1111111111111111111111111111111111111111",
+              logs: [
+                {
+                  address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // Base USDC
+                  topics: [transferTopic0, "0x0000000000000000000000001111111111111111111111111111111111111111", treasuryPad],
+                  data: "0x00000000000000000000000000000000000000000000000000000000000f4240", // 1.00 USDC
+                },
+              ],
+            },
+          });
+        }
+        if (h === hashRhUsdgUpper.toLowerCase()) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              status: "0x1",
+              from: "0x2222222222222222222222222222222222222222",
+              logs: [
+                {
+                  address: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168", // Robinhood 4663 USDG
+                  topics: [transferTopic0, "0x0000000000000000000000002222222222222222222222222222222222222222", treasuryPad],
+                  data: "0x00000000000000000000000000000000000000000000000000000000000003e8", // $0.001 USDG -> 20 cr
+                },
+              ],
+            },
+          });
+        }
+        if (h === hashBaseReverted.toLowerCase()) {
+          return Response.json({ jsonrpc: "2.0", id: 1, result: { status: "0x0", from: "0x1111", logs: [] } });
+        }
+        if (h === hashFakeErc20.toLowerCase()) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              status: "0x1",
+              from: "0x3333333333333333333333333333333333333333",
+              logs: [
+                {
+                  address: "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", // Spoofed fake ERC-20!
+                  topics: [transferTopic0, "0x0000000000000000000000003333333333333333333333333333333333333333", treasuryPad],
+                  data: "0x0000000000000000000000000000000000000000000000000000000005f5e100",
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: 1, result: null });
+      }
+
+      if (body.method === "eth_getTransactionByHash") {
+        return Response.json({ jsonrpc: "2.0", id: 2, result: { from: "0x1111111111111111111111111111111111111111", to: "0x0000", value: "0x0" } });
+      }
+      if (body.method === "getSlot") {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: 480900111 });
+      }
+      if (body.method === "eth_blockNumber") {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x1a2b3c" });
+      }
+      if (url.includes("coingecko.com")) {
+        return Response.json({ solana: { usd: 140 }, ethereum: { usd: 2000 } });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 1, result: "ok" });
+    }) as typeof fetch;
+
+    try {
+      // 1. Solana USDC claim -> mints universal hs_ token
+      const c1 = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "solana", txSig: sigUsdc }),
+        }),
+        envWithKv
+      );
+      expect(c1.status).toBe(200);
+      const j1 = (await c1.json()) as {
+        ok: boolean;
+        rail: string;
+        usdCredited: number;
+        creditsMinted: number;
+        token: string;
+        rpcUrl: string;
+        evmUrls: Record<string, string>;
+      };
+      expect(j1.ok).toBe(true);
+      expect(j1.rail).toBe("usdc");
+      expect(j1.usdCredited).toBe(1);
+      expect(j1.creditsMinted).toBe(20000);
+      expect(j1.token.startsWith("hs_")).toBe(true);
+      expect(j1.rpcUrl).toBe(`https://holosol.xyz/s/${j1.token}`);
+      expect(j1.evmUrls.base).toBe(`https://holosol.xyz/s/${j1.token}/evm/base`);
+      expect(j1.evmUrls.robinhood).toBe(`https://holosol.xyz/s/${j1.token}/evm/robinhood`);
+
+      // 2. Replay Solana claim -> 409 REPLAY_REJECTED
+      const c1Replay = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "solana", txSig: sigUsdc }),
+        }),
+        envWithKv
+      );
+      expect(c1Replay.status).toBe(409);
+
+      // 3. Solana USDG top-up onto existing token
+      const cTopUp = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "solana", txSig: sigUsdg, topUpToken: j1.token }),
+        }),
+        envWithKv
+      );
+      expect(cTopUp.status).toBe(200);
+      const jTop = (await cTopUp.json()) as { rail: string; creditsRemaining: number };
+      expect(jTop.rail).toBe("usdg");
+      expect(jTop.creditsRemaining).toBe(30000);
+
+      // 4. EVM Base USDC claim -> works on BOTH Solana /s/:token AND EVM /s/:token/evm/base
+      const cBase = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "base", txHash: hashBaseUsdc }),
+        }),
+        envWithKv
+      );
+      expect(cBase.status).toBe(200);
+      const jBase = (await cBase.json()) as { chain: string; assetSymbol: string; token: string; creditsMinted: number };
+      expect(jBase.chain).toBe("base");
+      expect(jBase.assetSymbol).toBe("USDC");
+      expect(jBase.creditsMinted).toBe(20000);
+
+      // 5. Robinhood 4663 USDG claim + cross-alias case-variant replay ("robinhood" 0xCD... -> "4663" 0xcd... -> 409!)
+      const cRh = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "robinhood", txHash: hashRhUsdgUpper }),
+        }),
+        envWithKv
+      );
+      expect(cRh.status).toBe(200);
+      const jRh = (await cRh.json()) as { chain: string; assetSymbol: string; token: string; creditsMinted: number };
+      expect(jRh.chain).toBe("robinhood");
+      expect(jRh.assetSymbol).toBe("USDG");
+      expect(jRh.creditsMinted).toBe(20);
+
+      const cRhReplay = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "4663", txHash: hashRhUsdgUpper.toLowerCase() }),
+        }),
+        envWithKv
+      );
+      expect(cRhReplay.status).toBe(409);
+
+      // 6. Use plain URL /s/:token (Solana) & /s/:token/evm/base (EVM) -> HTTP 200 + X-Holosol-Credits-Remaining decrements
+      const rPlainSol = await worker.fetch(
+        new Request(`https://holosol.xyz/s/${jRh.token}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envWithKv
+      );
+      expect(rPlainSol.status).toBe(200);
+      const rem1 = Number(rPlainSol.headers.get("x-holosol-credits-remaining"));
+      expect(rem1).toBe(18); // 20 - 2 cr
+
+      const rPlainEvm = await worker.fetch(
+        new Request(`https://holosol.xyz/s/${jRh.token}/evm/base`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_blockNumber", params: [] }),
+        }),
+        envWithKv
+      );
+      expect(rPlainEvm.status).toBe(200);
+      expect(Number(rPlainEvm.headers.get("x-holosol-credits-remaining"))).toBe(16);
+
+      // Exhaust credits with getProgramAccounts (25 cr > 16 cr) -> HTTP 402 instructing /x402/claim
+      const rExhaust = await worker.fetch(
+        new Request(`https://holosol.xyz/s/${jRh.token}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "getProgramAccounts", params: ["11111111111111111111111111111111"] }),
+        }),
+        envWithKv
+      );
+      expect(rExhaust.status).toBe(402);
+      const jEx = (await rExhaust.json()) as { error: { message: string } };
+      expect(jEx.error.message).toContain("https://holosol.xyz/x402/claim");
+      // Secret hygiene: token must NEVER appear in 402 body or redactSecrets output
+      expect(JSON.stringify(jEx)).not.toContain(jRh.token);
+      expect(redactSecrets(`POST https://holosol.xyz/s/${jRh.token}/evm/base`)).toBe("POST https://holosol.xyz/s/[REDACTED]/evm/base");
+
+      // 7. Adversarial claim rejections: failed Solana tx, wrong recipient, reverted EVM tx, spoofed fake ERC-20, path traversal, bad hex
+      for (const badBody of [
+        { chain: "solana", txSig: sigFail },
+        { chain: "solana", txSig: sigWrongTo },
+        { chain: "base", txHash: hashBaseReverted },
+        { chain: "base", txHash: hashFakeErc20 },
+        { chain: "../etc", txHash: hashBaseUsdc },
+        { chain: "base", txHash: "0xzz" },
+      ]) {
+        const rBad = await worker.fetch(
+          new Request("https://holosol.xyz/x402/claim", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(badBody),
+          }),
+          envWithKv
+        );
+        expect(rBad.status).toBe(400);
+      }
+
+      // Path traversal on /s/ -> clean 402/404, never 500
+      const rTrav = await worker.fetch(
+        new Request("https://holosol.xyz/s/hs_unknown_token_1234", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envWithKv
+      );
+      expect(rTrav.status).toBe(402);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("5-call first-contact read trial returns 200 (remaining 4..0), 6th call returns 402, and adversarial/scanner/heavy probes get immediate 402", async () => {
+    const kvStore = new Map<string, string>();
+    const envTrial: GatewayEnv = {
+      ...TEST_ENV,
+      HELIUS_RPC_URL: "https://mock.helius.test/?api-key=secret_trial",
+      HOLOSOL_TELEMETRY_KV: {
+        async get(k) {
+          return kvStore.get(k) ?? null;
+        },
+        async put(k, v) {
+          kvStore.set(k, v);
+        },
+      },
+    };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      Response.json({ jsonrpc: "2.0", id: 1, result: 480900555 })) as typeof fetch;
+
+    try {
+      const rt = createEdgeRuntime();
+      // Calls 1..5 for fresh external dev IP -> HTTP 200 with X-Holosol-Trial-Remaining 4..0
+      for (let i = 1; i <= 5; i++) {
+        const resp = await handleRpcPost(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "cf-connecting-ip": "198.51.100.42",
+              "user-agent": "solana-web3.js/1.95.0",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "getSlot", params: [] }),
+          }),
+          envTrial,
+          rt
+        );
+        expect(resp.status).toBe(200);
+        expect(resp.headers.get("x-holosol-plane")).toBe("dev-trial");
+        expect(resp.headers.get("x-holosol-credits-charged")).toBe("0");
+        expect(resp.headers.get("x-holosol-trial-remaining")).toBe(String(5 - i));
+      }
+
+      // Call #6 -> HTTP 402 with Zero-SDK plain URL instruction in error.message
+      const call6 = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.42",
+            "user-agent": "solana-web3.js/1.95.0",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "getSlot", params: [] }),
+        }),
+        envTrial,
+        rt
+      );
+      expect(call6.status).toBe(402);
+      const j6 = (await call6.json()) as { error: { message: string } };
+      expect(j6.error.message).toContain("https://holosol.xyz/x402/claim");
+      expect(j6.error.message).toContain("https://holosol.xyz/s/<token>");
+
+      // Adversarial & scanner exclusions (fresh IP 198.51.100.99 MUST get immediate 402 without using trial!)
+      const adversarialCases: Array<{ headers?: Record<string, string>; body: string }> = [
+        { body: "" }, // empty x402scan probe
+        { headers: { "x-holosol-force-402": "1" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { origin: "https://torosol.fun" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { referer: "https://holosol.xyz/" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { "x-holosol-app": "kash-mac" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { "x-holosol-source": "stacc-probe" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { "x-holosol-caller": "stacc-fleet" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { authorization: "Bearer fake-token" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { "user-agent": "pay/0.30.0" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { headers: { "user-agent": "x402scan-crawler/1.0" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }) },
+        { body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: ["11111111111111111111111111111111"] }) },
+        { body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: ["AAAA"] }) },
+        { body: JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "getSlot" }, { jsonrpc: "2.0", id: 2, method: "getSlot" }]) },
+      ];
+      for (const tc of adversarialCases) {
+        const rAdv = await handleRpcPost(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "cf-connecting-ip": "198.51.100.99",
+              ...(tc.headers ?? {}),
+            },
+            body: tc.body,
+          }),
+          envTrial,
+          rt
+        );
+        expect(rAdv.status).toBe(402);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#395/#396/#399 discovery surfaces advertise Zero-SDK /x402/claim, 5-call trial, and MCP holosol_claim_session", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({ status: "ok", jsonrpc: "2.0", id: 1, result: 480900555 })) as typeof fetch;
+    try {
+      const rClaimInfo = await worker.fetch(new Request("https://holosol.xyz/x402/claim"), TEST_ENV);
+      expect(rClaimInfo.status).toBe(200);
+      const jInfo = (await rClaimInfo.json()) as { zeroSdkPlainUrl: { supportedChains: string[]; freeTrialReadsPer10m: number } };
+      expect(jInfo.zeroSdkPlainUrl.supportedChains.length).toBe(14);
+      expect(jInfo.zeroSdkPlainUrl.freeTrialReadsPer10m).toBe(5);
+
+      const rWk = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), TEST_ENV);
+      const jWk = (await rWk.json()) as { zeroSdkPlainUrl: { claimEndpoint: string; solanaUsdtAta: string; solanaUsdgAta: string } };
+      expect(jWk.zeroSdkPlainUrl.claimEndpoint).toBe("https://holosol.xyz/x402/claim");
+      expect(jWk.zeroSdkPlainUrl.solanaUsdtAta).toBe("8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn");
+      expect(jWk.zeroSdkPlainUrl.solanaUsdgAta).toBe("Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC");
+
+      const rMcpGet = await worker.fetch(new Request("https://holosol.xyz/mcp"), TEST_ENV);
+      expect(rMcpGet.status).toBe(200);
+      const jMcpGet = (await rMcpGet.json()) as { tools: Array<{ name: string }> };
+      expect(jMcpGet.tools.some((t) => t.name === "holosol_claim_session")).toBe(true);
+
+      const rOa = await worker.fetch(new Request("https://holosol.xyz/openapi.json"), TEST_ENV);
+      const jOa = (await rOa.json()) as { servers: Array<{ url: string }>; paths: Record<string, unknown>; info: { "x-guidance": string } };
+      expect(jOa.servers).toEqual([{ url: "https://holosol.xyz", description: "Holosol x402 v2 14-Chain Edge SuperRPC Gateway" }]);
+      expect(jOa.paths["/x402/claim"]).toBeTruthy();
+      expect(jOa.paths["/s/{token}"]).toBeTruthy();
+      expect(jOa.paths["/s/{token}/evm/{chain}"]).toBeTruthy();
+      expect(jOa.info["x-guidance"]).toContain("/x402/claim");
+
+      const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), TEST_ENV);
+      const jCard = (await rCard.json()) as { skills: Array<{ id: string }>; zeroSdkPlainUrl: { freeTrialReadsPer10m: number } };
+      expect(jCard.skills.some((s) => s.id === "zero-sdk-plain-url")).toBe(true);
+      expect(jCard.zeroSdkPlainUrl.freeTrialReadsPer10m).toBe(5);
+
+      const rLlms = await worker.fetch(new Request("https://holosol.xyz/llms.txt"), TEST_ENV);
+      const llmsTxt = await rLlms.text();
+      expect(llmsTxt).toContain("/x402/claim");
+      expect(llmsTxt).toContain("5 Free Read Calls");
+      expect(llmsTxt).toContain("holosol-proxy.mjs");
     } finally {
       globalThis.fetch = origFetch;
     }

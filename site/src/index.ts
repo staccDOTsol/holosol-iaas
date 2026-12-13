@@ -35,17 +35,23 @@ import {
   GatewayEnv,
   LiveMethodFeeRow,
   TREASURY_EVM_DEFAULT,
+  TREASURY_USDC_ATA,
+  TREASURY_USDG_ATA,
+  TREASURY_USDT_ATA,
   TreasuryOnchainSnapshot,
   UNCAPPED_GMA_DISCOVERY,
   UNCAPPED_METHODS_DISCOVERY,
   UpstreamExternalFunnel,
   buildAgentGuide,
   buildFunnelSnapshot,
+  buildZeroSdkDiscoveryInfo,
   createEdgeRuntime,
   getCurrentPricingSnapshot,
   getLiveBucketEwmaCreditsPerHr,
   getLiveEwmaCreditsPerHr,
   getMethodFeesSnapshot,
+  handleClaimInfoGet,
+  handleClaimPost,
   handleRpcPost,
   hydrateTelemetryFromKv,
   ingestUpstreamFunnelDelta,
@@ -1400,12 +1406,14 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       aiPlugin: `${edgeOrigin}/.well-known/ai-plugin.json`,
       mcpManifest: `${edgeOrigin}/.well-known/mcp.json`,
       mcpEndpoint: `${edgeOrigin}/mcp`,
+      claimEndpoint: `${edgeOrigin}/x402/claim`,
       llmsTxt: `${edgeOrigin}/llms.txt`,
       llmsFullTxt: `${edgeOrigin}/llms-full.txt`,
       openapi: `${edgeOrigin}/openapi.json`,
       swagger: `${edgeOrigin}/swagger.json`,
       sitemap: `${edgeOrigin}/sitemap.xml`,
     },
+    zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env, edgeOrigin),
     freeProbes: ["getHealth", "getVersion", "eth_chainId"],
     pricing,
     streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
@@ -1872,28 +1880,28 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <section class="setup-grid" id="setup-guide">
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s1-title">1. RPC / 100x+ Auto-Chunked (curl)</span>
-        <button id="s1-btn" class="copy-mini" type="button" data-copy="curl -i https://rpc.holosol.xyz -H 'Content-Type: application/json' -d '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;getMultipleAccounts&quot;,&quot;params&quot;:[[&quot;11111111111111111111111111111111&quot;]]}'">Copy</button>
+        <span id="s1-title">1. Zero-SDK Plain URL (All 14 Chains · 5 Free Reads/10m)</span>
+        <button id="s1-btn" class="copy-mini" type="button" data-copy="curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/json' -d '{&quot;chain&quot;:&quot;solana&quot;,&quot;txSig&quot;:&quot;&lt;txSig&gt;&quot;}'">Copy</button>
       </div>
-      <pre id="s1-code" class="setup-code">curl -i https://rpc.holosol.xyz \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[["...500 keys..."]]}'</pre>
+      <pre id="s1-code" class="setup-code"># Plain URL (Zero-SDK): send SOL/ETH/native gas or USDC/USDT/USDG -> claim universal /s/&lt;tok&gt;
+curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/json' -d '{"chain":"solana","txSig":"&lt;sig&gt;"}'
+# Drop-in: https://holosol.xyz/s/&lt;tok&gt; (Solana) &amp; /s/&lt;tok&gt;/evm/{chain} (13 EVMs, unmodified web3.js/viem/solana-cli)</pre>
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s2-title">2. Browser / SDK Drop-In</span>
-        <button id="s2-btn" class="copy-mini" type="button" data-copy="&lt;script src=&quot;https://rpc.holosol.xyz/x402.js&quot; data-app=&quot;yourapp.xyz&quot;&gt;&lt;/script&gt;">Copy</button>
+        <span id="s2-title">2. Local Proxy / SDK Drop-In (Zero Rewrite)</span>
+        <button id="s2-btn" class="copy-mini" type="button" data-copy="node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai">Copy</button>
       </div>
-      <pre id="s2-code" class="setup-code">&lt;script src="https://rpc.holosol.xyz/x402.js" data-app="yourapp.xyz"&gt;&lt;/script&gt;
-// or createX402Fetch("https://rpc.holosol.xyz")</pre>
+      <pre id="s2-code" class="setup-code">node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai
+// Local 127.0.0.1:8899 (Solana) + :8545/:chain (13 EVMs) | or &lt;script src="https://rpc.holosol.xyz/x402.js"&gt;</pre>
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s3-title">3. WSS · gRPC · MCP · Rail</span>
-        <button id="s3-btn" class="copy-mini" type="button" data-copy="WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz | MCP: https://holosol.xyz/mcp | Snapshots: https://lt1.holosol.xyz/snapshots/latest.json">Copy</button>
+        <span id="s3-title">3. WSS · gRPC · MCP · 14-Chain Claim Treasuries</span>
+        <button id="s3-btn" class="copy-mini" type="button" data-copy="SOL/USDC/USDT/USDG: ${env.TREASURY_SOL} | EVM (13 chains): ${payToEvm} | Claim: https://holosol.xyz/x402/claim | MCP: https://holosol.xyz/mcp">Copy</button>
       </div>
-      <pre id="s3-code" class="setup-code">WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz
-MCP: https://holosol.xyz/mcp · Rail: Solana USDC/SOL (PayAI/Kobaru/Ultravioleta)
+      <pre id="s3-code" class="setup-code">SOL/USDC/USDT/USDG: ${env.TREASURY_SOL} · EVM (13 chains): ${payToEvm}
+WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz · MCP: https://holosol.xyz/mcp
 Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
     </div>
   </section>
@@ -1912,9 +1920,12 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       <a class="d-link" href="/.well-known/mcp.json">mcp.json</a>
       <a class="d-link" href="/.well-known/x402.json">x402.json</a>
       <a class="d-link" href="/openapi.json">openapi.json</a>
+      <a class="d-link" href="/x402/claim">Zero-SDK: /x402/claim &rarr; /s/&lt;tok&gt;</a>
       <a class="d-link" href="/llms.txt">llms.txt</a>
       <a class="d-link" href="/llms-full.txt">llms-full.txt</a>
       <a class="d-link" href="https://www.x402scan.com/server/ae55301d-d896-4e4d-a738-12a731d73def" target="_blank" rel="noopener">x402scan (25 routes) &#8599;</a>
+      <span class="pill">5 Free Reads / 10m</span>
+      <span class="pill">MCP: holosol_claim_session</span>
       <span class="pill">Accept: text/markdown &rarr; /llms.txt</span>
       <span class="pill">Accept: application/json &rarr; live JSON</span>
     </div>
@@ -2246,9 +2257,9 @@ async function routeRequest(
         "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET, POST, OPTIONS",
         "access-control-allow-headers":
-          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, SIGN-IN-WITH-X",
+          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Source",
         "access-control-expose-headers":
-          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
+          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Auto-Chunks",
         "access-control-max-age": "86400",
       },
     });
@@ -2262,10 +2273,67 @@ async function routeRequest(
     }
   };
 
+  const waitUntilFn = ctx && typeof ctx.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : undefined;
+
+  if (url.pathname === "/x402/claim") {
+    if (request.method === "POST") {
+      return handleClaimPost(request, env, runtime, activeBurn, waitUntilFn);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      recordFunnelDiscovery(runtime, request, env, "/x402/claim", request.method);
+      const resp = handleClaimInfoGet(env, runtime, activeBurn);
+      return request.method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
+    }
+  }
+
+  if (request.method === "POST" && url.pathname.startsWith("/s/")) {
+    const parts = url.pathname.slice(3).split("/").filter(Boolean);
+    if (parts.length === 1) {
+      const token = parts[0];
+      const beforeSettled = runtime.metrics.x402Settlements;
+      const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+      const resp = await handleRpcPost(request, env, runtime, activeBurn, {
+        sessionTokenOverride: token,
+        waitUntil: waitUntilFn,
+      });
+      const settledNow = runtime.metrics.x402Settlements > beforeSettled;
+      const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+      if (settledNow || droppedNow) schedulePersist(settledNow);
+      return resp;
+    }
+    if (parts.length === 3 && parts[1] === "evm") {
+      const token = parts[0];
+      const chain = parts[2].toLowerCase();
+      const evmUrl = chain === "elysium" ? env.ELYSIUM_RPC : DEFAULT_EVM_UPSTREAMS[chain];
+      if (!evmUrl) {
+        return Response.json(
+          { error: `unsupported EVM chain '${chain}'; supported: ${Object.keys(DEFAULT_EVM_UPSTREAMS).join(", ")}` },
+          { status: 404, headers: { "access-control-allow-origin": "*" } }
+        );
+      }
+      const beforeSettled = runtime.metrics.x402Settlements;
+      const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+      const resp = await handleRpcPost(request, env, runtime, activeBurn, {
+        url: evmUrl,
+        planeLabel: `evm-${chain}`,
+        sessionTokenOverride: token,
+        waitUntil: waitUntilFn,
+      });
+      const settledNow = runtime.metrics.x402Settlements > beforeSettled;
+      const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+      if (settledNow || droppedNow) schedulePersist(settledNow);
+      return resp;
+    }
+    return Response.json(
+      { error: "Not Found", hint: "Use POST /s/<token> (Solana) or POST /s/<token>/evm/<chain>" },
+      { status: 404, headers: { "access-control-allow-origin": "*" } }
+    );
+  }
+
   if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
     const beforeSettled = runtime.metrics.x402Settlements;
     const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
-    const resp = await handleRpcPost(request, env, runtime, activeBurn);
+    const resp = await handleRpcPost(request, env, runtime, activeBurn, { waitUntil: waitUntilFn });
     const settledNow = runtime.metrics.x402Settlements > beforeSettled;
     const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
     if (settledNow || droppedNow) schedulePersist(settledNow);
@@ -2286,6 +2354,7 @@ async function routeRequest(
     const resp = await handleRpcPost(request, env, runtime, activeBurn, {
       url: evmUrl,
       planeLabel: `evm-${chain}`,
+      waitUntil: waitUntilFn,
     });
     const settledNow = runtime.metrics.x402Settlements > beforeSettled;
     const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
@@ -2295,7 +2364,7 @@ async function routeRequest(
 
   if (request.method === "POST" && url.pathname === "/mcp") {
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
-    return handleMcpPost(request, env, runtime, pricing, () => computeFleetStats(env));
+    return handleMcpPost(request, env, runtime, pricing, () => computeFleetStats(env), activeBurn);
   }
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/mcp") {

@@ -9,6 +9,25 @@ Single-domain (`https://rpc.holosol.xyz`), zero-signup **Solana + 5-Chain EVM (`
 
 > **Ecosystem Mesh**: **[holosol.xyz](https://holosol.xyz)** (Bare-metal x402 v2 RPC, live fleet P&L & Cherry IaaS) ↔ **[noflowers.fyi](https://noflowers.fyi)** (`NOFLOWERS` ERC-20 `0xF761f24d99Df4717DE6ba8d5543b39440a6B726b` on Elysium `99901` — official Day-1 x402 payment rail alongside Solana USDC & SOL) ↔ **[torosol.fun](https://torosol.fun)** (live Solana LST dApp migrating off `$49/mo` Helius flat tiers onto Holosol x402).
 
+## Zero-SDK Plain URLs (All 14 Chains) + 5 Free Read Calls/10m
+
+Unmodified `@solana/web3.js`, `@solana/kit`, `viem`, `ethers`, `solana-cli`, `cast`, MetaMask, and Rabby work out of the box with zero x402 SDK rewrite:
+
+1. **5 Free First-Contact Read Calls / 10m**: Call `POST https://holosol.xyz/rpc` (Solana) or `POST https://holosol.xyz/evm/{chain}` (`ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche`, `bnb`, `monad`, `sei`, `xlayer`, `hyperevm`, `elysium`, `robinhood`) with lightweight read methods (`getSlot`, `getBlockHeight`, `getLatestBlockhash`, `getBalance`, `getAccountInfo`, `eth_blockNumber`, `eth_gasPrice`, `eth_getBalance`, `eth_call`) -> instant HTTP `200` (`X-Holosol-Trial-Remaining: 4..0`), transitioning cleanly to HTTP `402` on call #6.
+2. **Mint a Universal Plain Session URL on Any of 14 Chains**:
+   - Send native gas (`SOL`, `ETH`, `POL`, `AVAX`, `BNB`, `MON`, `SEI`, `OKB`, `HYPE`, `ELS`) OR verified `USDC`, `USDT`, `USDG`, or `NOFLOWERS` (Elysium) to:
+     - **Solana**: `EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv` (`USDC` ATA `GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK`, `USDT` ATA `8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn`, `USDG` Token-2022 ATA `Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC`)
+     - **All 13 EVM Chains**: `0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1`
+   - Claim your universal plain URL (works on BOTH Solana and all 13 EVM chains):
+     ```bash
+     curl -s -X POST https://holosol.xyz/x402/claim \
+       -H 'Content-Type: application/json' \
+       -d '{"chain":"solana","txSig":"<confirmed-tx-sig>"}'
+     # Or EVM: -d '{"chain":"base","txHash":"0x<confirmed-tx-hash>"}'
+     # Returns: https://holosol.xyz/s/<token> & https://holosol.xyz/s/<token>/evm/<chain>
+     ```
+3. **Or Pay Per-Call via x402 v2**: Every HTTP `402` returns `PAYMENT-REQUIRED` (`<= 12 KiB`, PayAI / Kobaru / Ultravioleta / Dexter / Mogami / native rails) + `GET/POST https://holosol.xyz/mcp` (`holosol_claim_session` + 7 tools).
+
 ## Live Proof: FTL ([ftl.holosol.xyz](https://ftl.holosol.xyz))
 
 - **Previous incumbent stack**: `FTL` (Social LP Aggregator + Atomic Composer) was sunset under `$500 to $2,500+/mo` incumbent RPC, DAS, stream, and Fly compute bills covering `11` DEXs.
