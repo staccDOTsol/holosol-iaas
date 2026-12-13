@@ -61,9 +61,9 @@ export interface Env extends GatewayEnv {
 const EUR_TO_USD = 1.08;
 const LAMPORTS_PER_CREDIT_STATIC = 35;
 const USD_PER_CREDIT_STATIC = 0.000005;
-const ACTIVE_NODE_TIMEOUT_MS = 1000;
+const ACTIVE_NODE_TIMEOUT_MS = 2200;
 const FLEET_CACHE_TTL_MS = 1500;
-const DEFAULT_CHERRY_CREDIT_EUR = 221.06;
+const DEFAULT_CHERRY_CREDIT_EUR = 220.80;
 
 const runtime = createEdgeRuntime();
 
@@ -110,14 +110,6 @@ function pushActivityEvent(
 }
 
 const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
-  {
-    name: "holosol-eu-1",
-    region: "SE-Stockholm",
-    url: "https://eu1.holosol.xyz",
-    hourlyBurnEur: 0.06,
-    mode: "active",
-    spec: "B2-4-4gb · RPC+WSS+gRPC",
-  },
   {
     name: "holosol-lt-1",
     region: "LT-Siauliai",
@@ -225,6 +217,7 @@ interface NodeHealthPayload {
 interface RawFleetEvent {
   ts?: string | number;
   method?: string;
+  proto?: string;
   app?: string;
   caller?: string;
   rttMs?: number;
@@ -268,10 +261,18 @@ interface NodeMetricsPayload {
   fleetRps?: number;
   stacc_fleet_rps?: number;
   staccFleetRps?: number;
-  fleet_apps?: string[];
-  fleetApps?: string[];
-  active_apps?: string[];
-  activeApps?: string[];
+  fleet_apps?: string[] | Record<string, number>;
+  fleetApps?: string[] | Record<string, number>;
+  active_apps?: string[] | Record<string, number>;
+  activeApps?: string[] | Record<string, number>;
+  external_reqs?: number;
+  externalReqs?: number;
+  external_402s?: number;
+  external402s?: number;
+  external_unique_callers?: number;
+  externalUniqueCallers?: number;
+  unique_external_callers?: number;
+  uniqueExternalCallers?: number;
   fleet_recent?: RawFleetEvent[];
   fleetRecent?: RawFleetEvent[];
   recent_fleet_events?: RawFleetEvent[];
@@ -556,7 +557,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   let upstreamReportedFleetReqs = 0;
   let upstreamReportedFleetOk = 0;
   let upstreamReportedFleetRps = 0;
-  const upstreamFleetApps = new Set<string>();
+  let upstreamExtReqsReported = 0;
+  let upstreamExtUniqueCallers = 0;
+  const upstreamFleetAppCounts = new Map<string, number>();
   const upstreamFleetTape: ActivityEvent[] = [];
 
   const extraNodes: FleetNodeView[] = activeProbes.map(({ cfg, healthRes, metricsRes }) => {
@@ -581,8 +584,16 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     cherryBurnEurPerHr += hourlyBurnEur;
     activeInfraBurnUsdPerHr += hourlyBurnUsd;
 
-    const nodeX402Challenges = asNum(m?.x402Challenges);
+    const nodeX402Challenges = Math.max(
+      asNum(m?.x402Challenges),
+      asNum(m?.external_402s ?? m?.external402s)
+    );
     const nodeX402Settlements = asNum(m?.x402Settlements);
+    const nodeExtReqs = Math.max(
+      asNum(m?.external_reqs ?? m?.externalReqs),
+      nodeX402Challenges + nodeX402Settlements
+    );
+    upstreamExtReqsReported += nodeExtReqs;
     const nodeFleetReqs = asNum(
       m?.fleet_reqs ?? m?.fleetReqs ?? m?.stacc_fleet_reqs ?? m?.staccFleetReqs
     );
@@ -593,12 +604,24 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     upstreamReportedFleetReqs += nodeFleetReqs;
     upstreamReportedFleetOk += nodeFleetOk;
     upstreamReportedFleetRps += nodeFleetRps;
+    upstreamExtUniqueCallers += asNum(
+      m?.external_unique_callers ??
+        m?.externalUniqueCallers ??
+        m?.unique_external_callers ??
+        m?.uniqueExternalCallers
+    );
 
     const rawApps = m?.fleet_apps ?? m?.fleetApps ?? m?.active_apps ?? m?.activeApps;
     if (Array.isArray(rawApps)) {
       for (const a of rawApps) {
         const clean = redactSecrets(String(a ?? "").trim());
-        if (clean) upstreamFleetApps.add(clean);
+        if (clean) upstreamFleetAppCounts.set(clean, (upstreamFleetAppCounts.get(clean) ?? 0) + 1);
+      }
+    } else if (rawApps && typeof rawApps === "object") {
+      for (const [k, v] of Object.entries(rawApps as Record<string, unknown>)) {
+        const clean = redactSecrets(String(k ?? "").trim());
+        const cnt = Math.max(1, asNum(v));
+        if (clean) upstreamFleetAppCounts.set(clean, (upstreamFleetAppCounts.get(clean) ?? 0) + cnt);
       }
     }
     const rawRecent =
@@ -612,9 +635,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       for (const ev of rawRecent.slice(0, 10)) {
         if (!ev || typeof ev !== "object") continue;
         const app = redactSecrets(String(ev.app ?? ev.caller ?? cfg.name));
-        if (app) upstreamFleetApps.add(app);
-        const method = redactSecrets(String(ev.method ?? "rpc"));
-        const evRtt = asNum(ev.rttMs ?? ev.rtt_ms);
+        if (app && !upstreamFleetAppCounts.has(app)) upstreamFleetAppCounts.set(app, 1);
+        const method = redactSecrets(String(ev.method ?? ev.proto ?? "rpc"));
+        const evRtt = Math.round(asNum(ev.rttMs ?? ev.rtt_ms));
         const evStatus = asNum(ev.status) || 200;
         const tsStr =
           typeof ev.ts === "number"
@@ -801,7 +824,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const extChallenges402 = runtime.metrics.external.challenges402 + upstreamExtChallenges;
   const extPaidCalls = runtime.metrics.external.paidCalls + upstreamExtPaid;
   const extReqs = Math.max(
-    runtime.metrics.external.reqs + upstreamExtChallenges + upstreamExtPaid,
+    runtime.metrics.external.reqs + upstreamExtReqsReported,
     extChallenges402 + extPaidCalls
   );
   const extSettledUsd = runtime.metrics.external.settledUsd + upstreamExtSettledUsd;
@@ -827,13 +850,15 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   }
   const staccOk = Math.max(0, runtime.metrics.stacc.reqs - runtime.metrics.stacc.challenges402) + upstreamReportedFleetOk;
   const staccRps = Number(Math.max(upstreamReportedFleetRps, staccDeltaRps).toFixed(2));
-  const staccAppSet = new Set<string>([...runtime.metrics.stacc.activeApps, ...upstreamFleetApps]);
-  if (staccAppSet.size === 0) {
-    for (const d of ["mac1", "mac2", "torosol.fun", "staccgoldmine.fun", "surebets.fun"]) {
-      staccAppSet.add(d);
-    }
+  for (const a of runtime.metrics.stacc.activeApps) {
+    if (!upstreamFleetAppCounts.has(a)) upstreamFleetAppCounts.set(a, 1);
   }
-  const staccApps = Array.from(staccAppSet);
+  const staccApps = Array.from(upstreamFleetAppCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([name]) => name);
+  if (staccApps.length === 0) {
+    staccApps.push("kash-mac", "torosol.fun", "staccgoldmine.fun", "surebets.fun", "holosol.xyz");
+  }
 
   // Compute live RPS and emit activity deltas into isolate tape
   let liveRps = staccRps;
@@ -853,7 +878,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     if (dCache > 0) pushActivityEvent("stacc", "cache", `+${dCache} CACHE HIT`, `1 cr`, nowMs);
     if (dSlot > 0) pushActivityEvent("stacc", "slot", `SLOT #${maxSlot.toLocaleString()}`, `+${dSlot} slots · ${edgeHealth.rttMs}ms`, nowMs);
   } else if (maxSlot > 0) {
-    pushActivityEvent("stacc", "slot", `SLOT #${maxSlot.toLocaleString()}`, `helius-edge + eu1 LIVE`, nowMs);
+    pushActivityEvent("stacc", "slot", `SLOT #${maxSlot.toLocaleString()}`, `helius-edge + lt1 LIVE`, nowMs);
   }
   const mergedEvents = [...upstreamFleetTape, ...recentEvents].slice(0, 16);
 
@@ -871,7 +896,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
   const payload: FleetStatsPayload = {
     updatedAt: new Date(nowMs).toISOString(),
-    activeBackend: activeNodesHealthyExtra > 0 ? "cherry-eu1+helius-edge" : "helius-edge",
+    activeBackend: activeNodesHealthyExtra > 0 ? "cherry-lt1+helius-edge" : "helius-edge",
     nodesTotal: nodes.length,
     nodesActive: activeNodesTotal,
     nodesHealthy: activeNodesHealthy,
@@ -893,7 +918,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
         challenges402: extChallenges402,
         paidCalls: extPaidCalls,
         convPct: extConvPct,
-        uniqueCallers: runtime.metrics.external.uniqueCallerHashes.size,
+        uniqueCallers: runtime.metrics.external.uniqueCallerHashes.size + upstreamExtUniqueCallers,
         revUsdPerHr: Number(extRevUsdPerHr.toFixed(6)),
         settledUsd: Number(extSettledUsd.toFixed(6)),
         coveragePct: extCoveragePct,
@@ -1173,17 +1198,32 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   const nodesHtml = stats.nodes
     .map((n) => {
       const cls = n.status === "LIVE" ? "" : n.status === "DEGRADED" ? "bad" : "warn";
+      if (n.mode === "standby") {
+        return `<div class="node-card">
+        <div class="node-top">
+          <b>${escHtml(n.name)} <span class="mut">${escHtml(n.region)}</span></b>
+          <span class="pill warn">STANDBY</span>
+        </div>
+        <div class="node-metrics">
+          <span>State <b class="warn-t">READY · COLD</b></span>
+          <span>Trigger <b>100% BE</b></span>
+          <span>Burn <b>$0.000/hr</b></span>
+        </div>
+      </div>`;
+      }
       const runway = n.runwayDays !== null ? ` · ${n.runwayDays}d runway` : "";
+      const fleetTag = n.fleetReqs > 0 ? `<span>Fleet <b class="hi">${n.fleetRps.toFixed(1)} RPS</b></span>` : "";
       return `<div class="node-card">
         <div class="node-top">
           <b>${escHtml(n.name)} <span class="mut">${escHtml(n.region)}</span></b>
           <span class="pill ${cls}">${escHtml(n.status)}</span>
         </div>
         <div class="node-metrics">
-          <span>Tip <b class="hi">${n.slot > 0 ? "#" + n.slot.toLocaleString() : "n/a"}</b></span>
-          <span>RTT <b>${n.rttMs > 0 ? n.rttMs + "ms" : "0ms"}</b></span>
+          <span>Tip <b class="hi">${n.slot > 0 ? "#" + n.slot.toLocaleString() : "syncing"}</b></span>
+          <span>RTT <b>${n.rttMs > 0 ? n.rttMs + "ms" : "syncing"}</b></span>
           <span>Reqs <b>${n.httpRequests.toLocaleString()}</b></span>
           <span>402s <b>${n.x402Challenges.toLocaleString()}</b></span>
+          ${fleetTag}
           <span>Rev <b class="hi">$${n.settledUsd.toFixed(4)}</b></span>
           <span>Burn <b class="warn-t">$${n.hourlyBurnUsd.toFixed(3)}/hr</b>${runway}</span>
         </div>
@@ -1329,7 +1369,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <span class="pill warn">EXCLUDED FROM PMF %</span>
       </div>
       <div class="mini-kpis">
-        <div class="mk"><div class="l">Internal Reqs</div><div class="v" id="st-reqs">${pmf.stacc.reqs.toLocaleString()}</div><div class="s" id="st-rps">${pmf.stacc.rps.toFixed(2)} RPS · ${pmf.stacc.challenges402} probes</div></div>
+        <div class="mk"><div class="l">Internal Reqs</div><div class="v" id="st-reqs">${pmf.stacc.reqs.toLocaleString()}</div><div class="s" id="st-rps">${pmf.stacc.rps.toFixed(2)} RPS · ${pmf.stacc.ok.toLocaleString()} ok</div></div>
+        <div class="mk"><div class="l">Fleet Settled</div><div class="v hi" id="st-paid-cnt">${pmf.stacc.settledCalls.toLocaleString()}</div><div class="s" id="st-paid-usd">$${pmf.stacc.paidUsd.toFixed(4)} · ${pmf.stacc.challenges402} probes</div></div>
         <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">Cherry €${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays ?? 0}d</div></div>
         <div class="mk"><div class="l">Stacc Services</div><div class="v" id="st-apps-cnt">${pmf.stacc.activeApps.length}</div><div class="s" id="st-apps">${escHtml(pmf.stacc.activeApps.slice(0, 3).join(", "))}</div></div>
       </div>
@@ -1448,7 +1489,7 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
   var tape = [];
   function pushTape(bucket, kind, label, detail){
     var ts = new Date().toISOString().slice(11, 19);
-    tape.unshift({ ts: ts, bucket: bucket, kind: kind, label: label, detail: detail });
+    tape.unshift({ ts: ts, bucket: bucket, kind: kind, label: label, detail: detail, _local: true });
     if (tape.length > 20) tape.length = 20;
     var el = document.getElementById("activity-tape");
     if (el) {
@@ -1597,8 +1638,9 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
         if (dStReqs > 0) pushTape("stacc", "req", "+" + dStReqs + " FLEET", Number(st.rps || 0).toFixed(2) + " RPS · dogfood");
         if (dSlot > 0) pushTape("stacc", "slot", "SLOT +" + dSlot, "#" + Number(pmf.maxSlot || 0).toLocaleString());
       }
-      if (Array.isArray(d.recentEvents) && d.recentEvents.length > 0 && tape.length === 0) {
-        tape = d.recentEvents.slice(0, 14);
+      if (Array.isArray(d.recentEvents) && d.recentEvents.length > 0) {
+        var localProbes = tape.filter(function(e){ return e._local; }).slice(0, 4);
+        tape = localProbes.concat(d.recentEvents.slice(0, 14 - localProbes.length));
         var el0 = document.getElementById("activity-tape");
         if (el0) el0.innerHTML = tape.map(function(e){ var bCls = e.bucket === "ext" ? "" : "warn"; var bTxt = e.bucket === "ext" ? "EXT" : "STACC"; return '<div class="tape-row"><span class="mut">' + esc(e.ts) + '</span> <span class="pill ' + bCls + '">' + bTxt + '</span> <span class="pill ' + (e.kind === "402" ? "warn" : "") + '">' + esc(e.label) + '</span> <span>' + esc(e.detail) + '</span></div>'; }).join("");
       }
@@ -1615,7 +1657,9 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       setTxt("k-1k", "$" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k · " + Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x");
 
       setTxt("st-reqs", Number(st.reqs || 0).toLocaleString());
-      setTxt("st-rps", Number(st.rps || 0).toFixed(2) + " RPS · " + Number(st.challenges402 || 0) + " probes");
+      setTxt("st-rps", Number(st.rps || 0).toFixed(2) + " RPS · " + Number(st.ok || 0).toLocaleString() + " ok");
+      setTxt("st-paid-cnt", Number(st.settledCalls || 0).toLocaleString());
+      setTxt("st-paid-usd", "$" + Number(st.paidUsd || 0).toFixed(4) + " · " + Number(st.challenges402 || 0) + " probes");
       setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + "/h");
       setTxt("k-burn-sub", "Cherry €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays || 0) + "d");
       if (Array.isArray(st.activeApps)) {
@@ -1639,9 +1683,13 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       var fg = document.getElementById("fleet-grid");
       if (fg && Array.isArray(d.nodes)) {
         fg.innerHTML = d.nodes.map(function(n){
+          if (n.mode === "standby") {
+            return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill warn">STANDBY</span></div><div class="node-metrics"><span>State <b class="warn-t">READY · COLD</b></span><span>Trigger <b>100% BE</b></span><span>Burn <b>$0.000/hr</b></span></div></div>';
+          }
           var cls = n.status === "LIVE" ? "" : (n.status === "DEGRADED" ? "bad" : "warn");
           var rw = n.runwayDays != null ? " · " + n.runwayDays + "d" : "";
-          return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'n/a') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : '0ms') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span><span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
+          var flt = Number(n.fleetReqs || 0) > 0 ? '<span>Fleet <b class="hi">' + Number(n.fleetRps || 0).toFixed(1) + ' RPS</b></span>' : '';
+          return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'syncing') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : 'syncing') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span>' + flt + '<span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
         }).join("");
       }
     } catch (e) {
@@ -1839,7 +1887,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       {
         status: edgeHealth.healthy ? "ok" : "degraded",
         service: "holosol-xyz",
-        activeBackend: "cherry-eu1+helius-edge",
+        activeBackend: "cherry-lt1+helius-edge",
         heliusEdge: {
           healthy: edgeHealth.healthy,
           configured: edgeHealth.configured,

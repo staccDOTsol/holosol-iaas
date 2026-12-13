@@ -750,6 +750,8 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(strippedAfterFooter).not.toContain("document.addEventListener");
       expect(strippedAfterFooter).not.toContain("pollLoop");
       expect(html).toContain('data-chain="robinhood"');
+    expect(html).toContain("READY · COLD");
+    expect(html).not.toContain("holosol-eu-1");
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -802,14 +804,18 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       if (u.endsWith("/metrics")) {
         return new Response(
           JSON.stringify({
-            httpRequests: 100,
-            x402Challenges: 100,
+            httpRequests: 63,
+            x402Challenges: 71,
             x402Settlements: 0,
-            nodeHourlyBurnEur: 0.06,
+            nodeHourlyBurnEur: 0.2652,
             fleet_reqs: 4250,
-            fleet_rps: 12.4,
-            fleet_apps: ["torosol.fun", "staccgoldmine.fun", "mac1"],
-            fleet_recent: [{ ts: 1797136000, method: "getSlot", app: "torosol.fun", rtt_ms: 19, status: 200 }],
+            fleet_ok: 4200,
+            fleet_rps: 26.05,
+            fleet_apps: { "kash-mac": 1286, "cf-worker": 389, "torosol.fun": 180 },
+            fleet_recent: [{ ts: 1797137057, proto: "rpc", app: "kash-mac", rttMs: 32.4, status: 200 }],
+            external_reqs: 133,
+            external_402s: 102,
+            external_unique_callers: 37,
           }),
           { status: 200, headers: { "content-type": "application/json" } }
         );
@@ -818,27 +824,32 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     }) as typeof fetch;
 
     try {
-      const resp = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats"), {
+      const resp = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats?fresh=1"), {
         ...TEST_ENV,
         HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret",
         FLEET_NODES: JSON.stringify([
-          { name: "holosol-eu-1", region: "SE-Stockholm", url: "https://eu1.mock.test", hourlyBurnEur: 0.06, mode: "active" },
+          { name: "holosol-lt-1", region: "LT-Siauliai", url: "https://lt1.mock.test", hourlyBurnEur: 0.2652, mode: "active" },
         ]),
       });
       expect(resp.status).toBe(200);
       const data = (await resp.json()) as {
         pmf: {
-          external: { reqs: number; challenges402: number; paidCalls: number; coveragePct: number };
-          stacc: { reqs: number; rps: number; activeApps: string[] };
+          external: { reqs: number; challenges402: number; paidCalls: number; coveragePct: number; uniqueCallers: number };
+          stacc: { reqs: number; ok: number; rps: number; activeApps: string[] };
         };
-        recentEvents: Array<{ bucket: string; label: string }>;
+        recentEvents: Array<{ bucket: string; label: string; detail: string }>;
       };
       expect(data.pmf.stacc.reqs).toBeGreaterThanOrEqual(4250);
-      expect(data.pmf.stacc.rps).toBeGreaterThanOrEqual(12.4);
+      expect(data.pmf.stacc.ok).toBeGreaterThanOrEqual(4200);
+      expect(data.pmf.stacc.rps).toBeGreaterThanOrEqual(26.05);
+      expect(data.pmf.stacc.activeApps[0]).toBe("kash-mac");
       expect(data.pmf.stacc.activeApps).toContain("torosol.fun");
+      expect(data.pmf.external.uniqueCallers).toBeGreaterThanOrEqual(37);
+      expect(data.pmf.external.reqs).toBeGreaterThanOrEqual(133);
+      expect(data.pmf.external.challenges402).toBeGreaterThanOrEqual(102);
       expect(data.pmf.external.paidCalls).toBe(0);
       expect(data.pmf.external.coveragePct).toBe(0);
-      expect(data.recentEvents.some((e) => e.bucket === "stacc" && e.label.includes("getSlot"))).toBe(true);
+      expect(data.recentEvents.some((e) => e.bucket === "stacc" && e.label.includes("rpc 200") && e.detail.includes("kash-mac"))).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }
