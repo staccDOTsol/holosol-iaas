@@ -139,6 +139,7 @@ const CHERRY_CREDIT_KV_KEY = "cherry:credit:v1";
 const CHERRY_CREDIT_CACHE_TTL_MS = 60_000;
 const CHERRY_API_SYNC_TTL_MS = 5 * 60_000;
 const PULSE_UPSTREAM_ORIGIN = "https://holosol-pulse.jarettrsdunn.workers.dev";
+const COMBOS_UPSTREAM_ORIGIN = "https://holosol-combos.jarettrsdunn.workers.dev";
 
 interface CherryCreditRecord {
   creditEur: number;
@@ -2459,6 +2460,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       <a class="d-link" href="/.well-known/mcp.json">mcp</a>
       <a class="d-link" href="/llms.txt">llms.txt</a>
       <a class="d-link" href="/openapi.json">openapi</a>
+      <a class="d-link" href="/combos">combos</a>
+      <a class="d-link" href="/api/x402/combos">combos.json</a>
       <span class="pill">WSS :8900 · gRPC :443/:10000 ($${stats.streamingMetering.liveUsdPerGb.toFixed(2)}/GB &rarr; $0.08/GB · 1cr/64KiB)</span>
     </div>
     <span class="mut">SOL/USDC <code>${env.TREASURY_SOL.slice(0, 6)}..${env.TREASURY_SOL.slice(-4)}</code> · NF <code>${payToEvm.slice(0, 6)}..${payToEvm.slice(-4)}</code> · Free: getHealth/getVersion/eth_chainId</span>
@@ -3554,6 +3557,62 @@ async function routeRequest(
       ctx.waitUntil(p);
     }
   };
+
+  if (
+    url.pathname === "/combos" ||
+    url.pathname.startsWith("/combos/") ||
+    url.pathname === "/api/x402/combos" ||
+    url.pathname === "/api/x402/combo/build" ||
+    url.pathname.startsWith("/api/x402/combo/")
+  ) {
+    const targetUrl = `${COMBOS_UPSTREAM_ORIGIN}${url.pathname}${url.search}`;
+    const fwdHeaders = new Headers();
+    for (const hName of [
+      "accept",
+      "content-type",
+      "user-agent",
+      "origin",
+      "authorization",
+      "payment-signature",
+      "x-payment",
+      "sign-in-with-x",
+      "x-holosol-force-402",
+      "x-holosol-session",
+      "x-holosol-trial",
+      "x-holosol-source",
+      "mcp-session-id",
+      "mcp-protocol-version",
+    ]) {
+      const val = request.headers.get(hName);
+      if (val) fwdHeaders.set(hName, val);
+    }
+    fwdHeaders.set("x-forwarded-host", "holosol.xyz");
+    fwdHeaders.set("x-forwarded-proto", "https");
+    const cfIp = request.headers.get("cf-connecting-ip");
+    if (cfIp) fwdHeaders.set("x-forwarded-for", cfIp);
+    if (env.HOLOSOL_FLEET_TOKEN) fwdHeaders.set("x-holosol-fleet-token", env.HOLOSOL_FLEET_TOKEN);
+    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    try {
+      const up = await fetch(targetUrl, {
+        method: request.method,
+        headers: fwdHeaders,
+        body: hasBody ? request.body : undefined,
+        redirect: "manual",
+      });
+      const outHdrs = new Headers(up.headers);
+      if (!outHdrs.has("access-control-allow-origin")) outHdrs.set("access-control-allow-origin", "*");
+      return new Response(request.method === "HEAD" ? null : up.body, {
+        status: up.status,
+        statusText: up.statusText,
+        headers: outHdrs,
+      });
+    } catch {
+      return Response.json(
+        { error: "Holosol Combos upstream unavailable", upstream: COMBOS_UPSTREAM_ORIGIN },
+        { status: 502, headers: { "access-control-allow-origin": "*" } }
+      );
+    }
+  }
 
   if (url.pathname === "/pulse" || url.pathname.startsWith("/pulse/") || url.pathname === "/sse") {
     const targetUrl = `${PULSE_UPSTREAM_ORIGIN}${url.pathname}${url.search}`;

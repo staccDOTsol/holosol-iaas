@@ -3979,6 +3979,11 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(rAct.headers.get("x-action-version")).toBe("2.2");
       expect(rAct.headers.get("x-blockchain-ids")).toBe(SOLANA_MAINNET_CAIP2);
       expect(seenUrls.some((s) => s.url === "https://holosol-blinks.jarettrsdunn.workers.dev/actions.json")).toBe(true);
+
+      // 9. #989 Holosol Combos reverse proxy (/combos, /api/x402/combos, /api/x402/combo/build) with X-Forwarded-Host: holosol.xyz
+      const rCombos = await worker.fetch(new Request("https://holosol.xyz/api/x402/combos"), envFull);
+      expect(rCombos.status).toBe(200);
+      expect(seenUrls.some((s) => s.url === "https://holosol-combos.jarettrsdunn.workers.dev/api/x402/combos")).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }
