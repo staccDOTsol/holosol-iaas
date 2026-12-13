@@ -151,7 +151,7 @@ pub async fn deploy_node(
                 let pr = build_node_deploy_payment_required(&state, &chain, &req.region, &req.plan);
                 let mut resp = (
                     StatusCode::PAYMENT_REQUIRED,
-                    Json(json!({ "error": e, "paymentRequired": pr, "wares": state.wares.body() })),
+                    Json(json!({ "error": e, "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "nodes") })),
                 )
                     .into_response();
                 if let Ok(enc) = encode_header_json(&pr)
@@ -166,7 +166,7 @@ pub async fn deploy_node(
         let pr = build_node_deploy_payment_required(&state, &chain, &req.region, &req.plan);
         let mut resp = (
             StatusCode::PAYMENT_REQUIRED,
-            Json(json!({ "error": "PAYMENT-SIGNATURE header required", "paymentRequired": pr, "wares": state.wares.body() })),
+            Json(json!({ "error": "PAYMENT-SIGNATURE header required", "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "nodes") })),
         )
             .into_response();
         if let Ok(enc) = encode_header_json(&pr)

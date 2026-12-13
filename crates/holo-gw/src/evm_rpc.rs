@@ -446,6 +446,7 @@ fn build_evm_402_response(
     let body = crate::wares::inject_wares_into_json(
         payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr),
         state,
+        &format!("evm:{chain}"),
     );
     let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response();
     if let Ok(enc) = encode_header_json(&pr)

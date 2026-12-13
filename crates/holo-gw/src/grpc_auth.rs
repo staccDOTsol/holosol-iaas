@@ -68,7 +68,7 @@ pub async fn handle_grpc_ext_authz(
     );
     let mut resp = (
         StatusCode::PAYMENT_REQUIRED,
-        Json(json!({ "paymentRequired": pr, "wares": state.wares.body() })),
+        Json(json!({ "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "grpc") })),
     )
         .into_response();
     if let Ok(enc) = encode_header_json(&pr)

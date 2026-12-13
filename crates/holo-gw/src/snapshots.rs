@@ -436,7 +436,7 @@ fn build_snapshot_402(
                     "bytes": e.bytes,
                 })),
                 "paymentRequired": pr,
-                "wares": crate::wares::enrich_wares_with_live_slot(state.wares.body(), state),
+                "wares": crate::wares::wares_for_context(state, "snapshots"),
             }))
             .unwrap_or_default(),
         )
@@ -722,7 +722,7 @@ pub async fn handle_root_snapshot_fallback(
             "error": "not found",
             "discovery": DISCOVERY_URL,
             "zeroSdkClaim": "https://holosol.xyz/x402/claim",
-            "wares": crate::wares::enrich_wares_with_live_slot(state.wares.body(), &state),
+            "wares": crate::wares::wares_for_context(&state, "snapshots"),
         })),
     )
         .into_response();

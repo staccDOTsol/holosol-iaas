@@ -515,7 +515,7 @@ fn stream_402(state: &AppState, err: Option<String>) -> Response {
         Json(json!({
             "error": pr.error,
             "paymentRequired": pr,
-            "wares": state.wares.body(),
+            "wares": crate::wares::wares_for_context(state, "stream"),
         })),
     )
         .into_response();
