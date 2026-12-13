@@ -38,10 +38,9 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
   {
     product: "starswar",
     name: "Stars War FOMO3D & toroSOL Pot",
-    origin: "https://starswar.fun",
-    fallbackOrigin: "https://starswar.holosol.xyz",
-    gamesUrl: "https://starswar.fun/api/x402/games",
-    mcpUrl: "https://starswar.fun/mcp",
+    origin: "https://starswar.holosol.xyz",
+    gamesUrl: "https://starswar.holosol.xyz/api/x402/games",
+    mcpUrl: "https://starswar.holosol.xyz/mcp",
     chains: ["solana"],
   },
   {
@@ -843,11 +842,11 @@ export function buildArenaCombos(
         "Park reserve SOL in monotonic-floor toroSOL LST (2% Token-2022 burn + Sanctum staking) and route yield into positive-EV Stars War (Hbu4EByGc...) snipes & early dividends.",
       steps: [
         { step: 1, product: "torosol", action: "Query live toroSOL NAV floor & Kelly reserve split", endpoint: "https://torosol.fun/api/x402/games" },
-        { step: 2, product: "starswar", action: "Build unsigned V0 toroSOL x Stars War combo / snipe bid", endpoint: "https://starswar.fun/api/x402/game/torosol-combo" },
+        { step: 2, product: "starswar", action: "Build unsigned V0 toroSOL x Stars War combo / snipe bid", endpoint: "https://starswar.holosol.xyz/api/x402/game/torosol-combo" },
       ],
       verifyCurls: [
         "curl -s https://torosol.fun/api/x402/games",
-        "curl -s https://starswar.fun/api/x402/games",
+        "curl -s https://starswar.holosol.xyz/api/x402/games",
       ],
     },
     {
@@ -906,11 +905,11 @@ export function buildArenaCombos(
         "Pair holosol-chi-1 local tip-synced holo-agave slot feed (0.136ms local read, 100x uncapped RPC) with Stars War end-game last-bidder snipe tx construction.",
       steps: [
         { step: 1, product: "holosol", action: "Stream tip-synced slot & account reads via chi-1 edge RPC", endpoint: "https://holosol.xyz/rpc" },
-        { step: 2, product: "starswar", action: "Build unsigned V0 snipe bid against Hbu4EByGc...", endpoint: "https://starswar.fun/api/x402/game/snipe-bid" },
+        { step: 2, product: "starswar", action: "Build unsigned V0 snipe bid against Hbu4EByGc...", endpoint: "https://starswar.holosol.xyz/api/x402/game/snipe-bid" },
       ],
       verifyCurls: [
         "curl -s https://chi1.holosol.xyz/health",
-        "curl -s https://starswar.fun/api/x402/games",
+        "curl -s https://starswar.holosol.xyz/api/x402/games",
       ],
     },
   ];
