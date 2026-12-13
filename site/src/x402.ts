@@ -164,6 +164,11 @@ const BASE58_MAP = (() => {
   return m;
 })();
 
+export interface TelemetryKvLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+}
+
 export interface GatewayEnv extends FacilitatorEnv {
   RPC_ORIGIN: string;
   REPO_AGAVE: string;
@@ -171,7 +176,10 @@ export interface GatewayEnv extends FacilitatorEnv {
   HELIUS_RPC_URL?: string;
   INTERNAL_API_KEY?: string;
   HOLOSOL_FLEET_TOKEN?: string;
+  HOLOSOL_TELEMETRY_KV?: TelemetryKvLike;
 }
+
+export const TREASURY_USDC_ATA = "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK";
 
 export const STACC_DOMAINS = [
   "holosol.xyz",
@@ -179,6 +187,8 @@ export const STACC_DOMAINS = [
   "staccgoldmine.fun",
   "noflowers.fyi",
   "surebets.fun",
+  "lping.fun",
+  "liquidityxyz.fun",
   "kash-dash.jarettrsdunn.workers.dev",
   "lp-gobbler",
 ];
@@ -240,7 +250,9 @@ export function classifyCaller(
   const sourceHdr = request.headers.get("x-holosol-source")?.trim().toLowerCase() ?? "";
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
-  const appParam = url.searchParams.get("app");
+  const cfWorker = request.headers.get("cf-worker");
+  const holosolApp = request.headers.get("x-holosol-app");
+  const appParam = url.searchParams.get("app") ?? holosolApp;
   const apiKey = extractApiKey(request, url);
   const callerHash = shortFnvHash(`holosol-pmf-salt:${payer || ip || ua || "anon"}`);
 
@@ -249,12 +261,16 @@ export function classifyCaller(
     ((env.HOLOSOL_FLEET_TOKEN && apiKey === env.HOLOSOL_FLEET_TOKEN) ||
       (env.INTERNAL_API_KEY && apiKey === env.INTERNAL_API_KEY))
   ) {
-    return { bucket: "stacc", appLabel: appParam || "fleet-token", callerHash };
+    return { bucket: "stacc", appLabel: appParam || cfWorker || "fleet-token", callerHash };
   }
   if (sourceHdr === "stacc-probe" || sourceHdr.startsWith("stacc")) {
     return { bucket: "stacc", appLabel: "holosol.xyz-probe", callerHash };
   }
-  const dom = matchStaccDomain(appParam) ?? matchStaccDomain(origin) ?? matchStaccDomain(referer);
+  const dom =
+    matchStaccDomain(cfWorker) ??
+    matchStaccDomain(appParam) ??
+    matchStaccDomain(origin) ??
+    matchStaccDomain(referer);
   if (dom) {
     return { bucket: "stacc", appLabel: dom, callerHash };
   }
@@ -293,7 +309,20 @@ export interface BucketMetricsState {
   lastEwmaMs: number;
 }
 
-export interface EdgeMetricsState {
+export interface TreasuryOnchainSnapshot {
+  checkedAtMs: number;
+  ata: string;
+  usdcMicroBalance: number;
+  usdcUsdBalance: number;
+  confirmedTxCount: number;
+  txCountLast1h: number;
+  txCountLast24h: number;
+  lastTxSig: string | null;
+  lastBlockTime: number | null;
+  healthy: boolean;
+}
+
+interface EdgeMetricsState {
   startedAtUnix: number;
   httpRequests: number;
   x402Challenges: number;
@@ -315,6 +344,9 @@ export interface EdgeMetricsState {
     rttMs: number;
     error?: string;
   } | null;
+  treasuryOnchainCache: TreasuryOnchainSnapshot | null;
+  kvHydratedAtMs: number;
+  kvLastPersistAtMs: number;
 }
 
 interface SessionLedgerEntry {
@@ -329,6 +361,97 @@ interface CacheEntry {
   expiresAtMs: number;
 }
 
+export interface FunnelDropoffRecord {
+  stage: "challenged_402" | "attempted_payment" | "verify_failed" | "settle_failed";
+  reason: string;
+  count: number;
+  lastSeen: string;
+  sampleMethod: string;
+  sampleUa: string;
+  facilitator?: string;
+}
+
+export interface FunnelAttemptRecord {
+  ts: string;
+  bucket: CallerBucket;
+  stage: "discovered" | "challenged_402" | "attempted_payment" | "verify_failed" | "settle_failed" | "settled_200";
+  reason?: string;
+  method: string;
+  path: string;
+  status: number;
+  ua: string;
+  facilitator?: string;
+}
+
+export interface FunnelCallerProgress {
+  discovered: boolean;
+  challenged402: boolean;
+  attemptedPayment: boolean;
+  settledCount: number;
+  lastSeenMs: number;
+  lastMethod: string;
+  lastUa: string;
+}
+
+export interface FunnelBucketState {
+  discovered: number;
+  challenged402: number;
+  attemptedPayment: number;
+  verifyFailed: number;
+  settleFailed: number;
+  settled200: number;
+  callerStages: Map<string, FunnelCallerProgress>;
+  dropoffs: Map<string, FunnelDropoffRecord>;
+}
+
+export interface UpstreamExternalFunnel {
+  discovered?: number;
+  challenged_402?: number;
+  challenged402?: number;
+  attempted_payment?: number;
+  attemptedPayment?: number;
+  verify_failed?: number;
+  verifyFailed?: number;
+  settle_failed?: number;
+  settleFailed?: number;
+  settled_200?: number;
+  settled200?: number;
+  repeat_callers?: number;
+  repeatCallers?: number;
+  no_retry_after_402?: number;
+  noRetryAfter402?: number;
+  top_paths?: Record<string, number>;
+  topPaths?: Record<string, number>;
+  top_uas?: Record<string, number>;
+  topUas?: Record<string, number>;
+  top_statuses?: Record<string, number>;
+  topStatuses?: Record<string, number>;
+}
+
+export interface FunnelStageSummary {
+  discovered: number;
+  challenged_402: number;
+  attempted_payment: number;
+  verify_failed: number;
+  settle_failed: number;
+  settled_200: number;
+  repeat_callers: number;
+  no_retry_after_402: number;
+  pct402ToAttempt: number;
+  pctAttemptTo200: number;
+  pct402To200: number;
+}
+
+export interface FunnelSnapshot {
+  external: FunnelStageSummary;
+  stacc: FunnelStageSummary;
+  dropoffs: FunnelDropoffRecord[];
+  recentAttempts: FunnelAttemptRecord[];
+  topPaths: Record<string, number>;
+  topUas: Record<string, number>;
+  topStatuses: Record<string, number>;
+}
+
 export interface EdgeRuntime {
   metrics: EdgeMetricsState;
   sessions: Map<string, SessionLedgerEntry>;
@@ -338,6 +461,24 @@ export interface EdgeRuntime {
   methodUsage: Map<string, MethodUsageEntry>;
   callerUsage: Map<string, CallerUsageEntry>;
   facilitators: FacilitatorPool;
+  funnel: {
+    external: FunnelBucketState;
+    stacc: FunnelBucketState;
+    recentAttempts: FunnelAttemptRecord[];
+  };
+}
+
+function createFunnelBucketState(): FunnelBucketState {
+  return {
+    discovered: 0,
+    challenged402: 0,
+    attemptedPayment: 0,
+    verifyFailed: 0,
+    settleFailed: 0,
+    settled200: 0,
+    callerStages: new Map(),
+    dropoffs: new Map(),
+  };
 }
 
 export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>): EdgeRuntime {
@@ -374,6 +515,9 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
         uniqueCallerHashes: new Set<string>(),
       },
       heliusHealthCache: null,
+      treasuryOnchainCache: null,
+      kvHydratedAtMs: 0,
+      kvLastPersistAtMs: 0,
     },
     sessions: new Map(),
     voucherSeqByChannel: new Map(),
@@ -382,7 +526,476 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     methodUsage: new Map(),
     callerUsage: new Map(),
     facilitators: createFacilitatorPool(env),
+    funnel: {
+      external: createFunnelBucketState(),
+      stacc: createFunnelBucketState(),
+      recentAttempts: [],
+    },
   };
+}
+
+function sanitizeUa(raw: string | null | undefined): string {
+  const clean = redactSecrets(String(raw ?? "").trim()).replace(/\s+/g, " ");
+  if (!clean) return "unknown";
+  return clean.slice(0, 48);
+}
+
+function sanitizeReasonToken(raw: string): string {
+  return redactSecrets(raw)
+    .replace(/\s+/g, "_")
+    .replace(/[^a-zA-Z0-9_.:/-]/g, "")
+    .slice(0, 64);
+}
+
+function getOrCreateCallerStage(
+  bucketState: FunnelBucketState,
+  callerHash: string,
+  method: string,
+  ua: string,
+  nowMs: number
+): FunnelCallerProgress {
+  let c = bucketState.callerStages.get(callerHash);
+  if (!c) {
+    if (bucketState.callerStages.size >= 500) {
+      const oldest = bucketState.callerStages.keys().next().value;
+      if (oldest) bucketState.callerStages.delete(oldest);
+    }
+    c = {
+      discovered: false,
+      challenged402: false,
+      attemptedPayment: false,
+      settledCount: 0,
+      lastSeenMs: nowMs,
+      lastMethod: method,
+      lastUa: ua,
+    };
+    bucketState.callerStages.set(callerHash, c);
+  }
+  c.lastSeenMs = nowMs;
+  c.lastMethod = method;
+  c.lastUa = ua;
+  return c;
+}
+
+function pushFunnelAttempt(
+  runtime: EdgeRuntime,
+  rec: FunnelAttemptRecord
+): void {
+  runtime.funnel.recentAttempts.unshift(rec);
+  if (runtime.funnel.recentAttempts.length > 25) {
+    runtime.funnel.recentAttempts.length = 25;
+  }
+}
+
+export function recordFunnelDropoff(
+  runtime: EdgeRuntime,
+  bucket: CallerBucket,
+  stage: FunnelDropoffRecord["stage"],
+  reason: string,
+  opts: {
+    method: string;
+    path: string;
+    status: number;
+    ua: string;
+    facilitator?: string;
+    nowMs?: number;
+  }
+): void {
+  const nowMs = opts.nowMs ?? Date.now();
+  const state = runtime.funnel[bucket];
+  const safeReason = redactSecrets(reason).slice(0, 96);
+  const key = `${stage}:${safeReason}`;
+  const existing = state.dropoffs.get(key);
+  const tsIso = new Date(nowMs).toISOString();
+  if (existing) {
+    existing.count += 1;
+    existing.lastSeen = tsIso;
+    existing.sampleMethod = opts.method;
+    existing.sampleUa = opts.ua;
+    if (opts.facilitator) existing.facilitator = opts.facilitator;
+  } else {
+    if (state.dropoffs.size >= 64) {
+      const firstKey = state.dropoffs.keys().next().value;
+      if (firstKey) state.dropoffs.delete(firstKey);
+    }
+    state.dropoffs.set(key, {
+      stage,
+      reason: safeReason,
+      count: 1,
+      lastSeen: tsIso,
+      sampleMethod: opts.method,
+      sampleUa: opts.ua,
+      ...(opts.facilitator ? { facilitator: opts.facilitator } : {}),
+    });
+  }
+  pushFunnelAttempt(runtime, {
+    ts: tsIso.slice(11, 19),
+    bucket,
+    stage,
+    reason: safeReason,
+    method: opts.method,
+    path: opts.path,
+    status: opts.status,
+    ua: opts.ua,
+    ...(opts.facilitator ? { facilitator: opts.facilitator } : {}),
+  });
+}
+
+export function recordFunnelDiscovery(
+  runtime: EdgeRuntime,
+  request: Request,
+  env: GatewayEnv,
+  path: string,
+  method = "GET",
+  nowMs = Date.now()
+): void {
+  const cls = classifyCaller(request, env, null);
+  const state = runtime.funnel[cls.bucket];
+  const ua = sanitizeUa(request.headers.get("user-agent"));
+  state.discovered += 1;
+  const c = getOrCreateCallerStage(state, cls.callerHash, method, ua, nowMs);
+  c.discovered = true;
+}
+
+export function buildFunnelSnapshot(
+  runtime: EdgeRuntime,
+  upstreamExt?: UpstreamExternalFunnel | null
+): FunnelSnapshot {
+  const summarize = (
+    state: FunnelBucketState,
+    up?: UpstreamExternalFunnel | null
+  ): { summary: FunnelStageSummary; localNoRetry: number; sampleNoRetry?: { method: string; ua: string; ts: string } } => {
+    let localNoRetry = 0;
+    let localRepeat = 0;
+    let sampleNoRetry: { method: string; ua: string; ts: string } | undefined;
+    for (const c of state.callerStages.values()) {
+      if (c.challenged402 && !c.attemptedPayment) {
+        localNoRetry += 1;
+        sampleNoRetry = {
+          method: c.lastMethod,
+          ua: c.lastUa,
+          ts: new Date(c.lastSeenMs).toISOString(),
+        };
+      }
+      if (c.settledCount >= 2) {
+        localRepeat += 1;
+      }
+    }
+    const upDisc = Number(up?.discovered ?? 0) || 0;
+    const up402 = Number(up?.challenged_402 ?? up?.challenged402 ?? 0) || 0;
+    const upAtt = Number(up?.attempted_payment ?? up?.attemptedPayment ?? 0) || 0;
+    const upVf = Number(up?.verify_failed ?? up?.verifyFailed ?? 0) || 0;
+    const upSf = Number(up?.settle_failed ?? up?.settleFailed ?? 0) || 0;
+    const up200 = Number(up?.settled_200 ?? up?.settled200 ?? 0) || 0;
+    const upRep = Number(up?.repeat_callers ?? up?.repeatCallers ?? 0) || 0;
+    const upNoRetry = Number(up?.no_retry_after_402 ?? up?.noRetryAfter402 ?? 0) || 0;
+
+    const discovered = state.discovered + upDisc;
+    const challenged_402 = state.challenged402 + up402;
+    const attempted_payment = state.attemptedPayment + upAtt;
+    const verify_failed = state.verifyFailed + upVf;
+    const settle_failed = state.settleFailed + upSf;
+    const settled_200 = state.settled200 + up200;
+    const repeat_callers = localRepeat + upRep;
+    const no_retry_after_402 = localNoRetry + upNoRetry;
+
+    const pct402ToAttempt =
+      challenged_402 > 0 ? Number(Math.min(100, (attempted_payment / challenged_402) * 100).toFixed(1)) : 0;
+    const pctAttemptTo200 =
+      attempted_payment > 0 ? Number(Math.min(100, (settled_200 / attempted_payment) * 100).toFixed(1)) : 0;
+    const pct402To200 =
+      challenged_402 > 0 ? Number(Math.min(100, (settled_200 / challenged_402) * 100).toFixed(1)) : 0;
+
+    return {
+      summary: {
+        discovered,
+        challenged_402,
+        attempted_payment,
+        verify_failed,
+        settle_failed,
+        settled_200,
+        repeat_callers,
+        no_retry_after_402,
+        pct402ToAttempt,
+        pctAttemptTo200,
+        pct402To200,
+      },
+      localNoRetry,
+      sampleNoRetry,
+    };
+  };
+
+  const extRes = summarize(runtime.funnel.external, upstreamExt);
+  const staccRes = summarize(runtime.funnel.stacc, null);
+
+  const dropMap = new Map<string, FunnelDropoffRecord>();
+  for (const [k, v] of runtime.funnel.external.dropoffs.entries()) {
+    dropMap.set(k, { ...v });
+  }
+  if (extRes.summary.no_retry_after_402 > 0) {
+    dropMap.set("challenged_402:no_retry_after_402", {
+      stage: "challenged_402",
+      reason: "no_retry_after_402",
+      count: extRes.summary.no_retry_after_402,
+      lastSeen: extRes.sampleNoRetry?.ts ?? new Date().toISOString(),
+      sampleMethod: extRes.sampleNoRetry?.method ?? "rpc",
+      sampleUa: extRes.sampleNoRetry?.ua ?? "external",
+    });
+  }
+  const upVerifyFailed = Number(upstreamExt?.verify_failed ?? upstreamExt?.verifyFailed ?? 0) || 0;
+  if (upVerifyFailed > 0) {
+    const k = "verify_failed:lt1_verify_failed";
+    const cur = dropMap.get(k);
+    dropMap.set(k, {
+      stage: "verify_failed",
+      reason: "lt1_verify_failed",
+      count: (cur?.count ?? 0) + upVerifyFailed,
+      lastSeen: new Date().toISOString(),
+      sampleMethod: "rpc",
+      sampleUa: "holosol-lt-1",
+    });
+  }
+
+  const dropoffs = Array.from(dropMap.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 16);
+
+  const redactCountMap = (raw?: Record<string, number>): Record<string, number> => {
+    const out: Record<string, number> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [k, v] of Object.entries(raw)) {
+      const cleanK = redactSecrets(String(k)).slice(0, 64);
+      const num = Number(v);
+      if (cleanK && Number.isFinite(num) && num > 0) out[cleanK] = num;
+    }
+    return out;
+  };
+
+  return {
+    external: extRes.summary,
+    stacc: staccRes.summary,
+    dropoffs,
+    recentAttempts: runtime.funnel.recentAttempts.slice(0, 20),
+    topPaths: redactCountMap(upstreamExt?.top_paths ?? upstreamExt?.topPaths),
+    topUas: redactCountMap(upstreamExt?.top_uas ?? upstreamExt?.topUas),
+    topStatuses: redactCountMap(upstreamExt?.top_statuses ?? upstreamExt?.topStatuses),
+  };
+}
+
+const TELEMETRY_KV_KEY = "telemetry:v1";
+const TELEMETRY_KV_HYDRATE_TTL_MS = 30_000;
+const TREASURY_ONCHAIN_TTL_MS = 60_000;
+
+interface PersistedTelemetryBlob {
+  updatedAtMs: number;
+  staccPaidCalls: number;
+  staccSettledUsd: number;
+  extPaidCalls: number;
+  extSettledUsd: number;
+  extDropoffs: FunnelDropoffRecord[];
+  recentAttempts: FunnelAttemptRecord[];
+}
+
+/**
+ * Hydrates persisted settlement counters and funnel drop-offs from HOLOSOL_TELEMETRY_KV
+ * (bounded 30s TTL per isolate; caches resolved values only, never a shared Promise).
+ */
+export async function hydrateTelemetryFromKv(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  nowMs = Date.now()
+): Promise<void> {
+  if (!env.HOLOSOL_TELEMETRY_KV) return;
+  if (nowMs - runtime.metrics.kvHydratedAtMs < TELEMETRY_KV_HYDRATE_TTL_MS) return;
+  runtime.metrics.kvHydratedAtMs = nowMs;
+  try {
+    const raw = await env.HOLOSOL_TELEMETRY_KV.get(TELEMETRY_KV_KEY);
+    if (!raw) return;
+    const blob = JSON.parse(raw) as Partial<PersistedTelemetryBlob>;
+    if (Number.isFinite(blob.staccPaidCalls)) {
+      runtime.metrics.stacc.paidCalls = Math.max(runtime.metrics.stacc.paidCalls, Number(blob.staccPaidCalls));
+    }
+    if (Number.isFinite(blob.staccSettledUsd)) {
+      runtime.metrics.stacc.settledUsd = Math.max(runtime.metrics.stacc.settledUsd, Number(blob.staccSettledUsd));
+    }
+    if (Number.isFinite(blob.extPaidCalls)) {
+      runtime.metrics.external.paidCalls = Math.max(runtime.metrics.external.paidCalls, Number(blob.extPaidCalls));
+    }
+    if (Number.isFinite(blob.extSettledUsd)) {
+      runtime.metrics.external.settledUsd = Math.max(runtime.metrics.external.settledUsd, Number(blob.extSettledUsd));
+    }
+    if (Array.isArray(blob.extDropoffs)) {
+      for (const d of blob.extDropoffs.slice(0, 32)) {
+        if (!d || typeof d.reason !== "string" || typeof d.stage !== "string") continue;
+        const key = `${d.stage}:${d.reason}`;
+        const cur = runtime.funnel.external.dropoffs.get(key);
+        if (!cur) {
+          runtime.funnel.external.dropoffs.set(key, { ...d });
+        } else if (d.count > cur.count) {
+          cur.count = d.count;
+          cur.lastSeen = d.lastSeen;
+        }
+      }
+    }
+    if (Array.isArray(blob.recentAttempts) && runtime.funnel.recentAttempts.length === 0) {
+      runtime.funnel.recentAttempts.push(...blob.recentAttempts.slice(0, 20));
+    }
+  } catch {
+    // Non-fatal: isolate continues with in-memory + on-chain floor
+  }
+}
+
+export async function persistTelemetryToKv(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  force = false,
+  nowMs = Date.now()
+): Promise<void> {
+  if (!env.HOLOSOL_TELEMETRY_KV) return;
+  if (!force && nowMs - runtime.metrics.kvLastPersistAtMs < 5_000) return;
+  runtime.metrics.kvLastPersistAtMs = nowMs;
+  try {
+    const existingRaw = await env.HOLOSOL_TELEMETRY_KV.get(TELEMETRY_KV_KEY);
+    const prev: Partial<PersistedTelemetryBlob> = existingRaw ? JSON.parse(existingRaw) : {};
+    const mergedDropoffs = new Map<string, FunnelDropoffRecord>();
+    if (Array.isArray(prev.extDropoffs)) {
+      for (const d of prev.extDropoffs) {
+        if (d?.stage && d?.reason) mergedDropoffs.set(`${d.stage}:${d.reason}`, { ...d });
+      }
+    }
+    for (const [k, d] of runtime.funnel.external.dropoffs.entries()) {
+      const cur = mergedDropoffs.get(k);
+      if (!cur || d.count >= cur.count) mergedDropoffs.set(k, { ...d });
+    }
+    const blob: PersistedTelemetryBlob = {
+      updatedAtMs: nowMs,
+      staccPaidCalls: Math.max(Number(prev.staccPaidCalls ?? 0), runtime.metrics.stacc.paidCalls),
+      staccSettledUsd: Math.max(Number(prev.staccSettledUsd ?? 0), runtime.metrics.stacc.settledUsd),
+      extPaidCalls: Math.max(Number(prev.extPaidCalls ?? 0), runtime.metrics.external.paidCalls),
+      extSettledUsd: Math.max(Number(prev.extSettledUsd ?? 0), runtime.metrics.external.settledUsd),
+      extDropoffs: Array.from(mergedDropoffs.values())
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 32),
+      recentAttempts: runtime.funnel.recentAttempts.slice(0, 20),
+    };
+    await env.HOLOSOL_TELEMETRY_KV.put(TELEMETRY_KV_KEY, JSON.stringify(blob), {
+      expirationTtl: 604_800,
+    });
+  } catch {
+    // Best-effort KV persistence
+  }
+}
+
+/**
+ * Ground-truth on-chain treasury settlement probe (60s TTL cache, resolved value ONLY):
+ * queries Eimgziy's live mainnet USDC ATA (`GpbdS3gc...`) balance and confirmed tx count
+ * so deploys/colo switches NEVER show 0 when real USDC settled on-chain.
+ */
+export async function probeTreasuryOnchainSettlements(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  nowMs = Date.now()
+): Promise<TreasuryOnchainSnapshot> {
+  const cached = runtime.metrics.treasuryOnchainCache;
+  if (cached && nowMs - cached.checkedAtMs < TREASURY_ONCHAIN_TTL_MS) {
+    return cached;
+  }
+  const rpcUrl = env.HELIUS_RPC_URL?.trim();
+  if (!rpcUrl) {
+    return (
+      cached ?? {
+        checkedAtMs: nowMs,
+        ata: TREASURY_USDC_ATA,
+        usdcMicroBalance: 0,
+        usdcUsdBalance: 0,
+        confirmedTxCount: 0,
+        txCountLast1h: 0,
+        txCountLast24h: 0,
+        lastTxSig: null,
+        lastBlockTime: null,
+        healthy: false,
+      }
+    );
+  }
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 2500);
+  try {
+    const [balResp, sigsResp] = await Promise.all([
+      fetch(rpcUrl, {
+        method: "POST",
+        signal: ac.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getTokenAccountBalance",
+          params: [TREASURY_USDC_ATA, { commitment: "confirmed" }],
+        }),
+      }),
+      fetch(rpcUrl, {
+        method: "POST",
+        signal: ac.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "getSignaturesForAddress",
+          params: [TREASURY_USDC_ATA, { limit: 20, commitment: "confirmed" }],
+        }),
+      }),
+    ]);
+
+    const balJson = balResp.ok
+      ? ((await balResp.json()) as { result?: { value?: { amount?: string; uiAmount?: number } } })
+      : null;
+    const sigsJson = sigsResp.ok
+      ? ((await sigsResp.json()) as {
+          result?: Array<{ signature?: string; err?: unknown; blockTime?: number | null }>;
+        })
+      : null;
+
+    const usdcMicroBalance = Number(balJson?.result?.value?.amount ?? 0) || 0;
+    const usdcUsdBalance = Number((usdcMicroBalance / 1_000_000).toFixed(6));
+    const okSigs = Array.isArray(sigsJson?.result)
+      ? sigsJson.result.filter((s) => s && s.err === null && typeof s.signature === "string")
+      : [];
+    const nowSec = Math.floor(nowMs / 1000);
+    // Exclude initial ATA creation tx if balance > 0 and sigs include creation (or count all confirmed non-err ATA txs)
+    const txCountLast1h = okSigs.filter((s) => typeof s.blockTime === "number" && nowSec - s.blockTime <= 3600).length;
+    const txCountLast24h = okSigs.filter((s) => typeof s.blockTime === "number" && nowSec - s.blockTime <= 86400).length;
+    const snap: TreasuryOnchainSnapshot = {
+      checkedAtMs: nowMs,
+      ata: TREASURY_USDC_ATA,
+      usdcMicroBalance,
+      usdcUsdBalance,
+      confirmedTxCount: okSigs.length,
+      txCountLast1h,
+      txCountLast24h,
+      lastTxSig: okSigs[0]?.signature ?? null,
+      lastBlockTime: typeof okSigs[0]?.blockTime === "number" ? okSigs[0].blockTime : null,
+      healthy: balResp.ok && sigsResp.ok,
+    };
+    runtime.metrics.treasuryOnchainCache = snap;
+    return snap;
+  } catch {
+    return (
+      cached ?? {
+        checkedAtMs: nowMs,
+        ata: TREASURY_USDC_ATA,
+        usdcMicroBalance: 0,
+        usdcUsdBalance: 0,
+        confirmedTxCount: 0,
+        txCountLast1h: 0,
+        txCountLast24h: 0,
+        lastTxSig: null,
+        lastBlockTime: null,
+        healthy: false,
+      }
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function redactSecrets(input: string, secretUrl?: string): string {
@@ -2083,6 +2696,7 @@ export async function handleRpcPost(
       "cache-control": "no-store",
     };
     if (m === "getHealth") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, m, nowMs);
       const h = await probeHeliusEdgeHealth(env, runtime, nowMs);
       return new Response(
         JSON.stringify(
@@ -2094,6 +2708,7 @@ export async function handleRpcPost(
       );
     }
     if (m === "getVersion") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, m, nowMs);
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -2104,6 +2719,7 @@ export async function handleRpcPost(
       );
     }
     if (m === "eth_chainId") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, m, nowMs);
       const chainSlug = upstreamOverride?.planeLabel?.replace(/^evm-/, "") ?? "ethereum";
       return new Response(
         JSON.stringify({
@@ -2176,7 +2792,31 @@ export async function handleRpcPost(
     ? upstreamOverride.planeLabel.slice(4)
     : undefined;
 
+  const reqUa = sanitizeUa(request.headers.get("user-agent"));
+  const sigHdr =
+    request.headers.get(HEADER_PAYMENT_SIGNATURE) ??
+    request.headers.get("x-payment");
+  const hasExternalPaymentAttempt =
+    !authorizedByInternalKey &&
+    Boolean(sigHdr || request.headers.get("x-holosol-session") || activeSession);
+
+  if (hasExternalPaymentAttempt) {
+    const fState = runtime.funnel[classification.bucket];
+    fState.attemptedPayment += 1;
+    const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, nowMs);
+    cs.attemptedPayment = true;
+  }
+
   if (activeSession && activeSession.credits < quote.totalCredits) {
+    const fState = runtime.funnel[classification.bucket];
+    fState.verifyFailed += 1;
+    recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "insufficient_amount", {
+      method: methodsSummary,
+      path: url.pathname,
+      status: 402,
+      ua: reqUa,
+      nowMs,
+    });
     return build402Response(
       env,
       runtime,
@@ -2193,19 +2833,38 @@ export async function handleRpcPost(
   }
 
   let pendingFacilitatorSettle:
-    | (() => Promise<{ ok: boolean; transaction?: string; network?: string; payer?: string; error?: string }>)
+    | (() => Promise<{
+        ok: boolean;
+        transaction?: string;
+        network?: string;
+        payer?: string;
+        facilitatorName?: string;
+        error?: string;
+      }>)
     | null = null;
   let facilitatedNetwork: string | null = null;
   let facilitatedPayer: string | null = null;
   let facilitatedUrl: string | null = null;
+  let facilitatedName: string | null = null;
   let nativeUsdSettled = 0;
 
-  const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE);
   if (!authorizedByInternalKey && !activeSession && sigHdr) {
     let payPayload: PaymentPayloadInput;
     try {
       payPayload = decodeHeaderJson<PaymentPayloadInput>(sigHdr);
+      if (payPayload.x402Version !== undefined && payPayload.x402Version !== 2) {
+        throw new Error("unsupported x402Version");
+      }
     } catch {
+      const fState = runtime.funnel[classification.bucket];
+      fState.verifyFailed += 1;
+      recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "bad_header_parse", {
+        method: methodsSummary,
+        path: url.pathname,
+        status: 402,
+        ua: reqUa,
+        nowMs,
+      });
       return build402Response(
         env,
         runtime,
@@ -2236,6 +2895,22 @@ export async function handleRpcPost(
     if (isNativeVoucher || isNativeElysium || isNativeSolSig) {
       const res = await verifyAndSettlePayment(env, runtime, pricing, quote, payPayload);
       if (!res.ok) {
+        const fState = runtime.funnel[classification.bucket];
+        fState.verifyFailed += 1;
+        recordFunnelDropoff(
+          runtime,
+          classification.bucket,
+          "verify_failed",
+          `facilitator_verify_reject:holosol-native:${sanitizeReasonToken(res.error)}`,
+          {
+            method: methodsSummary,
+            path: url.pathname,
+            status: 402,
+            ua: reqUa,
+            facilitator: "holosol-native",
+            nowMs,
+          }
+        );
         return build402Response(
           env,
           runtime,
@@ -2259,6 +2934,8 @@ export async function handleRpcPost(
         runtime.metrics.external.reqs = Math.max(0, runtime.metrics.external.reqs - 1);
         runtime.metrics.stacc.reqs += 1;
         runtime.metrics.stacc.activeApps.add(reclass.appLabel);
+        runtime.funnel.external.attemptedPayment = Math.max(0, runtime.funnel.external.attemptedPayment - 1);
+        runtime.funnel.stacc.attemptedPayment += 1;
         classification = reclass;
       }
       paymentResponseObj = {
@@ -2296,6 +2973,15 @@ export async function handleRpcPost(
           a.payTo.toLowerCase() === String(acc?.payTo ?? "").toLowerCase()
       );
       if (!matched) {
+        const fState = runtime.funnel[classification.bucket];
+        fState.verifyFailed += 1;
+        recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "unsupported_rail", {
+          method: methodsSummary,
+          path: url.pathname,
+          status: 402,
+          ua: reqUa,
+          nowMs,
+        });
         return build402Response(
           env,
           runtime,
@@ -2321,6 +3007,30 @@ export async function handleRpcPost(
         matched.network === SOLANA_MAINNET_CAIP2 &&
         matched.scheme === "exact" &&
         matched.asset.toLowerCase() === USDC_MAINNET_MINT.toLowerCase();
+      if (isSolanaUsdcExact && hintFeePayer && !pinnedNode) {
+        const fState = runtime.funnel[classification.bucket];
+        fState.verifyFailed += 1;
+        recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "fee_payer_mismatch", {
+          method: methodsSummary,
+          path: url.pathname,
+          status: 402,
+          ua: reqUa,
+          nowMs,
+        });
+        return build402Response(
+          env,
+          runtime,
+          pricing,
+          quote,
+          firstId,
+          resourceUrl,
+          methodsSummary,
+          0,
+          "feePayer does not match any active Solana facilitator",
+          affinityChainSlug,
+          classification.bucket
+        );
+      }
       const requiredAmount = isSolanaUsdcExact
         ? BigInt(
             pinnedNode?.name === "Dexter"
@@ -2328,8 +3038,23 @@ export async function handleRpcPost(
               : quote.usdcMicroAmount
           )
         : BigInt(matched.amount);
-      const acceptedAmount = BigInt(String(acc?.amount ?? "0"));
+      let acceptedAmount = 0n;
+      try {
+        acceptedAmount = BigInt(String(acc?.amount ?? "0"));
+      } catch {
+        acceptedAmount = 0n;
+      }
       if (acceptedAmount < requiredAmount) {
+        const fState = runtime.funnel[classification.bucket];
+        fState.verifyFailed += 1;
+        recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "insufficient_amount", {
+          method: methodsSummary,
+          path: url.pathname,
+          status: 402,
+          ua: reqUa,
+          facilitator: pinnedNode?.name,
+          nowMs,
+        });
         return build402Response(
           env,
           runtime,
@@ -2363,6 +3088,24 @@ export async function handleRpcPost(
         nowMs
       );
       if (!vRes.ok) {
+        const fState = runtime.funnel[classification.bucket];
+        fState.verifyFailed += 1;
+        const facLabel = sanitizeReasonToken(vRes.facilitatorName ?? pinnedNode?.name ?? "pool");
+        const rawR = sanitizeReasonToken(vRes.rawReason ?? vRes.error);
+        const dropReason =
+          /fee.?payer/i.test(vRes.error)
+            ? "fee_payer_mismatch"
+            : vRes.reasonKind === "verify_reject"
+              ? `facilitator_verify_reject:${facLabel}:${rawR}`
+              : `facilitator_http_err:${facLabel}:${vRes.httpStatus || rawR || "err"}`;
+        recordFunnelDropoff(runtime, classification.bucket, "verify_failed", dropReason, {
+          method: methodsSummary,
+          path: url.pathname,
+          status: 402,
+          ua: reqUa,
+          facilitator: vRes.facilitatorName ?? pinnedNode?.name,
+          nowMs,
+        });
         return build402Response(
           env,
           runtime,
@@ -2381,18 +3124,34 @@ export async function handleRpcPost(
       facilitatedNetwork = matched.network;
       facilitatedPayer = vRes.payer;
       facilitatedUrl = vRes.facilitatorUrl;
+      facilitatedName = vRes.facilitatorName;
       callerId = vRes.payer;
       const reclass = classifyCaller(request, env, callerId);
       if (classification.bucket === "external" && reclass.bucket === "stacc") {
         runtime.metrics.external.reqs = Math.max(0, runtime.metrics.external.reqs - 1);
         runtime.metrics.stacc.reqs += 1;
         runtime.metrics.stacc.activeApps.add(reclass.appLabel);
+        runtime.funnel.external.attemptedPayment = Math.max(0, runtime.funnel.external.attemptedPayment - 1);
+        runtime.funnel.stacc.attemptedPayment += 1;
         classification = reclass;
       }
     }
   }
 
   if (!authorizedByInternalKey && !activeSession && !pendingFacilitatorSettle) {
+    const fState = runtime.funnel[classification.bucket];
+    fState.challenged402 += 1;
+    const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, nowMs);
+    cs.challenged402 = true;
+    pushFunnelAttempt(runtime, {
+      ts: new Date(nowMs).toISOString().slice(11, 19),
+      bucket: classification.bucket,
+      stage: "challenged_402",
+      method: methodsSummary,
+      path: url.pathname,
+      status: 402,
+      ua: reqUa,
+    });
     return build402Response(
       env,
       runtime,
@@ -2453,6 +3212,16 @@ export async function handleRpcPost(
             cacheHit: false,
             upstream429,
           });
+          if (!authorizedByInternalKey) {
+            runtime.funnel[classification.bucket].settleFailed += 1;
+            recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
+              method: methodsSummary,
+              path: url.pathname,
+              status: res.status === 429 ? 429 : 502,
+              ua: reqUa,
+              facilitator: facilitatedName ?? undefined,
+            });
+          }
           return Response.json(
             { jsonrpc: "2.0", id: firstId, error: { code: -32005, message: res.message } },
             { status: res.status === 429 ? 429 : 502, headers: { "access-control-allow-origin": "*" } }
@@ -2503,6 +3272,16 @@ export async function handleRpcPost(
               upstream429,
             });
           }
+          if (!authorizedByInternalKey) {
+            runtime.funnel[classification.bucket].settleFailed += 1;
+            recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
+              method: methodsSummary,
+              path: url.pathname,
+              status: upstream.status === 429 ? 429 : 502,
+              ua: reqUa,
+              facilitator: facilitatedName ?? undefined,
+            });
+          }
           return Response.json(
             {
               jsonrpc: "2.0",
@@ -2535,6 +3314,16 @@ export async function handleRpcPost(
       }
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), upstreamUrl);
+      if (!authorizedByInternalKey) {
+        runtime.funnel[classification.bucket].settleFailed += 1;
+        recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
+          method: methodsSummary,
+          path: url.pathname,
+          status: 502,
+          ua: reqUa,
+          facilitator: facilitatedName ?? undefined,
+        });
+      }
       return Response.json(
         {
           jsonrpc: "2.0",
@@ -2570,6 +3359,24 @@ export async function handleRpcPost(
   if (pendingFacilitatorSettle) {
     const settleRes = await pendingFacilitatorSettle();
     if (!settleRes.ok) {
+      const fState = runtime.funnel[classification.bucket];
+      fState.settleFailed += 1;
+      const facLabel = sanitizeReasonToken(settleRes.facilitatorName ?? facilitatedName ?? "pool");
+      const rawR = sanitizeReasonToken(settleRes.error ?? "failed");
+      recordFunnelDropoff(
+        runtime,
+        classification.bucket,
+        "settle_failed",
+        `facilitator_settle_fail:${facLabel}:${rawR}`,
+        {
+          method: methodsSummary,
+          path: url.pathname,
+          status: 402,
+          ua: reqUa,
+          facilitator: settleRes.facilitatorName ?? facilitatedName ?? undefined,
+          nowMs: finishMs,
+        }
+      );
       return build402Response(
         env,
         runtime,
@@ -2580,7 +3387,8 @@ export async function handleRpcPost(
         methodsSummary,
         0,
         settleRes.error ?? "facilitator settlement failed",
-        affinityChainSlug
+        affinityChainSlug,
+        classification.bucket
       );
     }
     runtime.metrics.x402Settlements += 1;
@@ -2588,6 +3396,23 @@ export async function handleRpcPost(
     recordPaidCredits(runtime, creditsCharged, quote.feePerCallUsd, finishMs);
     recordBucketPaid(runtime, classification.bucket, creditsCharged, quote.feePerCallUsd, finishMs);
     recordCallerUsage(runtime, settleRes.payer ?? facilitatedPayer ?? "facilitated", creditsCharged, cacheHit, finishMs);
+    {
+      const fState = runtime.funnel[classification.bucket];
+      fState.settled200 += 1;
+      const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, finishMs);
+      cs.attemptedPayment = true;
+      cs.settledCount += 1;
+      pushFunnelAttempt(runtime, {
+        ts: new Date(finishMs).toISOString().slice(11, 19),
+        bucket: classification.bucket,
+        stage: "settled_200",
+        method: methodsSummary,
+        path: url.pathname,
+        status: 200,
+        ua: reqUa,
+        facilitator: settleRes.facilitatorName ?? facilitatedName ?? undefined,
+      });
+    }
     paymentResponseObj = {
       success: true,
       transaction: settleRes.transaction ?? "",
@@ -2601,6 +3426,23 @@ export async function handleRpcPost(
     recordPaidCredits(runtime, creditsCharged, 0, finishMs);
     recordBucketPaid(runtime, classification.bucket, creditsCharged, nativeUsdSettled, finishMs);
     recordCallerUsage(runtime, activeSession.payer, creditsCharged, cacheHit, finishMs);
+    {
+      const fState = runtime.funnel[classification.bucket];
+      fState.settled200 += 1;
+      const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, finishMs);
+      cs.attemptedPayment = true;
+      cs.settledCount += 1;
+      pushFunnelAttempt(runtime, {
+        ts: new Date(finishMs).toISOString().slice(11, 19),
+        bucket: classification.bucket,
+        stage: "settled_200",
+        method: methodsSummary,
+        path: url.pathname,
+        status: 200,
+        ua: reqUa,
+        facilitator: "holosol-native",
+      });
+    }
   }
 
   const payResp = paymentResponseObj

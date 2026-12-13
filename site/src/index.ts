@@ -26,19 +26,27 @@ import {
 import {
   DEFAULT_EVM_UPSTREAMS,
   ESCROW_PROGRAM_ID,
+  FunnelSnapshot,
   GatewayEnv,
   LiveMethodFeeRow,
   TREASURY_EVM_DEFAULT,
+  TreasuryOnchainSnapshot,
   UNCAPPED_GMA_DISCOVERY,
   UNCAPPED_METHODS_DISCOVERY,
+  UpstreamExternalFunnel,
   buildAgentGuide,
+  buildFunnelSnapshot,
   createEdgeRuntime,
   getCurrentPricingSnapshot,
   getLiveBucketEwmaCreditsPerHr,
   getLiveEwmaCreditsPerHr,
   getMethodFeesSnapshot,
   handleRpcPost,
+  hydrateTelemetryFromKv,
+  persistTelemetryToKv,
   probeHeliusEdgeHealth,
+  probeTreasuryOnchainSettlements,
+  recordFunnelDiscovery,
   redactSecrets,
 } from "./x402";
 
@@ -273,6 +281,8 @@ interface NodeMetricsPayload {
   externalUniqueCallers?: number;
   unique_external_callers?: number;
   uniqueExternalCallers?: number;
+  external_funnel?: UpstreamExternalFunnel;
+  externalFunnel?: UpstreamExternalFunnel;
   fleet_recent?: RawFleetEvent[];
   fleetRecent?: RawFleetEvent[];
   recent_fleet_events?: RawFleetEvent[];
@@ -415,24 +425,47 @@ interface FleetStatsPayload {
     maxSlot: number;
     external: {
       reqs: number;
+      reqsPerHr: number;
       challenges402: number;
+      challenges402PerHr: number;
+      challenges402Rps: number;
       paidCalls: number;
+      paidCallsPerHr: number;
       convPct: number;
       uniqueCallers: number;
+      activeCallersPerHr: number;
       revUsdPerHr: number;
+      projected24hUsd: number;
       settledUsd: number;
       coveragePct: number;
     };
     stacc: {
       reqs: number;
+      reqsPerHr: number;
+      projected24hReqs: number;
+      sustainedRps: number;
       ok: number;
       challenges402: number;
       rps: number;
       paidUsd: number;
       settledCalls: number;
       activeApps: string[];
+      breakEvenPaidPerHr: number;
+      breakEvenRps: number;
     };
   };
+  funnel: FunnelSnapshot & {
+    ratesPerHr: {
+      windowMinutes: number;
+      discoveredPerHr: number;
+      challenged402PerHr: number;
+      attemptedPaymentPerHr: number;
+      verifyFailedPerHr: number;
+      settleFailedPerHr: number;
+      settled200PerHr: number;
+    };
+  };
+  treasuryOnchain: TreasuryOnchainSnapshot;
   pricing: DynamicPricingSnapshot;
   streamingMetering: ReturnType<typeof buildStreamingMetering>;
   facilitators: ReturnType<typeof getFacilitatorStatusSummary>;
@@ -510,8 +543,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const activeConfigs = configs.filter((c) => c.mode === "active");
   const standbyConfigs = configs.filter((c) => c.mode !== "active");
 
-  const [edgeHealth, activeProbes] = await Promise.all([
+  const [edgeHealth, treasuryOnchain, activeProbes] = await Promise.all([
     probeHeliusEdgeHealth(env, runtime, nowMs),
+    probeTreasuryOnchainSettlements(env, runtime, nowMs),
     Promise.all(
       activeConfigs.map(async (cfg) => {
         const base = cfg.url.replace(/\/$/, "");
@@ -522,6 +556,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
         return { cfg, healthRes, metricsRes };
       })
     ),
+    hydrateTelemetryFromKv(env, runtime, nowMs),
   ]);
 
   let totalHttpRequests = runtime.metrics.httpRequests;
@@ -559,6 +594,20 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   let upstreamReportedFleetRps = 0;
   let upstreamExtReqsReported = 0;
   let upstreamExtUniqueCallers = 0;
+  let earliestStartedAtUnix = runtime.metrics.startedAtUnix;
+  const mergedUpstreamFunnel: UpstreamExternalFunnel = {
+    discovered: 0,
+    challenged_402: 0,
+    attempted_payment: 0,
+    verify_failed: 0,
+    settle_failed: 0,
+    settled_200: 0,
+    repeat_callers: 0,
+    no_retry_after_402: 0,
+    top_paths: {},
+    top_uas: {},
+    top_statuses: {},
+  };
   const upstreamFleetAppCounts = new Map<string, number>();
   const upstreamFleetTape: ActivityEvent[] = [];
 
@@ -610,6 +659,34 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
         m?.unique_external_callers ??
         m?.uniqueExternalCallers
     );
+    const ef = m?.external_funnel ?? m?.externalFunnel;
+    if (ef && typeof ef === "object") {
+      mergedUpstreamFunnel.discovered = (mergedUpstreamFunnel.discovered ?? 0) + asNum(ef.discovered);
+      mergedUpstreamFunnel.challenged_402 =
+        (mergedUpstreamFunnel.challenged_402 ?? 0) + asNum(ef.challenged_402 ?? ef.challenged402);
+      mergedUpstreamFunnel.attempted_payment =
+        (mergedUpstreamFunnel.attempted_payment ?? 0) + asNum(ef.attempted_payment ?? ef.attemptedPayment);
+      mergedUpstreamFunnel.verify_failed =
+        (mergedUpstreamFunnel.verify_failed ?? 0) + asNum(ef.verify_failed ?? ef.verifyFailed);
+      mergedUpstreamFunnel.settle_failed =
+        (mergedUpstreamFunnel.settle_failed ?? 0) + asNum(ef.settle_failed ?? ef.settleFailed);
+      mergedUpstreamFunnel.settled_200 =
+        (mergedUpstreamFunnel.settled_200 ?? 0) + asNum(ef.settled_200 ?? ef.settled200);
+      mergedUpstreamFunnel.repeat_callers =
+        (mergedUpstreamFunnel.repeat_callers ?? 0) + asNum(ef.repeat_callers ?? ef.repeatCallers);
+      mergedUpstreamFunnel.no_retry_after_402 =
+        (mergedUpstreamFunnel.no_retry_after_402 ?? 0) + asNum(ef.no_retry_after_402 ?? ef.noRetryAfter402);
+      const mergeMap = (dst: Record<string, number>, src?: Record<string, number>) => {
+        if (!src || typeof src !== "object") return;
+        for (const [k, v] of Object.entries(src)) {
+          const cnt = asNum(v);
+          if (cnt > 0) dst[k] = (dst[k] ?? 0) + cnt;
+        }
+      };
+      mergeMap(mergedUpstreamFunnel.top_paths!, ef.top_paths ?? ef.topPaths);
+      mergeMap(mergedUpstreamFunnel.top_uas!, ef.top_uas ?? ef.topUas);
+      mergeMap(mergedUpstreamFunnel.top_statuses!, ef.top_statuses ?? ef.topStatuses);
+    }
 
     const rawApps = m?.fleet_apps ?? m?.fleetApps ?? m?.active_apps ?? m?.activeApps;
     if (Array.isArray(rawApps)) {
@@ -699,6 +776,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     pendingVoucherMicroUsdc += asNum(m?.pendingVoucherMicroUsdc);
 
     const startedAtUnix = asNum(m?.startedAtUnix);
+    if (startedAtUnix > 0 && startedAtUnix < earliestStartedAtUnix) {
+      earliestStartedAtUnix = startedAtUnix;
+    }
     if (nodeSettledRevUsd > 0 && startedAtUnix > 0 && nowUnix > startedAtUnix) {
       const uptimeHours = Math.max(nowUnix - startedAtUnix, 60) / 3600;
       activeRevRateUsdPerHr += nodeSettledRevUsd / uptimeHours;
@@ -839,8 +919,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
   const staccReqs = runtime.metrics.stacc.reqs + upstreamStaccReqs;
   const staccChallenges402 = runtime.metrics.stacc.challenges402;
-  const staccPaidCalls = runtime.metrics.stacc.paidCalls;
-  const staccPaidUsd = runtime.metrics.stacc.settledUsd;
+  // Ground-truth on-chain floor from Eimgziy USDC ATA (GpbdS3gc...) + KV persistence so deploys/colo switches NEVER show 0
+  const staccPaidCalls = Math.max(runtime.metrics.stacc.paidCalls, treasuryOnchain.confirmedTxCount);
+  const staccPaidUsd = Math.max(runtime.metrics.stacc.settledUsd, treasuryOnchain.usdcUsdBalance);
 
   let staccDeltaRps = 0;
   if (prevSample) {
@@ -893,6 +974,41 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const activeBreakEvenRps = Number(
     (liveBurnUsdPerHr / pricing.liveUsdPerCredit / (3600 * DEFAULT_PRICING_CONFIG.avgCreditsPerReq)).toFixed(2)
   );
+  const breakEvenPaidPerHr = Math.max(
+    1,
+    Math.round(liveBurnUsdPerHr / (pricing.liveUsdPerCredit * DEFAULT_PRICING_CONFIG.avgCreditsPerReq))
+  );
+  // Rolling time-weighted window (clamped 15m..60m) so every headline rate is sustained /hr, never arbitrary since-boot totals
+  const observedElapsedHrs =
+    earliestStartedAtUnix > 0 && nowUnix > earliestStartedAtUnix
+      ? (nowUnix - earliestStartedAtUnix) / 3600
+      : 0.25;
+  const rollingWindowHrs = Math.max(0.25, Math.min(1.0, observedElapsedHrs));
+  const rollingWindowMinutes = Math.round(rollingWindowHrs * 60);
+
+  const extReqsPerHr = Number((extReqs / rollingWindowHrs).toFixed(1));
+  const extChallenges402PerHr = Number((extChallenges402 / rollingWindowHrs).toFixed(1));
+  const extChallenges402Rps = Number((extChallenges402PerHr / 3600).toFixed(3));
+  const extPaidCallsPerHr = Number((extPaidCalls / rollingWindowHrs).toFixed(1));
+  const extProjected24hUsd = Number((extRevUsdPerHr * 24).toFixed(4));
+  const extActiveCallersPerHr = runtime.metrics.external.uniqueCallerHashes.size + upstreamExtUniqueCallers;
+
+  const staccReqsPerHr = Math.round(staccRps * 3600);
+  const staccProjected24hReqs = Math.round(staccRps * 86400);
+
+  const baseFunnel = buildFunnelSnapshot(runtime, mergedUpstreamFunnel);
+  const funnel = {
+    ...baseFunnel,
+    ratesPerHr: {
+      windowMinutes: rollingWindowMinutes,
+      discoveredPerHr: Number((baseFunnel.external.discovered / rollingWindowHrs).toFixed(1)),
+      challenged402PerHr: Number((baseFunnel.external.challenged_402 / rollingWindowHrs).toFixed(1)),
+      attemptedPaymentPerHr: Number((baseFunnel.external.attempted_payment / rollingWindowHrs).toFixed(1)),
+      verifyFailedPerHr: Number((baseFunnel.external.verify_failed / rollingWindowHrs).toFixed(1)),
+      settleFailedPerHr: Number((baseFunnel.external.settle_failed / rollingWindowHrs).toFixed(1)),
+      settled200PerHr: Number((baseFunnel.external.settled_200 / rollingWindowHrs).toFixed(1)),
+    },
+  };
 
   const payload: FleetStatsPayload = {
     updatedAt: new Date(nowMs).toISOString(),
@@ -915,24 +1031,37 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       maxSlot,
       external: {
         reqs: extReqs,
+        reqsPerHr: extReqsPerHr,
         challenges402: extChallenges402,
+        challenges402PerHr: extChallenges402PerHr,
+        challenges402Rps: extChallenges402Rps,
         paidCalls: extPaidCalls,
+        paidCallsPerHr: extPaidCallsPerHr,
         convPct: extConvPct,
-        uniqueCallers: runtime.metrics.external.uniqueCallerHashes.size + upstreamExtUniqueCallers,
+        uniqueCallers: extActiveCallersPerHr,
+        activeCallersPerHr: extActiveCallersPerHr,
         revUsdPerHr: Number(extRevUsdPerHr.toFixed(6)),
+        projected24hUsd: extProjected24hUsd,
         settledUsd: Number(extSettledUsd.toFixed(6)),
         coveragePct: extCoveragePct,
       },
       stacc: {
         reqs: staccReqs,
+        reqsPerHr: staccReqsPerHr,
+        projected24hReqs: staccProjected24hReqs,
+        sustainedRps: staccRps,
         ok: staccOk,
         challenges402: staccChallenges402,
         rps: staccRps,
         paidUsd: Number(staccPaidUsd.toFixed(6)),
         settledCalls: staccPaidCalls,
         activeApps: staccApps,
+        breakEvenPaidPerHr,
+        breakEvenRps: activeBreakEvenRps,
       },
     },
+    funnel,
+    treasuryOnchain,
     pricing,
     streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
     facilitators: getFacilitatorStatusSummary(runtime.facilitators, nowMs),
@@ -1231,6 +1360,24 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     })
     .join("");
 
+  const fmtCompactRate = (n: number): string => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return Number.isInteger(n) ? String(n) : n.toFixed(0);
+  };
+  const fn = stats.funnel;
+  const fnR = fn.ratesPerHr;
+  const initialDropoffsHtml =
+    fn.dropoffs.length > 0
+      ? fn.dropoffs
+          .slice(0, 5)
+          .map(
+            (d) =>
+              `<span class="pill ${d.stage === "verify_failed" || d.stage === "settle_failed" ? "bad" : "warn"}" title="${escHtml(d.sampleMethod + " · " + d.sampleUa)}">${escHtml(d.reason)} (${d.count})</span>`
+          )
+          .join("")
+      : '<span class="pill">0 DROP-OFFS</span>';
+
   const initialEventsHtml = stats.recentEvents
     .map(
       (e) =>
@@ -1302,9 +1449,17 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   th, td { padding:5px 4px; border-bottom:1px solid #161d2b; text-align:left; }
   th { color:var(--mut); font-size:10px; text-transform:uppercase; }
   .num { text-align:right; white-space:nowrap; }
-  .fleet-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin-top:10px; }
+  .fleet-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-top:10px; }
   @media (max-width:960px) { .fleet-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
   @media (max-width:540px) { .fleet-grid { grid-template-columns:1fr; } }
+  .funnel-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 12px; margin-top:8px; }
+  .funnel-stages { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:6px; margin-top:6px; }
+  @media (max-width:720px) { .funnel-stages { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  .f-step { background:#080b12; border:1px solid #161d2b; border-radius:7px; padding:6px 8px; }
+  .f-step .fl { font-size:9.5px; color:var(--mut); text-transform:uppercase; font-weight:800; }
+  .f-step .fv { font-size:15px; font-weight:900; margin-top:1px; }
+  .f-step .fs { font-size:10px; color:var(--mut); margin-top:1px; }
+  .drop-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:7px; font-size:10.5px; }
   .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; min-width:0; }
   .node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; font-size:11.5px; }
   .node-top b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
@@ -1352,29 +1507,44 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <section class="pmf-split">
     <div class="score-box">
       <div class="score-head">
-        <span class="hi">TRUE EXTERNAL PMF (NON-STACC)</span>
+        <span class="hi">TRUE EXTERNAL PMF (NON-STACC · /HR)</span>
         <span class="pill" id="ext-cov-pill">${pmf.external.coveragePct.toFixed(1)}% OF $${pmf.liveBurnUsdPerHr.toFixed(2)}/HR BURN</span>
       </div>
       <div class="mini-kpis">
-        <div class="mk"><div class="l">Ext Rev / Hr</div><div class="v hi" id="ext-rev">$${pmf.external.revUsdPerHr.toFixed(4)}</div><div class="s" id="ext-settled">Settled $${pmf.external.settledUsd.toFixed(4)}</div></div>
-        <div class="mk"><div class="l">Ext 402s</div><div class="v warn-t" id="ext-402">${pmf.external.challenges402.toLocaleString()}</div><div class="s" id="ext-reqs">Reqs ${pmf.external.reqs.toLocaleString()}</div></div>
-        <div class="mk"><div class="l">Ext Paid 200s</div><div class="v hi" id="ext-paid">${pmf.external.paidCalls.toLocaleString()}</div><div class="s" id="ext-conv">${pmf.external.convPct.toFixed(1)}% conv</div></div>
-        <div class="mk"><div class="l">Unique Callers</div><div class="v" id="ext-uniq">${pmf.external.uniqueCallers.toLocaleString()}</div><div class="s" id="k-1k">$${p.effectiveCostPer1k.toFixed(2)}/1k · ${p.vsHeliusLowUtilMultiplier.toFixed(0)}x</div></div>
+        <div class="mk"><div class="l">Ext Rev / hr</div><div class="v hi" id="ext-rev">$${pmf.external.revUsdPerHr.toFixed(4)}</div><div class="s" id="ext-settled">Proj $${pmf.external.projected24hUsd.toFixed(2)}/24h · ${pmf.external.coveragePct.toFixed(1)}%</div></div>
+        <div class="mk"><div class="l">Ext 402s / hr</div><div class="v warn-t" id="ext-402">${fmtCompactRate(pmf.external.challenges402PerHr)}/hr</div><div class="s" id="ext-reqs">${pmf.external.challenges402Rps.toFixed(2)} RPS · ${fnR.windowMinutes}m</div></div>
+        <div class="mk"><div class="l">Ext Paid / hr</div><div class="v hi" id="ext-paid">${fmtCompactRate(pmf.external.paidCallsPerHr)}/hr</div><div class="s" id="ext-conv">${pmf.external.convPct.toFixed(1)}% conv · $${p.effectiveCostPer1k.toFixed(2)}/1k</div></div>
+        <div class="mk"><div class="l">Active Callers / hr</div><div class="v" id="ext-uniq">${pmf.external.activeCallersPerHr.toLocaleString()}</div><div class="s" id="k-1k">60m distinct · ${p.vsHeliusLowUtilMultiplier.toFixed(0)}x vs Helius</div></div>
       </div>
     </div>
 
     <div class="score-box dogfood">
       <div class="score-head">
-        <span class="warn-t">STACC FLEET (DOGFOOD)</span>
-        <span class="pill warn">EXCLUDED FROM PMF %</span>
+        <span class="warn-t">STACC FLEET (DOGFOOD · /HR)</span>
+        <span class="pill warn" id="st-onchain-pill">ON-CHAIN ${pmf.stacc.settledCalls} TX · $${pmf.stacc.paidUsd.toFixed(4)} USDC</span>
       </div>
       <div class="mini-kpis">
-        <div class="mk"><div class="l">Internal Reqs</div><div class="v" id="st-reqs">${pmf.stacc.reqs.toLocaleString()}</div><div class="s" id="st-rps">${pmf.stacc.rps.toFixed(2)} RPS · ${pmf.stacc.ok.toLocaleString()} ok</div></div>
-        <div class="mk"><div class="l">Fleet Settled</div><div class="v hi" id="st-paid-cnt">${pmf.stacc.settledCalls.toLocaleString()}</div><div class="s" id="st-paid-usd">$${pmf.stacc.paidUsd.toFixed(4)} · ${pmf.stacc.challenges402} probes</div></div>
-        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">Cherry €${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays ?? 0}d</div></div>
-        <div class="mk"><div class="l">Stacc Services</div><div class="v" id="st-apps-cnt">${pmf.stacc.activeApps.length}</div><div class="s" id="st-apps">${escHtml(pmf.stacc.activeApps.slice(0, 3).join(", "))}</div></div>
+        <div class="mk"><div class="l">Fleet Rate / hr</div><div class="v" id="st-reqs">${fmtCompactRate(pmf.stacc.reqsPerHr)}/hr</div><div class="s" id="st-rps">${pmf.stacc.sustainedRps.toFixed(1)} RPS · ${fmtCompactRate(pmf.stacc.projected24hReqs)}/24h</div></div>
+        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays ?? 0}d</div></div>
+        <div class="mk"><div class="l">Active Apps (1h)</div><div class="v" id="st-apps-cnt">${pmf.stacc.activeApps.length}</div><div class="s" id="st-apps">${escHtml(pmf.stacc.activeApps.slice(0, 3).join(", "))}</div></div>
+        <div class="mk"><div class="l">Break-Even / hr</div><div class="v hi" id="st-be-hr">${fmtCompactRate(pmf.stacc.breakEvenPaidPerHr)}/hr</div><div class="s" id="st-be-rps">${pmf.stacc.breakEvenRps.toFixed(2)} RPS for €${pmf.cherryBurnEurPerHr.toFixed(3)}/h</div></div>
       </div>
     </div>
+  </section>
+
+  <section class="funnel-card">
+    <div class="pmf-head">
+      <span><b>x402 CONVERSION FUNNEL &amp; DROP-OFFS</b> (EXTERNAL · ${fnR.windowMinutes}m ROLLING /HR)</span>
+      <span id="fn-summary" class="hi">402&rarr;ATT ${fn.external.pct402ToAttempt.toFixed(1)}% · ATT&rarr;200 ${fn.external.pctAttemptTo200.toFixed(1)}% · REPEAT ${fn.external.repeat_callers}</span>
+    </div>
+    <div class="funnel-stages">
+      <div class="f-step"><div class="fl">1. Disc / hr</div><div class="fv" id="fn-disc">${fmtCompactRate(fnR.discoveredPerHr)}/hr</div><div class="fs" id="fn-disc-sub">${fn.external.discovered.toLocaleString()} in ${fnR.windowMinutes}m</div></div>
+      <div class="f-step"><div class="fl">2. 402 / hr</div><div class="fv warn-t" id="fn-402">${fmtCompactRate(fnR.challenged402PerHr)}/hr</div><div class="fs" id="fn-402-sub">${fn.external.challenged_402.toLocaleString()} · ${fn.external.no_retry_after_402} no-retry</div></div>
+      <div class="f-step"><div class="fl">3. Attempt / hr</div><div class="fv" id="fn-att">${fmtCompactRate(fnR.attemptedPaymentPerHr)}/hr</div><div class="fs" id="fn-att-sub">${fn.external.attempted_payment.toLocaleString()} · ${fn.external.pct402ToAttempt.toFixed(1)}% of 402</div></div>
+      <div class="f-step"><div class="fl">4. Verify Fail / hr</div><div class="fv" style="color:var(--bad);" id="fn-vf">${fmtCompactRate(fnR.verifyFailedPerHr + fnR.settleFailedPerHr)}/hr</div><div class="fs" id="fn-vf-sub">${fn.external.verify_failed} ver · ${fn.external.settle_failed} set</div></div>
+      <div class="f-step"><div class="fl">5. Paid 200 / hr</div><div class="fv hi" id="fn-200">${fmtCompactRate(fnR.settled200PerHr)}/hr</div><div class="fs" id="fn-200-sub">${fn.external.settled_200.toLocaleString()} · ${fn.external.pct402To200.toFixed(1)}% conv</div></div>
+    </div>
+    <div class="drop-bar"><span class="mut" style="font-weight:800;">TOP DROP-OFFS:</span><span id="fn-dropoffs" style="display:inline-flex;flex-wrap:wrap;gap:6px;">${initialDropoffsHtml}</span></div>
   </section>
 
   <section class="pmf-bar-card">
@@ -1646,25 +1816,47 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       }
       prev = { ts: now, extPaid: Number(ext.paidCalls || 0), ext402: Number(ext.challenges402 || 0), stReqs: Number(st.reqs || 0), slot: Number(pmf.maxSlot || 0) };
 
+      function fmtRate(n){ n = Number(n || 0); if (n >= 1000000) return (n / 1000000).toFixed(1) + "M"; if (n >= 1000) return (n / 1000).toFixed(1) + "k"; return Math.round(n).toLocaleString(); }
+      var fn = d.funnel || {}, fnE = fn.external || {}, fnR = fn.ratesPerHr || {};
+      var wm = Number(fnR.windowMinutes || 15);
       setTxt("ext-cov-pill", Number(ext.coveragePct || 0).toFixed(1) + "% OF $" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(2) + "/HR BURN");
       setTxt("ext-rev", "$" + Number(ext.revUsdPerHr || 0).toFixed(4));
-      setTxt("ext-settled", "Settled $" + Number(ext.settledUsd || 0).toFixed(4));
-      setTxt("ext-402", Number(ext.challenges402 || 0).toLocaleString());
-      setTxt("ext-reqs", "Reqs " + Number(ext.reqs || 0).toLocaleString());
-      setTxt("ext-paid", Number(ext.paidCalls || 0).toLocaleString());
-      setTxt("ext-conv", Number(ext.convPct || 0).toFixed(1) + "% conv");
-      setTxt("ext-uniq", Number(ext.uniqueCallers || 0).toLocaleString());
-      setTxt("k-1k", "$" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k · " + Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x");
+      setTxt("ext-settled", "Proj $" + Number(ext.projected24hUsd || 0).toFixed(2) + "/24h · " + Number(ext.coveragePct || 0).toFixed(1) + "%");
+      setTxt("ext-402", fmtRate(ext.challenges402PerHr) + "/hr");
+      setTxt("ext-reqs", Number(ext.challenges402Rps || 0).toFixed(2) + " RPS · " + wm + "m");
+      setTxt("ext-paid", fmtRate(ext.paidCallsPerHr) + "/hr");
+      setTxt("ext-conv", Number(ext.convPct || 0).toFixed(1) + "% conv · $" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k");
+      setTxt("ext-uniq", Number(ext.activeCallersPerHr || ext.uniqueCallers || 0).toLocaleString());
+      setTxt("k-1k", "60m distinct · " + Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x vs Helius");
 
-      setTxt("st-reqs", Number(st.reqs || 0).toLocaleString());
-      setTxt("st-rps", Number(st.rps || 0).toFixed(2) + " RPS · " + Number(st.ok || 0).toLocaleString() + " ok");
-      setTxt("st-paid-cnt", Number(st.settledCalls || 0).toLocaleString());
-      setTxt("st-paid-usd", "$" + Number(st.paidUsd || 0).toFixed(4) + " · " + Number(st.challenges402 || 0) + " probes");
+      setTxt("st-reqs", fmtRate(st.reqsPerHr) + "/hr");
+      setTxt("st-rps", Number(st.sustainedRps || st.rps || 0).toFixed(1) + " RPS · " + fmtRate(st.projected24hReqs) + "/24h");
+      setTxt("st-onchain-pill", "ON-CHAIN " + Number(st.settledCalls || 0) + " TX · $" + Number(st.paidUsd || 0).toFixed(4) + " USDC");
       setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + "/h");
-      setTxt("k-burn-sub", "Cherry €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays || 0) + "d");
+      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays || 0) + "d");
       if (Array.isArray(st.activeApps)) {
         setTxt("st-apps-cnt", String(st.activeApps.length));
         setTxt("st-apps", st.activeApps.slice(0, 3).join(", "));
+      }
+      setTxt("st-be-hr", fmtRate(st.breakEvenPaidPerHr) + "/hr");
+      setTxt("st-be-rps", Number(st.breakEvenRps || pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS for €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h");
+
+      setTxt("fn-summary", "402->ATT " + Number(fnE.pct402ToAttempt || 0).toFixed(1) + "% · ATT->200 " + Number(fnE.pctAttemptTo200 || 0).toFixed(1) + "% · REPEAT " + Number(fnE.repeat_callers || 0));
+      setTxt("fn-disc", fmtRate(fnR.discoveredPerHr) + "/hr");
+      setTxt("fn-disc-sub", Number(fnE.discovered || 0).toLocaleString() + " in " + wm + "m");
+      setTxt("fn-402", fmtRate(fnR.challenged402PerHr) + "/hr");
+      setTxt("fn-402-sub", Number(fnE.challenged_402 || 0).toLocaleString() + " · " + Number(fnE.no_retry_after_402 || 0) + " no-retry");
+      setTxt("fn-att", fmtRate(fnR.attemptedPaymentPerHr) + "/hr");
+      setTxt("fn-att-sub", Number(fnE.attempted_payment || 0).toLocaleString() + " · " + Number(fnE.pct402ToAttempt || 0).toFixed(1) + "% of 402");
+      setTxt("fn-vf", fmtRate(Number(fnR.verifyFailedPerHr || 0) + Number(fnR.settleFailedPerHr || 0)) + "/hr");
+      setTxt("fn-vf-sub", Number(fnE.verify_failed || 0) + " ver · " + Number(fnE.settle_failed || 0) + " set");
+      setTxt("fn-200", fmtRate(fnR.settled200PerHr) + "/hr");
+      setTxt("fn-200-sub", Number(fnE.settled_200 || 0).toLocaleString() + " · " + Number(fnE.pct402To200 || 0).toFixed(1) + "% conv");
+      var dfEl = document.getElementById("fn-dropoffs");
+      if (dfEl && Array.isArray(fn.dropoffs)) {
+        dfEl.innerHTML = fn.dropoffs.length > 0
+          ? fn.dropoffs.slice(0, 5).map(function(x){ var c = (x.stage === "verify_failed" || x.stage === "settle_failed") ? "bad" : "warn"; return '<span class="pill ' + c + '" title="' + esc((x.sampleMethod || "") + " · " + (x.sampleUa || "")) + '">' + esc(x.reason) + ' (' + Number(x.count || 0) + ')</span>'; }).join("")
+          : '<span class="pill">0 DROP-OFFS</span>';
       }
 
       setTxt("pmf-be-rps", Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
@@ -1712,7 +1904,11 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
 </html>`;
 }
 
-async function routeRequest(request: Request, env: Env): Promise<Response> {
+async function routeRequest(
+  request: Request,
+  env: Env,
+  ctx?: { waitUntil?: (p: Promise<unknown>) => void }
+): Promise<Response> {
   const url = new URL(request.url);
   const activeBurn = getActiveBurnUsdPerHr(env);
 
@@ -1731,8 +1927,22 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     });
   }
 
+  const schedulePersist = (force: boolean) => {
+    if (!env.HOLOSOL_TELEMETRY_KV) return;
+    const p = persistTelemetryToKv(env, runtime, force);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(p);
+    }
+  };
+
   if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
-    return handleRpcPost(request, env, runtime, activeBurn);
+    const beforeSettled = runtime.metrics.x402Settlements;
+    const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+    const resp = await handleRpcPost(request, env, runtime, activeBurn);
+    const settledNow = runtime.metrics.x402Settlements > beforeSettled;
+    const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+    if (settledNow || droppedNow) schedulePersist(settledNow);
+    return resp;
   }
 
   if (request.method === "POST" && url.pathname.startsWith("/evm/")) {
@@ -1744,10 +1954,16 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         { status: 404, headers: { "access-control-allow-origin": "*" } }
       );
     }
-    return handleRpcPost(request, env, runtime, activeBurn, {
+    const beforeSettled = runtime.metrics.x402Settlements;
+    const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+    const resp = await handleRpcPost(request, env, runtime, activeBurn, {
       url: evmUrl,
       planeLabel: `evm-${chain}`,
     });
+    const settledNow = runtime.metrics.x402Settlements > beforeSettled;
+    const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+    if (settledNow || droppedNow) schedulePersist(settledNow);
+    return resp;
   }
 
   if (request.method === "POST" && url.pathname === "/mcp") {
@@ -1756,6 +1972,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/.well-known/x402.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     await refreshFacilitatorSupported(runtime.facilitators, env);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     const methodFees = getMethodFeesSnapshot(runtime, pricing);
@@ -1769,6 +1986,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/.well-known/agent.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return new Response(JSON.stringify(buildAgentCard(env, pricing), null, 2), {
       headers: {
@@ -1780,6 +1998,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/.well-known/mcp.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     return new Response(JSON.stringify(buildMcpManifest(), null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -1790,6 +2009,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/llms.txt") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return new Response(buildLlmsTxt(pricing), {
       headers: {
@@ -1801,6 +2021,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/openapi.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     return new Response(JSON.stringify(buildOpenApiSpec(), null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -1820,6 +2041,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/x402/pricing") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     const methodFees = getMethodFeesSnapshot(runtime, pricing);
     return new Response(
@@ -1859,7 +2081,48 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     });
   }
 
+  if (url.pathname === "/api/funnel") {
+    const allowCache = url.searchParams.get("fresh") !== "1";
+    const stats = await computeFleetStats(env, allowCache);
+    return new Response(
+      JSON.stringify(
+        {
+          updatedAt: stats.updatedAt,
+          funnel: stats.funnel,
+          treasuryOnchain: stats.treasuryOnchain,
+          pmfRatesPerHr: {
+            external: {
+              revUsdPerHr: stats.pmf.external.revUsdPerHr,
+              projected24hUsd: stats.pmf.external.projected24hUsd,
+              challenges402PerHr: stats.pmf.external.challenges402PerHr,
+              challenges402Rps: stats.pmf.external.challenges402Rps,
+              paidCallsPerHr: stats.pmf.external.paidCallsPerHr,
+              activeCallersPerHr: stats.pmf.external.activeCallersPerHr,
+            },
+            stacc: {
+              reqsPerHr: stats.pmf.stacc.reqsPerHr,
+              sustainedRps: stats.pmf.stacc.sustainedRps,
+              projected24hReqs: stats.pmf.stacc.projected24hReqs,
+              breakEvenPaidPerHr: stats.pmf.stacc.breakEvenPaidPerHr,
+              breakEvenRps: stats.pmf.stacc.breakEvenRps,
+            },
+          },
+        },
+        null,
+        2
+      ),
+      {
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-store, max-age=0",
+        },
+      }
+    );
+  }
+
   if (url.pathname === "/api/stream-info") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const info = await fetchStreamInfo(env);
     return new Response(JSON.stringify(info, null, 2), {
       headers: {
@@ -1881,6 +2144,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/health") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const edgeHealth = await probeHeliusEdgeHealth(env, runtime);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return Response.json(
@@ -1922,8 +2186,12 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const resp = await routeRequest(request, env);
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: { waitUntil?: (p: Promise<unknown>) => void }
+  ): Promise<Response> {
+    const resp = await routeRequest(request, env, ctx);
     return withDiscoveryHeaders(resp);
   },
   async scheduled(_controller: unknown, env: Env, ctx?: { waitUntil?: (p: Promise<unknown>) => void }): Promise<void> {

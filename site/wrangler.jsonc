@@ -16,6 +16,12 @@
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
+  "kv_namespaces": [
+    {
+      "binding": "HOLOSOL_TELEMETRY_KV",
+      "id": "240b3dfb5ef34db394fb5cf257be69f0"
+    }
+  ],
   "vars": {
     "RPC_ORIGIN": "https://holosol.xyz",
     "BARE_METAL_RPC_ORIGIN": "https://rpc.holosol.xyz",

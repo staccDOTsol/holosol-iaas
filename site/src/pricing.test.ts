@@ -24,6 +24,7 @@ import {
   HEADER_PAYMENT_SIGNATURE,
   SOLANA_MAINNET_CAIP2,
   USDC_MAINNET_MINT,
+  buildFunnelSnapshot,
   buildVoucherCanonicalMessage,
   classifyCaller,
   createEdgeRuntime,
@@ -35,6 +36,10 @@ import {
   executeAutoSplitEthGetLogs,
   executeAutoSplitGetBlocks,
   handleRpcPost,
+  hydrateTelemetryFromKv,
+  persistTelemetryToKv,
+  probeTreasuryOnchainSettlements,
+  recordFunnelDropoff,
   redactSecrets,
 } from "./x402";
 import {
@@ -970,6 +975,282 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(rOk.status).toBe(200);
       expect(verifiedUrls[1]).toBe(`${dexterNode.url}/verify`);
       expect(seenFeePayers[1]).toBe(dexterNode.solanaFeePayer);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#291 demotes Daydreams/OpenX402/Ultravioleta-Solana and prioritizes proven PayAI+Kobaru", () => {
+    const pool = createFacilitatorPool();
+    const names = pool.nodes.map((n) => n.name);
+    expect(names).toContain("PayAI");
+    expect(names).toContain("Kobaru");
+    expect(names).not.toContain("Daydreams");
+    expect(names).not.toContain("OpenX402");
+    const uv = pool.nodes.find((n) => n.name === "Ultravioleta");
+    expect(uv?.kinds.some((k) => k.network.startsWith("solana:"))).toBe(false);
+
+    // 4 consecutive builds of accepts must quote ONLY PayAI or Kobaru for primary Solana USDC
+    for (let i = 0; i < 4; i++) {
+      const accepts = buildMultiChainAccepts({
+        pool,
+        treasurySol: TEST_ENV.TREASURY_SOL,
+        treasuryEvm: TEST_ENV.TREASURY_EVM!,
+        noflowersCa: TEST_ENV.NOFLOWERS_CA,
+        elysiumRpc: TEST_ENV.ELYSIUM_RPC,
+        escrowProgram: "Escrow111",
+        usdcMicroAmount: 100,
+        solLamportsAmount: 500,
+        noflowersWeiAmount: "1000",
+        credits: 2,
+        usdPerCredit: 0.00005,
+        methodUsageMult: 1,
+        callerTierMult: 1,
+        feePerCallUsd: 0.0001,
+      });
+      const solUsdc = accepts.find((a) => a.network === SOLANA_MAINNET_CAIP2 && a.scheme === "exact" && a.asset === USDC_MAINNET_MINT)!;
+      expect(["https://facilitator.payai.network", "https://facilitator.kobaru.io"]).toContain(String(solUsdc.extra.facilitator));
+      expect(solUsdc.amount).toBe("100");
+    }
+  });
+
+  test("#290/#295 x402 conversion funnel tracks drop-off reasons and GET /api/funnel merges lt-1 external_funnel with /hr rates", async () => {
+    const rt = createEdgeRuntime();
+    const env = { ...TEST_ENV, HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret" };
+
+    // 1. Discovery free probe
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": "bot-a/1", "cf-connecting-ip": "198.51.100.1" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getVersion", params: [] }),
+      }),
+      env,
+      rt,
+      0.35
+    );
+
+    // 2. Unpaid 402 (caller never retries -> no_retry_after_402)
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": "bot-a/1", "cf-connecting-ip": "198.51.100.1" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
+      }),
+      env,
+      rt,
+      0.35
+    );
+
+    // 3. Bad header parse -> bad_header_parse
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "bot-b/1",
+          "cf-connecting-ip": "198.51.100.2",
+          [HEADER_PAYMENT_SIGNATURE]: "!!!not-base64!!!",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "getSlot", params: [] }),
+      }),
+      env,
+      rt,
+      0.35
+    );
+
+    // 4. Unsupported rail -> unsupported_rail
+    const badRail = Buffer.from(
+      JSON.stringify({ x402Version: 2, accepted: { scheme: "exact", network: "eip155:999999", amount: "100", asset: "0x0", payTo: "0x0" }, payload: {} })
+    ).toString("base64");
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "bot-b/1",
+          "cf-connecting-ip": "198.51.100.2",
+          [HEADER_PAYMENT_SIGNATURE]: badRail,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "getSlot", params: [] }),
+      }),
+      env,
+      rt,
+      0.35
+    );
+
+    // 5. Unknown Solana feePayer -> fee_payer_mismatch
+    const badPayer = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepted: {
+          scheme: "exact",
+          network: SOLANA_MAINNET_CAIP2,
+          amount: "100",
+          asset: USDC_MAINNET_MINT,
+          payTo: TEST_ENV.TREASURY_SOL,
+          extra: { feePayer: "UnknownFeePayer111111111111111111111111111" },
+        },
+        payload: { transaction: "abc" },
+      })
+    ).toString("base64");
+    await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "bot-c/1",
+          "cf-connecting-ip": "198.51.100.3",
+          [HEADER_PAYMENT_SIGNATURE]: badPayer,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "getSlot", params: [] }),
+      }),
+      env,
+      rt,
+      0.35
+    );
+
+    const snap = buildFunnelSnapshot(rt, {
+      discovered: 500,
+      challenged_402: 120,
+      attempted_payment: 5,
+      verify_failed: 5,
+      settled_200: 0,
+      no_retry_after_402: 45,
+      top_paths: { "/ (rpc)": 120 },
+    });
+    expect(snap.external.discovered).toBe(501);
+    expect(snap.external.challenged_402).toBe(121);
+    expect(snap.external.attempted_payment).toBe(8);
+    expect(snap.external.verify_failed).toBe(8);
+    expect(snap.external.no_retry_after_402).toBe(46);
+    const reasons = snap.dropoffs.map((d) => d.reason);
+    expect(reasons).toContain("no_retry_after_402");
+    expect(reasons).toContain("bad_header_parse");
+    expect(reasons).toContain("unsupported_rail");
+    expect(reasons).toContain("fee_payer_mismatch");
+
+    // Verify GET /api/funnel returns time-weighted /hr fields and 0 raw IPs
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (u) => {
+      const s = String(u);
+      if (s.endsWith("/health")) {
+        return new Response(JSON.stringify({ status: "ok", leaves: [{ healthy: true, slot: 480880000, rttMs: 25 }] }), { status: 200 });
+      }
+      if (s.endsWith("/metrics")) {
+        return new Response(
+          JSON.stringify({
+            nodeHourlyBurnEur: 0.2652,
+            fleet_reqs: 3600,
+            fleet_ok: 3550,
+            fleet_rps: 20.0,
+            fleet_apps: { "kash-mac": 2000, "torosol.fun": 100 },
+            external_unique_callers: 48,
+            external_funnel: {
+              discovered: 600,
+              challenged_402: 120,
+              attempted_payment: 6,
+              verify_failed: 6,
+              settled_200: 0,
+              no_retry_after_402: 42,
+              top_paths: { "/ (rpc)": 120 },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480880000 }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const rFunnel = await worker.fetch(new Request("https://holosol.xyz/api/funnel?fresh=1"), {
+        ...env,
+        FLEET_NODES: JSON.stringify([
+          { name: "holosol-lt-1", region: "LT-Siauliai", url: "https://lt1.mock.test", hourlyBurnEur: 0.2652, mode: "active" },
+        ]),
+      });
+      expect(rFunnel.status).toBe(200);
+      const txt = await rFunnel.text();
+      expect(txt).not.toContain("198.51.100.");
+      const jf = JSON.parse(txt) as {
+        funnel: {
+          external: { discovered: number; challenged_402: number; no_retry_after_402: number };
+          ratesPerHr: { discoveredPerHr: number; challenged402PerHr: number };
+        };
+        pmfRatesPerHr: { stacc: { reqsPerHr: number; projected24hReqs: number; breakEvenPaidPerHr: number } };
+      };
+      expect(jf.funnel.external.discovered).toBeGreaterThanOrEqual(600);
+      expect(jf.funnel.external.no_retry_after_402).toBeGreaterThanOrEqual(42);
+      expect(jf.funnel.ratesPerHr.discoveredPerHr).toBeGreaterThan(0);
+      expect(jf.pmfRatesPerHr.stacc.reqsPerHr).toBe(72000);
+      expect(jf.pmfRatesPerHr.stacc.projected24hReqs).toBe(1728000);
+      expect(jf.pmfRatesPerHr.stacc.breakEvenPaidPerHr).toBeGreaterThan(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#296 KV telemetry persistence + on-chain USDC ATA floor survive cold isolate restarts", async () => {
+    const store = new Map<string, string>();
+    const mockKv = {
+      async get(k: string) {
+        return store.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        store.set(k, v);
+      },
+    };
+    const env = { ...TEST_ENV, HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret", HOLOSOL_TELEMETRY_KV: mockKv };
+
+    const rt1 = createEdgeRuntime();
+    rt1.metrics.stacc.paidCalls = 4;
+    rt1.metrics.stacc.settledUsd = 0.0004;
+    recordFunnelDropoff(rt1, "external", "verify_failed", "bad_header_parse", {
+      method: "getSlot",
+      path: "/rpc",
+      status: 402,
+      ua: "test-bot/1",
+    });
+    await persistTelemetryToKv(env, rt1, true);
+    expect(store.size).toBe(1);
+
+    // Cold isolate hydrates persisted counts + drop-offs
+    const rt2 = createEdgeRuntime();
+    await hydrateTelemetryFromKv(env, rt2);
+    expect(rt2.metrics.stacc.paidCalls).toBe(4);
+    expect(rt2.metrics.stacc.settledUsd).toBeCloseTo(0.0004, 6);
+    expect(rt2.funnel.external.dropoffs.get("verify_failed:bad_header_parse")?.count).toBe(1);
+
+    // On-chain ATA probe returns ground-truth floor
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_u, init) => {
+      const b = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (b.method === "getTokenAccountBalance") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { amount: "300", uiAmount: 0.0003 } } }), { status: 200 });
+      }
+      if (b.method === "getSignaturesForAddress") {
+        const nowSec = Math.floor(Date.now() / 1000);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            result: [
+              { signature: "56EHNehx", err: null, blockTime: nowSec - 60 },
+              { signature: "2VnHNVGQ", err: null, blockTime: nowSec - 120 },
+              { signature: "2EvzwiqB", err: null, blockTime: nowSec - 180 },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480880000 }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const snap = await probeTreasuryOnchainSettlements(env, rt2);
+      expect(snap.healthy).toBe(true);
+      expect(snap.usdcMicroBalance).toBe(300);
+      expect(snap.usdcUsdBalance).toBe(0.0003);
+      expect(snap.confirmedTxCount).toBe(3);
+      expect(snap.txCountLast1h).toBe(3);
     } finally {
       globalThis.fetch = origFetch;
     }

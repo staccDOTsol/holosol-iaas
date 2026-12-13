@@ -7,18 +7,21 @@ export const KOBARU_FACILITATOR_URL = "https://facilitator.kobaru.io";
 export const MOGAMI_FACILITATOR_URL = "https://facilitator.mogami.tech";
 export const COINBASE_CDP_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402";
 export const DEFAULT_PAYAI_SOLANA_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+export const DEFAULT_KOBARU_SOLANA_FEE_PAYER = "DGPxUsg8CXEAaniz7Qo5jXJpn5oGGBtWKQGcF2Z9XjKi";
 export const DEFAULT_DEXTER_SOLANA_FEE_PAYER = "DeXterR2kQm8AvRHnNPatWkE46TfAcMeBDjb6FySoAb8";
 export const DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER = "DuQ4jFMmVABWGxabYHFkGzdyeJgS1hp4wrRuCtsJgT9a";
 export const FACILITATOR_USER_AGENT = "holosol-x402/2 (+https://holosol.xyz)";
+// Proven zero-key mainnet facilitators first (PayAI + Kobaru verified live on Solana USDC);
+// Daydreams (requires DAYDREAMS_API_KEY on /verify) and OpenX402 (requires address registration)
+// are opt-in via env so zero external callers ever hit a broken /verify rail.
 export const DEFAULT_FACILITATOR_URLS = [
   PAYAI_FACILITATOR_URL,
-  DEXTER_FACILITATOR_URL,
-  DAYDREAMS_FACILITATOR_URL,
-  ULTRAVIOLETA_FACILITATOR_URL,
-  OPENX402_FACILITATOR_URL,
   KOBARU_FACILITATOR_URL,
+  DEXTER_FACILITATOR_URL,
+  ULTRAVIOLETA_FACILITATOR_URL,
   MOGAMI_FACILITATOR_URL,
 ];
+export const VERIFIED_SOLANA_FACILITATOR_NAMES = new Set(["PayAI", "Kobaru"]);
 
 export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 export const USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -27,6 +30,8 @@ export const ELYSIUM_CAIP2 = "eip155:99901";
 
 export interface FacilitatorEnv {
   FACILITATOR_URLS?: string;
+  DAYDREAMS_API_KEY?: string;
+  OPENX402_REGISTERED?: string;
   CDP_API_KEY_ID?: string;
   CDP_API_KEY_SECRET?: string;
   CDP_AUTH_TOKEN?: string;
@@ -175,6 +180,12 @@ export function resolveFacilitatorUrls(env: FacilitatorEnv): string[] {
     }
   } else {
     urls.push(...DEFAULT_FACILITATOR_URLS);
+    if (env.DAYDREAMS_API_KEY && !urls.includes(DAYDREAMS_FACILITATOR_URL)) {
+      urls.push(DAYDREAMS_FACILITATOR_URL);
+    }
+    if (env.OPENX402_REGISTERED === "true" && !urls.includes(OPENX402_FACILITATOR_URL)) {
+      urls.push(OPENX402_FACILITATOR_URL);
+    }
   }
   const hasCdpAuth = Boolean(
     (env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET) || env.CDP_AUTH_TOKEN
@@ -240,7 +251,7 @@ function makeFacilitatorNode(url: string): FacilitatorNodeState {
           ]
         : isUltravioleta
           ? [
-              { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 },
+              // Ultravioleta Solana /verify currently rejects x402 v2 VerifyRequestEnvelope; keep EVM chains only
               { x402Version: 2, scheme: "exact", network: "eip155:1" },
               { x402Version: 2, scheme: "exact", network: "eip155:8453" },
               { x402Version: 2, scheme: "exact", network: "eip155:10" },
@@ -255,21 +266,26 @@ function makeFacilitatorNode(url: string): FacilitatorNodeState {
                 { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 },
               ]
             : isKobaru
-              ? [{ x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 }]
+              ? [
+                  { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_KOBARU_SOLANA_FEE_PAYER } },
+                  { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+                ]
               : [];
   return {
     url,
     name,
-    requiresAuth: isCdp,
+    requiresAuth: isCdp || isDaydreams,
     supportedFetchedAtMs: 0,
     kinds: defaultKinds,
     solanaFeePayer: isPayai
       ? DEFAULT_PAYAI_SOLANA_FEE_PAYER
-      : isDexter
-        ? DEFAULT_DEXTER_SOLANA_FEE_PAYER
-        : isDaydreams
-          ? DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER
-          : null,
+      : isKobaru
+        ? DEFAULT_KOBARU_SOLANA_FEE_PAYER
+        : isDexter
+          ? DEFAULT_DEXTER_SOLANA_FEE_PAYER
+          : isDaydreams
+            ? DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER
+            : null,
     ewmaRttMs: 120,
     failCount: 0,
     cooldownUntilMs: 0,
@@ -311,8 +327,10 @@ function authHeadersForFacilitator(node: FacilitatorNodeState, env: FacilitatorE
     accept: "application/json",
     "user-agent": FACILITATOR_USER_AGENT,
   };
-  if (node.requiresAuth && env.CDP_AUTH_TOKEN) {
+  if (node.name === "Coinbase-CDP" && env.CDP_AUTH_TOKEN) {
     h.authorization = `Bearer ${env.CDP_AUTH_TOKEN}`;
+  } else if (node.name === "Daydreams" && env.DAYDREAMS_API_KEY) {
+    h.authorization = `Bearer ${env.DAYDREAMS_API_KEY}`;
   }
   return h;
 }
@@ -385,8 +403,12 @@ export async function refreshFacilitatorSupported(
         }
         const data = (await resp.json()) as { kinds?: SupportedKind[] };
         if (Array.isArray(data.kinds)) {
-          node.kinds = data.kinds;
-          const solKind = data.kinds.find(
+          // Keep Ultravioleta EVM-only until its x402-rs Solana VerifyRequestEnvelope is confirmed
+          node.kinds =
+            node.name === "Ultravioleta"
+              ? data.kinds.filter((k) => !String(k.network ?? "").startsWith("solana:"))
+              : data.kinds;
+          const solKind = node.kinds.find(
             (k) =>
               k.network === SOLANA_MAINNET_CAIP2 &&
               k.extra &&
@@ -458,7 +480,11 @@ export function buildMultiChainAccepts(opts: {
 }): MultiChainAcceptEntry[] {
   const nowMs = opts.nowMs ?? Date.now();
   const solFacs = pickHealthyFacilitators(opts.pool, SOLANA_MAINNET_CAIP2, "exact", nowMs);
-  const primarySolFac = solFacs.find((f) => Boolean(f.solanaFeePayer)) ?? solFacs[0];
+  const verifiedSolFacs = solFacs.filter(
+    (f) => VERIFIED_SOLANA_FACILITATOR_NAMES.has(f.name) && Boolean(f.solanaFeePayer)
+  );
+  const primarySolFac =
+    verifiedSolFacs[0] ?? solFacs.find((f) => Boolean(f.solanaFeePayer)) ?? solFacs[0];
   const feePayer = primarySolFac?.solanaFeePayer ?? DEFAULT_PAYAI_SOLANA_FEE_PAYER;
   const primarySolFacUrl = primarySolFac?.url ?? PAYAI_FACILITATOR_URL;
   const solExactAmount =
@@ -650,21 +676,33 @@ export function buildBazaarExtension(pool: FacilitatorPool, resourceUrl: string,
 export interface FacilitatorVerifyResult {
   ok: true;
   facilitatorUrl: string;
+  facilitatorName: string;
   payer: string;
   settle: () => Promise<{
     ok: boolean;
     transaction?: string;
     network?: string;
     payer?: string;
+    facilitatorName?: string;
     error?: string;
   }>;
+}
+
+export interface FacilitatorVerifyFailure {
+  ok: false;
+  error: string;
+  retriable: boolean;
+  facilitatorName?: string;
+  httpStatus?: number;
+  reasonKind?: "verify_reject" | "http_err";
+  rawReason?: string;
 }
 
 export function findFacilitatorByHint(
   pool: FacilitatorPool,
   feePayer?: string,
   facilitatorUrl?: string
-): FacilitatorNode | undefined {
+): FacilitatorNodeState | undefined {
   const cleanFeePayer = typeof feePayer === "string" ? feePayer.trim() : "";
   if (cleanFeePayer) {
     const byPayer = pool.nodes.find((n) => n.solanaFeePayer === cleanFeePayer);
@@ -691,7 +729,7 @@ export async function verifyWithFacilitatorPool(
   paymentPayload: Record<string, unknown>,
   paymentRequirements: Record<string, unknown>,
   nowMs = Date.now()
-): Promise<FacilitatorVerifyResult | { ok: false; error: string; retriable: boolean }> {
+): Promise<FacilitatorVerifyResult | FacilitatorVerifyFailure> {
   syncPoolWithEnv(pool, env);
   const network = String(paymentRequirements.network ?? "");
   const scheme = String(paymentRequirements.scheme ?? "");
@@ -720,7 +758,7 @@ export async function verifyWithFacilitatorPool(
         ? reqExtra.facilitator
         : undefined;
   const pinnedNode = findFacilitatorByHint(pool, hintFeePayer, hintFacUrl);
-  let candidates: FacilitatorNode[];
+  let candidates: FacilitatorNodeState[];
   if (pinnedNode && hintFeePayer && network.startsWith("solana:")) {
     // Solana exact transactions are signed with a specific facilitator's feePayer keypair.
     candidates = [pinnedNode];
@@ -732,6 +770,8 @@ export async function verifyWithFacilitatorPool(
   }
 
   let lastErr = "no healthy facilitator available";
+  let lastFacName: string | undefined;
+  let lastHttpStatus: number | undefined;
   let anyRetriable = false;
 
   for (const node of candidates) {
@@ -753,6 +793,8 @@ export async function verifyWithFacilitatorPool(
       if (resp.status === 429 || resp.status >= 500) {
         markFacilitatorFailure(node, `verify HTTP ${resp.status}`, nowMs);
         lastErr = `facilitator ${node.name} HTTP ${resp.status}`;
+        lastFacName = node.name;
+        lastHttpStatus = resp.status;
         anyRetriable = true;
         continue;
       }
@@ -765,10 +807,15 @@ export async function verifyWithFacilitatorPool(
       };
       if (!resp.ok || (data.isValid === false || data.valid === false)) {
         markFacilitatorSuccess(node, rttMs);
+        const rawReason = data.invalidReason ?? data.error ?? `HTTP ${resp.status}`;
         return {
           ok: false,
-          error: data.invalidReason ?? data.error ?? `facilitator rejected payment (HTTP ${resp.status})`,
+          error: rawReason,
           retriable: false,
+          facilitatorName: node.name,
+          httpStatus: resp.status,
+          reasonKind: resp.ok ? "verify_reject" : "http_err",
+          rawReason,
         };
       }
       markFacilitatorSuccess(node, rttMs);
@@ -776,6 +823,7 @@ export async function verifyWithFacilitatorPool(
       return {
         ok: true,
         facilitatorUrl: node.url,
+        facilitatorName: node.name,
         payer: verifiedPayer,
         settle: async () => {
           const sStarted = Date.now();
@@ -795,7 +843,7 @@ export async function verifyWithFacilitatorPool(
             const sRtt = Date.now() - sStarted;
             if (sResp.status === 429 || sResp.status >= 500) {
               markFacilitatorFailure(node, `settle HTTP ${sResp.status}`);
-              return { ok: false, error: `facilitator settle HTTP ${sResp.status}` };
+              return { ok: false, facilitatorName: node.name, error: `HTTP ${sResp.status}` };
             }
             const sData = (await sResp.json()) as {
               success?: boolean;
@@ -807,18 +855,23 @@ export async function verifyWithFacilitatorPool(
               error?: string;
             };
             if (!sResp.ok || sData.success === false) {
-              return { ok: false, error: sData.errorReason ?? sData.error ?? "settlement rejected" };
+              return {
+                ok: false,
+                facilitatorName: node.name,
+                error: sData.errorReason ?? sData.error ?? `HTTP ${sResp.status}`,
+              };
             }
             markFacilitatorSuccess(node, sRtt);
             return {
               ok: true,
+              facilitatorName: node.name,
               transaction: sData.transaction ?? sData.txHash ?? `facilitated:${node.name}:${Date.now()}`,
               network: sData.network ?? network,
               payer: sData.payer ?? verifiedPayer,
             };
           } catch (err) {
             markFacilitatorFailure(node, err instanceof Error ? err.message : "settle network error");
-            return { ok: false, error: "facilitator settle timeout" };
+            return { ok: false, facilitatorName: node.name, error: "timeout" };
           } finally {
             clearTimeout(sTimer);
           }
@@ -827,11 +880,21 @@ export async function verifyWithFacilitatorPool(
     } catch (err) {
       markFacilitatorFailure(node, err instanceof Error ? err.message : "verify network error", nowMs);
       lastErr = `facilitator ${node.name} unreachable`;
+      lastFacName = node.name;
+      lastHttpStatus = 0;
       anyRetriable = true;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  return { ok: false, error: lastErr, retriable: anyRetriable };
+  return {
+    ok: false,
+    error: lastErr,
+    retriable: anyRetriable,
+    facilitatorName: lastFacName,
+    httpStatus: lastHttpStatus,
+    reasonKind: "http_err",
+    rawReason: lastHttpStatus ? String(lastHttpStatus) : "timeout",
+  };
 }
