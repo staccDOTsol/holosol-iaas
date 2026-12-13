@@ -777,6 +777,10 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain("LIVE PROOF: FTL");
     expect(html).toContain("INCUMBENT (live rate)");
     expect(html).toContain("https://ftl.holosol.xyz");
+    expect(html).toContain('data-lens="live"');
+    expect(html).toContain('data-lens="dev"');
+    expect(html).toContain('data-lens="agent"');
+    expect(html).toContain("xyz.holosol/superrpc");
     expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
     expect(html).not.toContain("holosol-eu-1");
     } finally {
@@ -1489,6 +1493,34 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(body402.extensions.bazaar).toBeTruthy();
       expect(body402.outputSchema.input).toBeTruthy();
       expect(body402.x402ManifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
+
+      // #347: HTTP Content Negotiation on GET / (markdown, text/plain, application/json, text/html)
+      const rMd = await worker.fetch(
+        new Request("https://holosol.xyz/", { headers: { accept: "text/markdown" } }),
+        TEST_ENV
+      );
+      expect(rMd.status).toBe(200);
+      expect(rMd.headers.get("content-type")).toContain("text/markdown");
+      expect(rMd.headers.get("vary")).toContain("Accept");
+      expect(await rMd.text()).toContain("# Holosol x402 v2");
+
+      const rTxt = await worker.fetch(
+        new Request("https://holosol.xyz/", { headers: { accept: "text/plain" } }),
+        TEST_ENV
+      );
+      expect(rTxt.status).toBe(200);
+      expect(rTxt.headers.get("content-type")).toContain("text/plain");
+
+      const rJson = await worker.fetch(
+        new Request("https://holosol.xyz/", { headers: { accept: "application/json" } }),
+        TEST_ENV
+      );
+      expect(rJson.status).toBe(200);
+      expect(rJson.headers.get("content-type")).toContain("application/json");
+      const jRoot = (await rJson.json()) as { discovery?: { x402?: string; mcpEndpoint?: string }; pmf?: unknown };
+      expect(jRoot.discovery?.x402).toBe("https://holosol.xyz/.well-known/x402.json");
+      expect(jRoot.discovery?.mcpEndpoint).toBe("https://holosol.xyz/mcp");
+      expect(jRoot.pmf).toBeTruthy();
     } finally {
       globalThis.fetch = origFetch;
     }

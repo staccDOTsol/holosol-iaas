@@ -1649,6 +1649,28 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .disc-links { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .d-link { background:var(--card); border:1px solid var(--line); color:#c5d4ec; padding:4px 8px; border-radius:5px; text-decoration:none; font-weight:700; font-size:11px; }
   .d-link:hover { border-color:var(--acc); color:var(--acc); }
+  .lens-seg { display:inline-flex; align-items:center; gap:2px; background:#070a10; border:1px solid var(--line); border-radius:7px; padding:2px; }
+  .lens-btn { background:transparent; color:var(--mut); border:0; border-radius:5px; padding:5px 10px; font:800 11px inherit; cursor:pointer; letter-spacing:0.04em; }
+  .lens-btn:hover { color:var(--fg); }
+  .lens-btn.active { background:#0c2219; color:var(--acc); border:1px solid #265f4b; }
+  #main-stack { display:flex; flex-direction:column; }
+  .sec-pmf { order:1; }
+  .sec-proof { order:2; }
+  .sec-funnel { order:3; }
+  .sec-cov { order:4; }
+  .sec-split { order:5; }
+  .sec-fleet { order:6; }
+  .sec-dev { order:7; }
+  .sec-agent { order:8; }
+  #main-stack[data-lens="dev"] .sec-dev { order:0; }
+  #main-stack[data-lens="dev"] .sec-proof { order:1; }
+  #main-stack[data-lens="agent"] .sec-agent { order:0; }
+  #main-stack[data-lens="agent"] .sec-dev { order:1; }
+  .agent-deck { background:linear-gradient(90deg,#08131d,#0d1119); border:1px solid #1e4b5a; border-radius:10px; padding:10px 12px; margin-top:10px; }
+  .agent-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:7px; font-size:11px; font-weight:800; }
+  .agent-grid { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .schema-out { display:none; margin:8px 0 0; background:#06090f; border:1px solid #1b3648; border-radius:6px; padding:8px; font-size:10.5px; color:#bceeff; max-height:220px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .schema-out.open { display:block; }
 </style>
 </head>
 <body>
@@ -1662,12 +1684,18 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <span class="pill" id="fac-badge" title="${escHtml(facNames)} + Native">${liveFacs}/${stats.facilitators.length} FACS LIVE</span>
     </div>
     <div class="cta-group">
+      <div class="lens-seg" id="lens-seg" role="tablist" aria-label="Audience Lens">
+        <button class="lens-btn active" type="button" data-lens="live">LIVE</button>
+        <button class="lens-btn" type="button" data-lens="dev">DEV</button>
+        <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
+      </div>
       <button id="copy-rpc-btn" class="btn-primary" type="button">Copy RPC URL</button>
       <button id="fire-500-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
     </div>
   </header>
 
-  <section class="pmf-split">
+  <main id="main-stack" data-lens="live">
+  <section class="pmf-split sec-pmf">
     <div class="score-box">
       <div class="score-head">
         <span class="hi">TRUE EXTERNAL PMF (NON-STACC · /HR)</span>
@@ -1695,7 +1723,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     </div>
   </section>
 
-  <section class="funnel-card">
+  <section class="funnel-card sec-funnel">
     <div class="pmf-head">
       <span><b>x402 CONVERSION FUNNEL &amp; DROP-OFFS</b> (EXTERNAL · ${fnR.windowMinutes}m ROLLING /HR)</span>
       <span id="fn-summary" class="hi">402&rarr;ATT ${fn.external.pct402ToAttempt.toFixed(1)}% · ATT&rarr;200 ${fn.external.pctAttemptTo200.toFixed(1)}% · REPEAT ${fn.external.repeat_callers}</span>
@@ -1710,7 +1738,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     <div class="drop-bar"><span class="mut" style="font-weight:800;">TOP DROP-OFFS:</span><span id="fn-dropoffs" style="display:inline-flex;flex-wrap:wrap;gap:6px;">${initialDropoffsHtml}</span></div>
   </section>
 
-  <section class="pmf-bar-card">
+  <section class="pmf-bar-card sec-cov">
     <div class="pmf-head">
       <span><b>EXTERNAL PMF COVERAGE</b> (holosol-lt-1 €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Edge Upstream · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
       <span id="pmf-detail" class="hi">$${pmf.external.revUsdPerHr.toFixed(4)} / $${pmf.liveBurnUsdPerHr.toFixed(3)} per hr (${pmf.external.coveragePct.toFixed(1)}%)</span>
@@ -1721,7 +1749,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     </div>
   </section>
 
-  <section class="proof-bar">
+  <section class="proof-bar sec-proof">
     <div class="proof-pills">
       <b class="hi">LIVE PROOF: FTL</b>
       <span class="pill" id="ftl-dexs">${ftl.filterPrograms} DEXS</span>
@@ -1733,7 +1761,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     <a class="proof-cta" href="https://ftl.holosol.xyz" target="_blank" rel="noopener">Open FTL &#8599;</a>
   </section>
 
-  <section class="split">
+  <section class="split sec-split">
     <div class="panel">
       <div class="p-head">
         <span>Live Activity Tape</span>
@@ -1764,8 +1792,9 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     </div>
   </section>
 
-  <section class="fleet-grid" id="fleet-grid">${nodesHtml}</section>
+  <section class="fleet-grid sec-fleet" id="fleet-grid">${nodesHtml}</section>
 
+  <section class="sec-dev" id="dev-deck">
   <div class="chain-bar" id="chain-bar">
     <span class="mut" style="font-size:10.5px;font-weight:800;">14 CHAINS:</span>
     <button class="c-pill active" type="button" data-chain="solana">Solana</button>
@@ -1808,10 +1837,34 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <button id="s3-btn" class="copy-mini" type="button" data-copy="WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz | MCP: https://holosol.xyz/mcp | Snapshots: https://lt1.holosol.xyz/snapshots/latest.json">Copy</button>
       </div>
       <pre id="s3-code" class="setup-code">WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz
-MCP: https://holosol.xyz/mcp · Rail: Solana USDC/SOL (PayAI/Dexter/Daydreams)
+MCP: https://holosol.xyz/mcp · Rail: Solana USDC/SOL (PayAI/Kobaru/Ultravioleta)
 Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
     </div>
   </section>
+  </section>
+
+  <section class="agent-deck sec-agent" id="agent-deck">
+    <div class="agent-top">
+      <span style="color:var(--cyan);">AGENT &amp; MCP DISCOVERY · <code>xyz.holosol/superrpc</code></span>
+      <div class="agent-grid">
+        <button id="inspect-402-btn" class="btn-probe" type="button" style="padding:4px 10px;font-size:11px;">Inspect 402 Schema</button>
+        <button class="copy-mini" type="button" data-copy="https://holosol.xyz/mcp">Copy MCP URL</button>
+      </div>
+    </div>
+    <div class="agent-grid">
+      <a class="d-link" href="https://registry.modelcontextprotocol.io/v0.1/servers?search=holosol" target="_blank" rel="noopener">Official MCP: xyz.holosol/superrpc</a>
+      <a class="d-link" href="/.well-known/mcp.json">mcp.json</a>
+      <a class="d-link" href="/.well-known/x402.json">x402.json</a>
+      <a class="d-link" href="/openapi.json">openapi.json</a>
+      <a class="d-link" href="/llms.txt">llms.txt</a>
+      <a class="d-link" href="/llms-full.txt">llms-full.txt</a>
+      <a class="d-link" href="https://www.x402scan.com/server/ae55301d-d896-4e4d-a738-12a731d73def" target="_blank" rel="noopener">x402scan (25 routes) &#8599;</a>
+      <span class="pill">Accept: text/markdown &rarr; /llms.txt</span>
+      <span class="pill">Accept: application/json &rarr; live JSON</span>
+    </div>
+    <pre id="schema-out" class="schema-out"></pre>
+  </section>
+  </main>
 
   <footer class="footer-bar">
     <div class="disc-links">
@@ -1849,7 +1902,38 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
 
   var CHAINS = ${safeChainsJson};
 
+  function setLens(lens){
+    if (lens !== "live" && lens !== "dev" && lens !== "agent") lens = "live";
+    var stack = document.getElementById("main-stack");
+    if (stack) stack.setAttribute("data-lens", lens);
+    document.querySelectorAll(".lens-btn").forEach(function(el){
+      el.classList.toggle("active", el.getAttribute("data-lens") === lens);
+    });
+  }
+  try {
+    var initLens = new URLSearchParams(window.location.search).get("lens");
+    if (initLens) setLens(initLens);
+  } catch (e) {}
+
   document.addEventListener("click", function(ev){
+    var lb = ev.target && ev.target.closest ? ev.target.closest(".lens-btn[data-lens]") : null;
+    if (lb) {
+      setLens(lb.getAttribute("data-lens"));
+      return;
+    }
+    var ib = ev.target && ev.target.closest ? ev.target.closest("#inspect-402-btn") : null;
+    if (ib) {
+      var out = document.getElementById("schema-out");
+      if (out) { out.classList.add("open"); out.textContent = "Probing POST /rpc for live 402 PAYMENT-REQUIRED..."; }
+      fetch("/rpc", { method: "POST", headers: { "x-holosol-source": "stacc-probe" } })
+        .then(function(r){
+          var hdr = r.headers.get("payment-required") || "";
+          var decoded = hdr ? JSON.parse(atob(hdr)) : {};
+          if (out) out.textContent = "HTTP " + r.status + " · PAYMENT-REQUIRED (" + hdr.length + " B base64)\\n" + JSON.stringify({ resource: decoded.resource, bazaar: decoded.extensions && decoded.extensions.bazaar, acceptsCount: (decoded.accepts || []).length, firstAccept: (decoded.accepts || [])[0] }, null, 2);
+        })
+        .catch(function(){ if (out) out.textContent = "Probe failed"; });
+      return;
+    }
     var cp = ev.target && ev.target.closest ? ev.target.closest(".c-pill[data-chain]") : null;
     if (cp) {
       var slug = cp.getAttribute("data-chain");
@@ -2396,10 +2480,61 @@ async function routeRequest(
   }
 
   if (url.pathname === "/" || url.pathname === "/index.html") {
+    const accept = (request.headers.get("accept") ?? "").toLowerCase();
+    const wantsHtml = accept.includes("text/html");
+    if (url.pathname === "/" && !wantsHtml && (accept.includes("text/markdown") || accept.includes("text/plain"))) {
+      recordFunnelDiscovery(runtime, request, env, "/", "GET:markdown");
+      const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+      const ct = accept.includes("text/markdown")
+        ? "text/markdown; charset=utf-8"
+        : "text/plain; charset=utf-8";
+      return new Response(buildLlmsTxt(pricing), {
+        headers: {
+          "content-type": ct,
+          "access-control-allow-origin": "*",
+          "vary": "Accept",
+          "cache-control": "public, max-age=60",
+        },
+      });
+    }
+    if (url.pathname === "/" && !wantsHtml && accept.includes("application/json")) {
+      recordFunnelDiscovery(runtime, request, env, "/", "GET:json");
+      const stats = await computeFleetStats(env);
+      return new Response(
+        JSON.stringify(
+          {
+            ...stats,
+            discovery: {
+              x402: "https://holosol.xyz/.well-known/x402.json",
+              x402Alias: "https://holosol.xyz/.well-known/x402",
+              mcpManifest: "https://holosol.xyz/.well-known/mcp.json",
+              mcpEndpoint: "https://holosol.xyz/mcp",
+              officialMcpRegistry: "https://registry.modelcontextprotocol.io/v0.1/servers?search=holosol",
+              agentCard: "https://holosol.xyz/.well-known/agent-card.json",
+              openapi: "https://holosol.xyz/openapi.json",
+              llmsTxt: "https://holosol.xyz/llms.txt",
+              llmsFullTxt: "https://holosol.xyz/llms-full.txt",
+              x402scan: "https://www.x402scan.com/server/ae55301d-d896-4e4d-a738-12a731d73def",
+            },
+          },
+          null,
+          2
+        ),
+        {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "access-control-allow-origin": "*",
+            "vary": "Accept",
+            "cache-control": "no-store, max-age=0",
+          },
+        }
+      );
+    }
     const stats = await computeFleetStats(env);
     return new Response(renderHtml(env, stats), {
       headers: {
         "content-type": "text/html; charset=utf-8",
+        "vary": "Accept",
         "cache-control": "no-store",
       },
     });
