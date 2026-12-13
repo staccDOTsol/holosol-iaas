@@ -19,8 +19,9 @@ curl -fsSL https://holosol.xyz/proxy.mjs | node
 #    import { createHolosolFetch } from "https://holosol.xyz/fetch.mjs"
 
 # 3. Connect Streamable HTTP MCP (5 free reads built in):
-#    https://holosol.xyz/mcp   (Official MCP Registry: xyz.holosol/superrpc)
-#    https://ftl.holosol.xyz/mcp (Official MCP Registry: xyz.holosol/ftl-composer)
+#    https://holosol.xyz/mcp       (Official MCP Registry: xyz.holosol/superrpc)
+#    https://holosol.xyz/pulse/mcp (Live 4-vector telemetry & House vs Outside ledger)
+#    https://ftl.holosol.xyz/mcp   (Official MCP Registry: xyz.holosol/ftl-composer)
 
 # 4. Solana mainnet genesis & x402 v2 range-streamable snapshots (holosol-chi-1):
 #    Dry-run live probe (free genesis + live slot/size/402 pricing + Agave flags):
@@ -48,6 +49,34 @@ TX=$(solana transfer EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv 0.001 --allow-
 ./scripts/holosol-fastboot.sh --tx-sig "$TX" --ledger-dir /mnt/ledger --snapshots-dir /mnt/snapshots
 ```
 
+## One-Click MCP Install (Cursor, VS Code, Claude, Windsurf, Cline)
+
+Connect any Streamable HTTP MCP client with zero API keys to start (`holosol_chains`, `holosol_quote`, `holosol_pricing`, `holosol_rpc_call` free probes, `pulse_snapshot`, plus built-in free trials; optional `X-Holosol-Session` unlock via [holosol.xyz/x402/claim](https://holosol.xyz/x402/claim)):
+
+| Server | Endpoint | Cursor | VS Code |
+| --- | --- | --- | --- |
+| **Holosol SuperRPC** (12 tools, 14 chains) | `https://holosol.xyz/mcp` | [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=holosol-superrpc&config=eyJ1cmwiOiJodHRwczovL2hvbG9zb2wueHl6L21jcCJ9) | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-007ACC?style=flat-square&logo=visualstudiocode)](https://vscode.dev/redirect/mcp/install?name=holosol-superrpc&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fholosol.xyz%2Fmcp%22%7D) |
+| **Holosol Pulse** (4 live telemetry tools) | `https://holosol.xyz/pulse/mcp` | [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=holosol-pulse&config=eyJ1cmwiOiJodHRwczovL2hvbG9zb2wueHl6L3B1bHNlL21jcCJ9) | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-007ACC?style=flat-square&logo=visualstudiocode)](https://vscode.dev/redirect/mcp/install?name=holosol-pulse&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fholosol.xyz%2Fpulse%2Fmcp%22%7D) |
+| **FTL Solana Composer** (37-DEX LP tools) | `https://ftl.holosol.xyz/mcp` | [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=ftl-composer&config=eyJ1cmwiOiJodHRwczovL2Z0bC5ob2xvc29sLnh5ei9tY3AifQ%3D%3D) | [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-007ACC?style=flat-square&logo=visualstudiocode)](https://vscode.dev/redirect/mcp/install?name=ftl-composer&config=%7B%22type%22%3A%22http%22%2C%22url%22%3A%22https%3A%2F%2Fftl.holosol.xyz%2Fmcp%22%7D) |
+
+```bash
+# Claude Code (1-line Streamable HTTP):
+claude mcp add --transport http holosol-superrpc https://holosol.xyz/mcp
+claude mcp add --transport http holosol-pulse https://holosol.xyz/pulse/mcp
+```
+
+```json
+// Cursor (~/.cursor/mcp.json) | Windsurf uses "serverUrl" | Cline uses "type": "streamableHttp"
+// Claude Desktop: Settings > Connectors > https://holosol.xyz/mcp (or npx -y mcp-remote https://holosol.xyz/mcp)
+{
+  "mcpServers": {
+    "holosol-superrpc": { "url": "https://holosol.xyz/mcp" },
+    "holosol-pulse": { "url": "https://holosol.xyz/pulse/mcp" }
+  }
+}
+```
+
+Full IDE snippets (Claude Desktop, Windsurf, Cline, Cursor, VS Code): [docs/MCP-INSTALL.md](./docs/MCP-INSTALL.md) | Automated LLM setup: [llms-install.md](./llms-install.md) | Marketplace metadata: [smithery.yaml](./smithery.yaml), [glama.json](./glama.json), [.well-known/mcp/server-card.json](./.well-known/mcp/server-card.json).
 ## Components (All Day 1)
 
 - **`crates/holo-common`**: x402 v2 wire structs (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`, `SIGN-IN-WITH-X`, `batch-settlement` 175-byte Ed25519 vouchers), JSON-RPC 2.0 single/batch parser, EVM method classifier (`eth_blockNumber`/`eth_gasPrice`/`eth_chainId` short-TTL cache, finalized block/receipt cache, `eth_getLogs`/`debug_trace*` admission floors), dynamic execution-cost metering (`cache_hit ? 1 : floor + bytes/128KiB + exec_us/25ms`), and zero-bloat Solana legacy/v0 wire tx decoder + `feePayer` co-signer.
