@@ -23,9 +23,29 @@ curl -fsSL https://holosol.xyz/proxy.mjs | node
 #    https://ftl.holosol.xyz/mcp (Official MCP Registry: xyz.holosol/ftl-composer)
 
 # 4. Solana mainnet genesis & x402 v2 range-streamable snapshots (holosol-chi-1):
+#    Dry-run live probe (free genesis + live slot/size/402 pricing + Agave flags):
+curl -fsSL https://raw.githubusercontent.com/staccDOTsol/holosol-iaas/main/scripts/holosol-fastboot.sh | bash -s -- --dry-run
+#    Direct endpoints:
 #    GET https://chi1.holosol.xyz/genesis.tar.bz2
+#    GET https://chi1.holosol.xyz/snapshots/latest.json
 #    GET https://chi1.holosol.xyz/snapshot.tar.bz2
 #    GET https://chi1.holosol.xyz/incremental-snapshot.tar.bz2
+```
+
+## Solana Validator Fastboot (`scripts/holosol-fastboot.sh`)
+
+Cold-boot an Agave or Firedancer mainnet validator with free `genesis.tar.bz2`, live manifest discovery, resumable HTTP Range streaming, atomic `.part` integrity checks (byte count + bzip2/zstd magic), and zero-SDK x402 v2 settlement (no private keys in the script):
+
+```bash
+# 1. Inspect live snapshot slot, archive sizes, 402 quote & local disk check (read-only)
+./scripts/holosol-fastboot.sh --dry-run --ledger-dir /mnt/ledger
+
+# 2. Download free mainnet genesis.tar.bz2 right now
+./scripts/holosol-fastboot.sh --mode genesis --ledger-dir /mnt/ledger
+
+# 3. Fund once via solana CLI or any wallet (SOL/USDC/USDT/USDG), then claim & fastboot
+TX=$(solana transfer EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv 0.001 --allow-unfunded-recipient --output json | jq -r .signature)
+./scripts/holosol-fastboot.sh --tx-sig "$TX" --ledger-dir /mnt/ledger --snapshots-dir /mnt/snapshots
 ```
 
 ## Components (All Day 1)
