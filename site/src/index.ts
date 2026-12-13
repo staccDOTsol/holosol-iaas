@@ -1706,9 +1706,11 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .setup-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-top:10px; }
   @media (max-width:860px) { .setup-grid { grid-template-columns:1fr; } }
   .setup-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; display:flex; flex-direction:column; gap:6px; min-width:0; }
-  .setup-top { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; font-weight:800; color:var(--acc); text-transform:uppercase; letter-spacing:0.04em; white-space:nowrap; }
+  .setup-top { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; font-weight:800; color:var(--acc); text-transform:uppercase; letter-spacing:0.04em; white-space:nowrap; min-width:0; }
+  .setup-top span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
   .setup-code { margin:0; background:#070a10; border:1px solid #161d2b; border-radius:6px; padding:7px 8px; font-size:10.5px; color:#d8e6ff; white-space:pre-wrap; word-break:break-all; overflow-wrap:anywhere; line-height:1.4; }
-  .copy-mini { background:#091a14; color:var(--acc); border:1px solid #265f4b; border-radius:5px; padding:3px 8px; font:700 10.5px inherit; cursor:pointer; }
+  .copy-mini { background:#091a14; color:var(--acc); border:1px solid #265f4b; border-radius:5px; padding:3px 8px; font:700 10.5px inherit; cursor:pointer; flex-shrink:0; }
+  .sdk-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; font-size:10.5px; }
   .copy-mini:hover { border-color:var(--acc); }
   .disc-links { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .d-link { background:var(--card); border:1px solid var(--line); color:#c5d4ec; padding:4px 8px; border-radius:5px; text-decoration:none; font-weight:700; font-size:11px; }
@@ -1880,7 +1882,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <section class="setup-grid" id="setup-guide">
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s1-title">1. Zero-SDK Plain URL (All 14 Chains · 5 Free Reads/10m)</span>
+        <span id="s1-title">1. Zero-SDK URL · 5 Free Reads</span>
         <button id="s1-btn" class="copy-mini" type="button" data-copy="curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/json' -d '{&quot;chain&quot;:&quot;solana&quot;,&quot;txSig&quot;:&quot;&lt;txSig&gt;&quot;}'">Copy</button>
       </div>
       <pre id="s1-code" class="setup-code"># Plain URL (Zero-SDK): send SOL/ETH/native gas or USDC/USDT/USDG -> claim universal /s/&lt;tok&gt;
@@ -1889,15 +1891,15 @@ curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/jso
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s2-title">2. Local Proxy / SDK Drop-In (Zero Rewrite)</span>
+        <span id="s2-title">2. Local Proxy · SDK Drop-In</span>
         <button id="s2-btn" class="copy-mini" type="button" data-copy="node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai">Copy</button>
       </div>
       <pre id="s2-code" class="setup-code">node sdks/holosol-proxy/bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai
-// Local 127.0.0.1:8899 (Solana) + :8545/:chain (13 EVMs) | or &lt;script src="https://rpc.holosol.xyz/x402.js"&gt;</pre>
+// or createHolosolFetch() / &lt;script src="https://rpc.holosol.xyz/x402.js"&gt;</pre>
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s3-title">3. WSS · gRPC · MCP · 14-Chain Claim Treasuries</span>
+        <span id="s3-title">3. WSS · gRPC · MCP · Claim</span>
         <button id="s3-btn" class="copy-mini" type="button" data-copy="SOL/USDC/USDT/USDG: ${env.TREASURY_SOL} | EVM (13 chains): ${payToEvm} | Claim: https://holosol.xyz/x402/claim | MCP: https://holosol.xyz/mcp">Copy</button>
       </div>
       <pre id="s3-code" class="setup-code">SOL/USDC/USDT/USDG: ${env.TREASURY_SOL} · EVM (13 chains): ${payToEvm}
@@ -1905,6 +1907,14 @@ WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz · MCP: https://
 Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
     </div>
   </section>
+  <div class="sdk-bar" id="sdk-links">
+    <span class="mut" style="font-weight:800;">DROP-IN SDKS &amp; FORKS:</span>
+    <a class="d-link" href="https://github.com/staccDOTsol/holosol-adapters" target="_blank" rel="noopener">14 Adapters (holosol-adapters) &#8599;</a>
+    <a class="d-link" href="https://github.com/staccDOTsol/solana-web3.js/tree/feat/holosol-x402-rpc" target="_blank" rel="noopener">solana-web3.js &#8599;</a>
+    <a class="d-link" href="https://github.com/staccDOTsol/kit/tree/feat/holosol-x402-transport" target="_blank" rel="noopener">@solana/kit &#8599;</a>
+    <a class="d-link" href="https://github.com/staccDOTsol/viem/tree/feat/holosol-x402-transport" target="_blank" rel="noopener">viem &#8599;</a>
+    <a class="d-link" href="https://github.com/staccDOTsol/ethers.js/tree/feat/holosol-x402-provider" target="_blank" rel="noopener">ethers.js &#8599;</a>
+  </div>
   </section>
 
   <section class="agent-deck sec-agent" id="agent-deck">
@@ -1919,6 +1929,7 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       <a class="d-link" href="https://registry.modelcontextprotocol.io/v0.1/servers?search=holosol" target="_blank" rel="noopener">Official MCP: xyz.holosol/superrpc</a>
       <a class="d-link" href="/.well-known/mcp.json">mcp.json</a>
       <a class="d-link" href="/.well-known/x402.json">x402.json</a>
+      <a class="d-link" href="/.well-known/agent-card.json">agent-card.json</a>
       <a class="d-link" href="/openapi.json">openapi.json</a>
       <a class="d-link" href="/x402/claim">Zero-SDK: /x402/claim &rarr; /s/&lt;tok&gt;</a>
       <a class="d-link" href="/llms.txt">llms.txt</a>
