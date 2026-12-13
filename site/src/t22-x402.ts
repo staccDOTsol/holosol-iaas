@@ -10,6 +10,11 @@ import type { EdgeRuntime, GatewayEnv } from "./x402";
 import { selectSolanaReadCandidates } from "./x402";
 
 export const X402_SETTLEMENT_PROGRAM_ID = "HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V";
+export const X402_GENESIS_MINT = "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D";
+export const X402_GENESIS_META_PDA = "WiaKmLiqueP7UuJSTyTVsjwPgHHXG37zJu3zj1qSyDj";
+export const X402_GENESIS_RECEIPT_PDA = "m11joAjcJDgCxjroCciufa9NZDLKJEJgnAH4THsSxSL";
+export const X402_GENESIS_SETTLEMENT_TX =
+  "AyVoJVzUbGmKmkgQRqKajKeNRPB997yy9fY3u2YTvEGRH42x4H6wfSJAFGcicwN4oGDgqWjt8eetct2ewDpXBa4";
 export const CANONICAL_WRAP_PROGRAM_ID = "Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K";
 export const HOLO_ESCROW_PROGRAM_ID = "4GMGc9aorW8GAWhAY3GrskuEX5PWnxwka9XGvYvz8Fvj";
 export const EVM_ATOMIC_SETTLE_BASE = "0x4dc94ded81d22ff52ab229115fd44ca9648263b1";
@@ -65,6 +70,10 @@ export const ONCHAIN_SBFV3_REGISTRY = {
   network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
   arch: "sBPFv3",
   x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+  x402GenesisMint: X402_GENESIS_MINT,
+  x402GenesisMetaPda: X402_GENESIS_META_PDA,
+  x402GenesisReceiptPda: X402_GENESIS_RECEIPT_PDA,
+  x402GenesisSettlementTx: X402_GENESIS_SETTLEMENT_TX,
   canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
   holoEscrowProgram: HOLO_ESCROW_PROGRAM_ID,
   t22VerifyEndpoint: "https://holosol.xyz/api/x402/t22/{mint}",

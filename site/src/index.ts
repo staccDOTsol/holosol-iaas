@@ -45,6 +45,7 @@ import {
   EVM_ATOMIC_SETTLE_BASE,
   ONCHAIN_EVM_WAVE2_REGISTRY,
   ONCHAIN_SBFV3_REGISTRY,
+  X402_GENESIS_MINT,
   X402_SETTLEMENT_PROGRAM_ID,
   readX402T22Mint,
 } from "./t22-x402";
@@ -1581,6 +1582,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     pulseOrigin: PULSE_UPSTREAM_ORIGIN,
     t22VerifyEndpoint: `${edgeOrigin}/api/x402/t22/{mint}`,
     x402SettlementProgram: X402_SETTLEMENT_PROGRAM_ID,
+    x402GenesisMint: X402_GENESIS_MINT,
     canonicalWrapProgram: CANONICAL_WRAP_PROGRAM_ID,
     evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
     onchainRegistry: ONCHAIN_SBFV3_REGISTRY,
@@ -2038,7 +2040,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     </div>
     <div class="hero-actions">
       <button type="button" class="pill pill-btn pill-cyan" id="hero-bridge-btn">BRIDGE QUOTE (SOL &lt;-&gt; BASE)</button>
-      <button type="button" class="pill pill-btn pill-cyan" id="hero-t22-btn" title="Verify on-chain Token-2022 x402 v2 via doublemint v2 HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V">T22 x402 VERIFY (HKiSnPXa)</button>
+      <button type="button" class="pill pill-btn pill-cyan" id="hero-t22-btn" title="Verify live on-chain HX402 genesis mint CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D via doublemint v2 HKiSnPXa">T22 x402 VERIFY (HX402)</button>
     </div>
   </section>
   <div id="hero-instant-out" class="hero-out"></div>
@@ -2452,17 +2454,18 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
   }
   async function runT22VerifyInstant(){
     var box = document.getElementById("hero-instant-out");
-    var mint = "Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt";
-    if (box) { box.classList.add("open"); box.textContent = "T22 x402 VERIFY · reading " + mint.slice(0, 8) + ".. via bare-metal Solana RPC..."; }
+    var mint = "${X402_GENESIS_MINT}";
+    if (box) { box.classList.add("open"); box.textContent = "T22 x402 VERIFY · reading HX402 " + mint.slice(0, 8) + ".. via bare-metal Solana RPC..."; }
     try {
       var t0 = performance.now();
       var r = await fetch("/api/x402/t22/" + mint, { cache: "no-store" });
       var ms = Math.round(performance.now() - t0);
       var j = await r.json();
       var sym = (j.tokenMetadata && j.tokenMetadata.symbol) ? j.tokenMetadata.symbol : mint.slice(0, 8);
-      var msg = "T22 VERIFY LIVE (" + ms + "ms) · " + sym + " · Slot #" + Number(j.slot || 0).toLocaleString() + " · Upstream: " + String(j.upstream || "solana") + " · doublemint v2: " + String(j.x402SettlementProgram || "HKiSnPXa..") + " · x402:v=2=" + String(Boolean(j.hasX402Spec));
+      var accCnt = (j.spec && Array.isArray(j.spec.accepts)) ? j.spec.accepts.length : 0;
+      var msg = "T22 VERIFY LIVE (" + ms + "ms) · " + sym + " · Slot #" + Number(j.slot || 0).toLocaleString() + " · Upstream: " + String(j.upstream || "solana") + " · doublemint v2: " + String(j.x402SettlementProgram || "HKiSnPXa..") + " · x402:v=2=" + String(Boolean(j.hasX402Spec)) + " (" + accCnt + " rails: USDC/toroSOL/SOL)";
       if (box) box.textContent = msg;
-      pushTape("stacc", "req", "T22 200", sym + " · " + String(j.upstream || "rpc") + " · " + ms + "ms");
+      pushTape("stacc", "req", "T22 200", sym + " · x402:v=2=" + String(Boolean(j.hasX402Spec)) + " · " + ms + "ms");
     } catch (e) {
       if (box) box.textContent = "T22 verify network error";
     }

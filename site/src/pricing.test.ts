@@ -795,7 +795,8 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain("14/14 SOVEREIGN");
     expect(html).toContain("22 sBPFv3 + 20 EVM LIVE");
     expect(html).toContain("BRIDGE QUOTE (SOL &lt;-&gt; BASE)");
-    expect(html).toContain("T22 x402 VERIFY (HKiSnPXa)");
+    expect(html).toContain("T22 x402 VERIFY (HX402)");
+    expect(html).toContain("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
     expect(html).toContain("RUN KELLY ($1k)");
     expect(html).toContain("COPY 1-LINE PLAY");
     expect(html).not.toContain("Fetching live holosol.game.v1 feeds...");
@@ -3563,6 +3564,23 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const w = (await rW.json()) as { parlay: { relevant: { gameId: string } | null; spotlight: { gameId: string } | null } };
       expect(["holosol:uncapped-rpc-arb", "wave0:cc-vrf-randomness", "aichat:inference-arb"]).not.toContain(w.parlay.relevant?.gameId);
       expect(["holosol:uncapped-rpc-arb", "wave0:cc-vrf-randomness", "aichat:inference-arb"]).not.toContain(w.parlay.spotlight?.gameId);
+
+      // #792: holosol-pulse-sse + stacc-fleet UA + cf-worker jarettrsdunn.workers.dev classify strictly as stacc (0 external PMF pollution!)
+      const cPulseUa = classifyCaller(
+        new Request("https://holosol.xyz/api/x402/arena", { headers: { "user-agent": "holosol-pulse-sse/1.0 (stacc-fleet)", "cf-connecting-ip": "203.0.113.201" } }),
+        TEST_ENV
+      );
+      expect(cPulseUa.bucket).toBe("stacc");
+      const cCfWorker = classifyCaller(
+        new Request("https://holosol.xyz/api/fleet-stats", { headers: { "cf-worker": "holosol-pulse.jarettrsdunn.workers.dev", "cf-connecting-ip": "203.0.113.202" } }),
+        TEST_ENV
+      );
+      expect(cCfWorker.bucket).toBe("stacc");
+      const cTagOnly = classifyCaller(
+        new Request("https://holosol.xyz/api/funnel", { headers: { "user-agent": "Mozilla/5.0 (compatible; stacc-fleet)", "cf-connecting-ip": "203.0.113.203" } }),
+        TEST_ENV
+      );
+      expect(cTagOnly.bucket).toBe("stacc");
     } finally {
       globalThis.fetch = origFetch;
     }

@@ -475,6 +475,7 @@ export const STACC_DOMAINS = [
   "surebets.fun",
   "lping.fun",
   "liquidityxyz.fun",
+  "jarettrsdunn.workers.dev",
   "kash-dash.jarettrsdunn.workers.dev",
   "lp-gobbler",
 ];
@@ -533,7 +534,7 @@ function matchStaccWallet(payer: string | null | undefined): boolean {
 }
 
 const STACC_FLEET_UA_RE =
-  /^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-|evm-relaunch-prep|portfolio-indexer|capital-watcher|wave0-live-wrappers|wave0-games|qwencoin-games|sbfv3-)/i;
+  /(?:^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-|evm-relaunch-prep|portfolio-indexer|capital-watcher|wave0-live-wrappers|wave0-games|qwencoin-games|sbfv3-|doublemint-x402|x402-spawner|x402-growth)|\bstacc-fleet\b|\bholosol-pulse(?:-sse)?\b)/i;
 
 /**
  * Strictly separates STACC / adjacent internal dogfood from TRUE EXTERNAL non-stacc PMF.
