@@ -157,8 +157,8 @@ export interface BridgeQuoteResponse {
   note: string;
 }
 
-const DEFAULT_SOL_QUOTE_ADDR = "11111111111111111111111111111111";
-const DEFAULT_EVM_QUOTE_ADDR = "0x000000000000000000000000000000000000dEaD";
+const DEFAULT_SOL_QUOTE_ADDR = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv";
+const DEFAULT_EVM_QUOTE_ADDR = "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1";
 
 export function normalizeBridgeChain(raw: string | undefined): BridgeChainMeta | null {
   if (!raw) return null;
