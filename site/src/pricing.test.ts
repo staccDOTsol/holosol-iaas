@@ -775,6 +775,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain("Active holosol-lt-1");
     expect(html).toContain("Scale 2x Leaf");
     expect(html).toContain("LIVE PROOF: FTL");
+    expect(html).toContain("INCUMBENT (live rate)");
     expect(html).toContain("https://ftl.holosol.xyz");
     expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
     expect(html).not.toContain("holosol-eu-1");
@@ -837,11 +838,21 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
             fleet_reqs: 4250,
             fleet_ok: 4200,
             fleet_rps: 26.05,
-            fleet_apps: { "kash-mac": 1286, "cf-worker": 389, "torosol.fun": 180 },
+            fleet_apps: { "kash-mac": 1286, "cf-worker": 389, "torosol.fun": 180, ftl: 120 },
             fleet_recent: [{ ts: 1797137057, proto: "rpc", app: "kash-mac", rttMs: 32.4, status: 200 }],
             external_reqs: 133,
             external_402s: 102,
             external_unique_callers: 37,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.includes("ftl.holosol.xyz/api/status")) {
+        return new Response(
+          JSON.stringify({
+            startedTs: Date.now() - 3600_000,
+            liveRates: { uptimeSec: 3600, msgsPerHr: 720000, eventsPerHr: 185000, mibPerHr: 512.0, filterPrograms: 37 },
+            lanes: [{ lane: "geyser-primary", connected: true, filterPrograms: 37 }],
           }),
           { status: 200, headers: { "content-type": "application/json" } }
         );
@@ -864,8 +875,12 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
           stacc: { reqs: number; ok: number; rps: number; activeApps: string[] };
         };
         recentEvents: Array<{ bucket: string; label: string; detail: string }>;
+        ftlProof: { filterPrograms: number; eventsPerHr: number; mibPerHr: number; ftlRpcPerHr: number; incumbentUsdPerMo: number; holosolIncrementalUsdPerMo: number };
       };
       expect(data.pmf.stacc.reqs).toBeGreaterThanOrEqual(4250);
+      expect(data.ftlProof.filterPrograms).toBe(37);
+      expect(data.ftlProof.holosolIncrementalUsdPerMo).toBe(0);
+      expect(data.ftlProof.incumbentUsdPerMo).toBeGreaterThanOrEqual(746);
       expect(data.pmf.stacc.ok).toBeGreaterThanOrEqual(4200);
       expect(data.pmf.stacc.rps).toBeGreaterThanOrEqual(26.05);
       expect(data.pmf.stacc.activeApps[0]).toBe("kash-mac");
@@ -1203,6 +1218,16 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
           { status: 200 }
         );
       }
+      if (u.includes("ftl.holosol.xyz/api/status")) {
+        return new Response(
+          JSON.stringify({
+            startedTs: Date.now() - 3600_000,
+            liveRates: { uptimeSec: 3600, msgsPerHr: 720000, eventsPerHr: 185000, mibPerHr: 512.0, filterPrograms: 37 },
+            lanes: [{ lane: "geyser-primary", connected: true, filterPrograms: 37 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480880000 }), { status: 200 });
     }) as typeof fetch;
     try {
@@ -1284,6 +1309,16 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
             ],
           }),
           { status: 200 }
+        );
+      }
+      if (u.includes("ftl.holosol.xyz/api/status")) {
+        return new Response(
+          JSON.stringify({
+            startedTs: Date.now() - 3600_000,
+            liveRates: { uptimeSec: 3600, msgsPerHr: 720000, eventsPerHr: 185000, mibPerHr: 512.0, filterPrograms: 37 },
+            lanes: [{ lane: "geyser-primary", connected: true, filterPrograms: 37 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
         );
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480880000 }), { status: 200 });

@@ -75,7 +75,122 @@ const LAMPORTS_PER_CREDIT_STATIC = 35;
 const USD_PER_CREDIT_STATIC = 0.000005;
 const ACTIVE_NODE_TIMEOUT_MS = 2200;
 const FLEET_CACHE_TTL_MS = 1500;
+const FTL_STATUS_CACHE_TTL_MS = 15_000;
+const FTL_STATUS_URL = "https://ftl.holosol.xyz/api/status";
+const FTL_FLY_PERF_8X_USD_MO = 247;
+const FTL_HELIUS_BIZ_STREAM_USD_MO = 499;
+const FTL_EGRESS_USD_PER_GB = 0.08;
 const DEFAULT_CHERRY_CREDIT_EUR = 220.80;
+
+interface FtlProofSnapshot {
+  live: boolean;
+  url: string;
+  filterPrograms: number;
+  eventsPerHr: number;
+  msgsPerHr: number;
+  mibPerHr: number;
+  ftlRpcPerHr: number;
+  uptimeSec: number;
+  incumbentUsdPerMo: number;
+  egressOverageUsdPerMo: number;
+  holosolIncrementalUsdPerMo: number;
+  incumbentFormula: string;
+}
+
+interface FtlStatusRawCache {
+  checkedAtMs: number;
+  live: boolean;
+  filterPrograms: number;
+  eventsPerHr: number;
+  msgsPerHr: number;
+  mibPerHr: number;
+  uptimeSec: number;
+}
+
+let lastFtlStatusCache: FtlStatusRawCache | null = null;
+
+async function fetchFtlLiveStatus(nowMs = Date.now()): Promise<FtlStatusRawCache> {
+  if (lastFtlStatusCache && nowMs - lastFtlStatusCache.checkedAtMs < FTL_STATUS_CACHE_TTL_MS) {
+    return lastFtlStatusCache;
+  }
+  const fallback: FtlStatusRawCache = lastFtlStatusCache
+    ? { ...lastFtlStatusCache, checkedAtMs: nowMs }
+    : {
+        checkedAtMs: nowMs,
+        live: false,
+        filterPrograms: 37,
+        eventsPerHr: 0,
+        msgsPerHr: 0,
+        mibPerHr: 0,
+        uptimeSec: 0,
+      };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 1800);
+  try {
+    const resp = await fetch(FTL_STATUS_URL, {
+      signal: ac.signal,
+      headers: { accept: "application/json", "user-agent": "holosol-x402/2 (+https://holosol.xyz)" },
+    });
+    if (!resp.ok) {
+      lastFtlStatusCache = fallback;
+      return fallback;
+    }
+    const data = (await resp.json()) as {
+      startedTs?: number;
+      liveRates?: {
+        uptimeSec?: number;
+        msgsPerHr?: number;
+        eventsPerHr?: number;
+        mibPerHr?: number;
+        filterPrograms?: number;
+      };
+      lanes?: Array<{
+        lane?: string;
+        connected?: boolean;
+        msgs?: number;
+        events?: number;
+        filterPrograms?: number;
+        estimatedWindowPayloadBytes?: number;
+        budgetWindowMs?: number;
+      }>;
+    };
+    const primary = Array.isArray(data.lanes)
+      ? data.lanes.find((l) => l.lane === "geyser-primary") ?? data.lanes.find((l) => l.connected)
+      : undefined;
+    const lr = data.liveRates;
+    const startedTs = asNum(data.startedTs);
+    const derivedUptimeSec = startedTs > 0 && nowMs > startedTs ? Math.max(1, (nowMs - startedTs) / 1000) : 0;
+    const uptimeSec = Math.max(1, Math.round(asNum(lr?.uptimeSec) || derivedUptimeSec || 60));
+    const windowHrs = Math.max(1 / 60, Math.min(1, uptimeSec / 3600));
+    const filterPrograms = Math.max(1, Math.round(asNum(lr?.filterPrograms) || asNum(primary?.filterPrograms) || 37));
+    const msgsPerHr = Math.round(
+      asNum(lr?.msgsPerHr) > 0 ? asNum(lr?.msgsPerHr) : asNum(primary?.msgs) / windowHrs
+    );
+    const eventsPerHr = Math.round(
+      asNum(lr?.eventsPerHr) > 0 ? asNum(lr?.eventsPerHr) : asNum(primary?.events) / windowHrs
+    );
+    const estBytes = asNum(primary?.estimatedWindowPayloadBytes);
+    const mibPerHr = Number(
+      (asNum(lr?.mibPerHr) > 0 ? asNum(lr?.mibPerHr) : estBytes > 0 ? estBytes / (1024 * 1024) / windowHrs : 0).toFixed(1)
+    );
+    const fresh: FtlStatusRawCache = {
+      checkedAtMs: nowMs,
+      live: Boolean(primary?.connected ?? true),
+      filterPrograms,
+      eventsPerHr,
+      msgsPerHr,
+      mibPerHr,
+      uptimeSec,
+    };
+    lastFtlStatusCache = fresh;
+    return fresh;
+  } catch {
+    lastFtlStatusCache = fallback;
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const runtime = createEdgeRuntime();
 
@@ -470,6 +585,7 @@ interface FleetStatsPayload {
     };
   };
   treasuryOnchain: TreasuryOnchainSnapshot;
+  ftlProof: FtlProofSnapshot;
   pricing: DynamicPricingSnapshot;
   streamingMetering: ReturnType<typeof buildStreamingMetering>;
   facilitators: ReturnType<typeof getFacilitatorStatusSummary>;
@@ -547,9 +663,10 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const activeConfigs = configs.filter((c) => c.mode === "active");
   const standbyConfigs = configs.filter((c) => c.mode !== "active");
 
-  const [edgeHealth, treasuryOnchain, activeProbes] = await Promise.all([
+  const [edgeHealth, treasuryOnchain, ftlRaw, activeProbes] = await Promise.all([
     probeHeliusEdgeHealth(env, runtime, nowMs),
     probeTreasuryOnchainSettlements(env, runtime, nowMs),
+    fetchFtlLiveStatus(nowMs),
     Promise.all(
       activeConfigs.map(async (cfg) => {
         const base = cfg.url.replace(/\/$/, "");
@@ -1000,6 +1117,25 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const staccReqsPerHr = Math.round(staccRps * 3600);
   const staccProjected24hReqs = Math.round(staccRps * 86400);
 
+  const ftlCountInWindow = upstreamFleetAppCounts.get("ftl") ?? 0;
+  const ftlRpcPerHr = Math.round(ftlCountInWindow / rollingWindowHrs);
+  const egressOverageUsdPerMo = Number(((ftlRaw.mibPerHr * 730) / 1024 * FTL_EGRESS_USD_PER_GB).toFixed(2));
+  const incumbentUsdPerMo = Math.round(FTL_FLY_PERF_8X_USD_MO + FTL_HELIUS_BIZ_STREAM_USD_MO + egressOverageUsdPerMo);
+  const ftlProof: FtlProofSnapshot = {
+    live: ftlRaw.live,
+    url: "https://ftl.holosol.xyz",
+    filterPrograms: ftlRaw.filterPrograms,
+    eventsPerHr: ftlRaw.eventsPerHr,
+    msgsPerHr: ftlRaw.msgsPerHr,
+    mibPerHr: ftlRaw.mibPerHr,
+    ftlRpcPerHr,
+    uptimeSec: ftlRaw.uptimeSec,
+    incumbentUsdPerMo,
+    egressOverageUsdPerMo,
+    holosolIncrementalUsdPerMo: 0,
+    incumbentFormula: `Fly perf-8x 16GB ($${FTL_FLY_PERF_8X_USD_MO}/mo) + Helius Biz Stream ($${FTL_HELIUS_BIZ_STREAM_USD_MO}/mo) + ${ftlRaw.mibPerHr.toFixed(1)} MiB/hr * 730 / 1024 * $${FTL_EGRESS_USD_PER_GB}/GB ($${egressOverageUsdPerMo.toFixed(2)}/mo) = $${incumbentUsdPerMo}/mo`,
+  };
+
   const baseFunnel = buildFunnelSnapshot(runtime, mergedUpstreamFunnel);
   const funnel = {
     ...baseFunnel,
@@ -1066,6 +1202,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     },
     funnel,
     treasuryOnchain,
+    ftlProof,
     pricing,
     streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
     facilitators: getFacilitatorStatusSummary(runtime.facilitators, nowMs),
@@ -1392,6 +1529,13 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
           .join("")
       : '<span class="pill">0 DROP-OFFS</span>';
 
+  const ftl = stats.ftlProof;
+  const ftlStreamPill =
+    ftl.mibPerHr > 0
+      ? `${ftl.mibPerHr.toFixed(1)} MiB/hr`
+      : ftl.msgsPerHr > 0
+        ? `${fmtCompactRate(ftl.msgsPerHr)} msgs/hr`
+        : "live WSS";
   const initialEventsHtml = stats.recentEvents
     .map(
       (e) =>
@@ -1580,11 +1724,11 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <section class="proof-bar">
     <div class="proof-pills">
       <b class="hi">LIVE PROOF: FTL</b>
-      <span class="pill">$500-$2.5k/mo &rarr; $0 INCR</span>
-      <span class="pill">11 &rarr; 37 SOLANA DEXS</span>
-      <span class="pill">450 MB · lt-1 €0.265/hr</span>
-      <span class="pill">DAS + WSS + lp-zap 1bp</span>
-      <span class="pill warn">8 APPS · 25+ RPS SHARED</span>
+      <span class="pill" id="ftl-dexs">${ftl.filterPrograms} DEXS</span>
+      <span class="pill" id="ftl-ev-hr">${ftl.eventsPerHr > 0 ? fmtCompactRate(ftl.eventsPerHr) + " ev/hr" : "live feed"}</span>
+      <span class="pill" id="ftl-mib-hr">${ftlStreamPill}</span>
+      <span class="pill" id="ftl-rpc-hr">${ftl.ftlRpcPerHr > 0 ? fmtCompactRate(ftl.ftlRpcPerHr) + " RPC/hr" : "DAS + WSS"}</span>
+      <span class="pill warn" id="ftl-vs-pill" title="${escHtml(ftl.incumbentFormula)}">$0 INCR vs $${ftl.incumbentUsdPerMo.toLocaleString()}/mo INCUMBENT (live rate)</span>
     </div>
     <a class="proof-cta" href="https://ftl.holosol.xyz" target="_blank" rel="noopener">Open FTL &#8599;</a>
   </section>
@@ -1871,6 +2015,17 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       }
       setTxt("st-be-hr", fmtRate(st.breakEvenPaidPerHr) + "/hr");
       setTxt("st-be-rps", Number(st.breakEvenRps || pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS for €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h");
+
+      var fp = d.ftlProof || {};
+      setTxt("ftl-dexs", Number(fp.filterPrograms || 37) + " DEXS");
+      setTxt("ftl-ev-hr", Number(fp.eventsPerHr || 0) > 0 ? fmtRate(fp.eventsPerHr) + " ev/hr" : "live feed");
+      setTxt("ftl-mib-hr", Number(fp.mibPerHr || 0) > 0 ? Number(fp.mibPerHr).toFixed(1) + " MiB/hr" : (Number(fp.msgsPerHr || 0) > 0 ? fmtRate(fp.msgsPerHr) + " msgs/hr" : "live WSS"));
+      setTxt("ftl-rpc-hr", Number(fp.ftlRpcPerHr || 0) > 0 ? fmtRate(fp.ftlRpcPerHr) + " RPC/hr" : "DAS + WSS");
+      var fvEl = document.getElementById("ftl-vs-pill");
+      if (fvEl) {
+        fvEl.textContent = "$0 INCR vs $" + Number(fp.incumbentUsdPerMo || 746).toLocaleString() + "/mo INCUMBENT (live rate)";
+        if (fp.incumbentFormula) fvEl.setAttribute("title", fp.incumbentFormula);
+      }
 
       setTxt("fn-summary", "402->ATT " + Number(fnE.pct402ToAttempt || 0).toFixed(1) + "% · ATT->200 " + Number(fnE.pctAttemptTo200 || 0).toFixed(1) + "% · REPEAT " + Number(fnE.repeat_callers || 0));
       setTxt("fn-disc", fmtRate(fnR.discoveredPerHr) + "/hr");
