@@ -1,8 +1,10 @@
 export const HOURS_PER_MONTH = 720;
 export const HELIUS_EDGE_MONTHLY_USD = 49.0;
 export const HELIUS_EDGE_BURN_USD_PER_HR = HELIUS_EDGE_MONTHLY_USD / HOURS_PER_MONTH;
-export const CHERRY_9900X_MONTHLY_USD = 229.32;
-export const CHERRY_7965WX_MONTHLY_USD = 1145.0;
+export const ACTIVE_LT1_MONTHLY_USD = Number((0.2652 * 1.08 * 730).toFixed(2));
+export const SCALE_2X_LEAF_MONTHLY_USD = Number((0.5304 * 1.08 * 730).toFixed(2));
+export const CHERRY_9900X_MONTHLY_USD = ACTIVE_LT1_MONTHLY_USD;
+export const CHERRY_7965WX_MONTHLY_USD = SCALE_2X_LEAF_MONTHLY_USD;
 
 export const DEFAULT_TARGET_MARGIN = 1.35;
 /** Covers marginal Helius credit cost ($49 / 10M = $0.0000049/cr) with strictly positive unit margin. */
@@ -491,8 +493,8 @@ export function computePricingSnapshot(
 
   const tiers: InfraTierProgress[] = [
     buildTierProgress(
-      "helius-edge",
-      "Helius Edge ($49/mo)",
+      "edge-upstream",
+      "Edge Upstream ($49/mo)",
       HELIUS_EDGE_MONTHLY_USD,
       "LIVE",
       liveUsdPerCredit,
@@ -500,19 +502,19 @@ export function computePricingSnapshot(
       cfg
     ),
     buildTierProgress(
-      "cherry-9900x",
-      "Cherry Ryzen 9 9900X ($229.32/mo)",
-      CHERRY_9900X_MONTHLY_USD,
-      bmStatus,
+      "holosol-lt-1",
+      "Active holosol-lt-1 (€0.265/hr · 62 GiB)",
+      ACTIVE_LT1_MONTHLY_USD,
+      bareMetalActive ? "LIVE" : bmStatus,
       liveUsdPerCredit,
       liveRevUsdPerHr,
       cfg
     ),
     buildTierProgress(
-      "cherry-7965wx",
-      "Cherry 7965WX ($1,145/mo)",
-      CHERRY_7965WX_MONTHLY_USD,
-      bmStatus,
+      "scale-2x-leaf",
+      "Scale 2x Leaf (€0.53/hr)",
+      SCALE_2X_LEAF_MONTHLY_USD,
+      "STANDBY: promotes at 100% break-even",
       liveUsdPerCredit,
       liveRevUsdPerHr,
       cfg

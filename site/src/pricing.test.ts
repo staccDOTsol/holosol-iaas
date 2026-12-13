@@ -760,6 +760,11 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       expect(strippedAfterFooter).not.toContain("pollLoop");
       expect(html).toContain('data-chain="robinhood"');
     expect(html).toContain("READY · COLD");
+    expect(html).toContain("60m distinct · salted");
+    expect(html).toContain("Edge Upstream ($49/mo)");
+    expect(html).toContain("Active holosol-lt-1");
+    expect(html).toContain("Scale 2x Leaf");
+    expect(html).not.toMatch(/85x vs|vs Helius|9900X|7965WX/i);
     expect(html).not.toContain("holosol-eu-1");
     } finally {
       globalThis.fetch = origFetch;

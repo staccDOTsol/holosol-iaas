@@ -205,7 +205,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Free Probes (0 cr, HTTP 200): getHealth, getVersion, eth_chainId
 
 ## Real-Time Dynamic Pricing & Payment
-- Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1k standard reads; ${pricing.vsHeliusLowUtilMultiplier.toFixed(1)}x cheaper than Helius $8.54/1k)
+- Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1k standard reads, dynamic break-even curve)
 - Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter, Mogami + Holosol native voucher/SOL/NOFLOWERS
 - Flow: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED header -> sign tx -> retry with PAYMENT-SIGNATURE header -> HTTP 200 + PAYMENT-RESPONSE
 
@@ -247,7 +247,7 @@ ${chainLines}
 - 10 Gbps Compact Snapshots: \`GET https://lt1.holosol.xyz/snapshots/latest.json\`
 
 ## 4. Real-Time Dynamic Break-Even Pricing
-- Live rate: \`$${pricing.liveUsdPerCredit.toFixed(6)}/credit\` (\`$${pricing.effectiveCostPer1k.toFixed(3)}/1k\` standard reads; \`${pricing.vsHeliusLowUtilMultiplier.toFixed(1)}x\` cheaper than Helius \`$8.54/1k\`)
+- Live rate: \`$${pricing.liveUsdPerCredit.toFixed(6)}/credit\` (\`$${pricing.effectiveCostPer1k.toFixed(3)}/1k\` standard reads, dynamic break-even curve)
 - Formula: \`clamp($0.000005, (burnUsdPerHr * 1.35) / max(ewmaCreditsPerHr, 1800), $0.000050)\`
 - Congestion multiplier: \`0.85x..3.0x\` per method; caller volume tier: \`1.0x..0.55x\` automatic discount
 

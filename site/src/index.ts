@@ -134,7 +134,7 @@ const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
     url: "https://fra1.holosol.xyz",
     hourlyBurnEur: 2.567,
     mode: "standby",
-    spec: "7965WX Bare Metal (standby)",
+    spec: "Scale Leaf (standby)",
   },
 ];
 
@@ -1254,7 +1254,7 @@ function renderOgSvg(env: Env, pricing: DynamicPricingSnapshot): string {
   <rect x="28" y="28" width="1144" height="6" rx="3" fill="url(#accent)"/>
   <text x="72" y="130" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">HOLOSOL x402 v2 · LIVE PMF &amp; UNCAPPED RPC TELEMETRY</text>
   <text x="72" y="245" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="78" font-weight="800">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k</text>
-  <text x="72" y="305" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="28" font-weight="700">${pricing.vsHeliusLowUtilMultiplier.toFixed(0)}x cheaper vs Helius · ${heliusTier.breakEvenRps.toFixed(2)} RPS break-even</text>
+  <text x="72" y="305" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="28" font-weight="700">$${pricing.effectiveCostPer1k.toFixed(2)}/1k dynamic · ${heliusTier.breakEvenRps.toFixed(2)} RPS break-even</text>
   <text x="72" y="390" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22">RPC + WSS :8900 + Yellowstone gRPC :443/:10000 · 10k auto-chunked</text>
   <text x="72" y="495" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="24" font-weight="700">https://rpc.holosol.xyz  |  USDC · SOL · NOFLOWERS</text>
   <text x="72" y="545" fill="#8b95ab" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="18">NOFLOWERS CA ${env.NOFLOWERS_CA} · /.well-known/x402.json</text>
@@ -1517,7 +1517,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <div class="mk"><div class="l">Ext Rev / hr</div><div class="v hi" id="ext-rev">$${pmf.external.revUsdPerHr.toFixed(4)}</div><div class="s" id="ext-settled">Proj $${pmf.external.projected24hUsd.toFixed(2)}/24h · ${pmf.external.coveragePct.toFixed(1)}%</div></div>
         <div class="mk"><div class="l">Ext 402s / hr</div><div class="v warn-t" id="ext-402">${fmtCompactRate(pmf.external.challenges402PerHr)}/hr</div><div class="s" id="ext-reqs">${pmf.external.challenges402Rps.toFixed(2)} RPS · ${fnR.windowMinutes}m</div></div>
         <div class="mk"><div class="l">Ext Paid / hr</div><div class="v hi" id="ext-paid">${fmtCompactRate(pmf.external.paidCallsPerHr)}/hr</div><div class="s" id="ext-conv">${pmf.external.convPct.toFixed(1)}% conv · $${p.effectiveCostPer1k.toFixed(2)}/1k</div></div>
-        <div class="mk"><div class="l">Active Callers / hr</div><div class="v" id="ext-uniq">${pmf.external.activeCallersPerHr.toLocaleString()}</div><div class="s" id="k-1k">60m distinct · ${p.vsHeliusLowUtilMultiplier.toFixed(0)}x vs Helius</div></div>
+        <div class="mk"><div class="l">Active Callers / hr</div><div class="v" id="ext-uniq">${pmf.external.activeCallersPerHr.toLocaleString()}</div><div class="s" id="k-1k">60m distinct · salted</div></div>
       </div>
     </div>
 
@@ -1552,7 +1552,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
 
   <section class="pmf-bar-card">
     <div class="pmf-head">
-      <span><b>EXTERNAL PMF COVERAGE</b> (Cherry €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Helius Edge · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
+      <span><b>EXTERNAL PMF COVERAGE</b> (holosol-lt-1 €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Edge Upstream · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
       <span id="pmf-detail" class="hi">$${pmf.external.revUsdPerHr.toFixed(4)} / $${pmf.liveBurnUsdPerHr.toFixed(3)} per hr (${pmf.external.coveragePct.toFixed(1)}%)</span>
     </div>
     <div class="track"><div id="pmf-fill" class="fill" style="width:${Math.max(pmf.external.coveragePct, 1)}%"></div></div>
@@ -1830,7 +1830,7 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
       setTxt("ext-paid", fmtRate(ext.paidCallsPerHr) + "/hr");
       setTxt("ext-conv", Number(ext.convPct || 0).toFixed(1) + "% conv · $" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k");
       setTxt("ext-uniq", Number(ext.activeCallersPerHr || ext.uniqueCallers || 0).toLocaleString());
-      setTxt("k-1k", "60m distinct · " + Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x vs Helius");
+      setTxt("k-1k", "60m distinct · salted");
 
       setTxt("st-reqs", fmtRate(st.reqsPerHr) + "/hr");
       setTxt("st-rps", Number(st.sustainedRps || st.rps || 0).toFixed(1) + " RPS · " + fmtRate(st.projected24hReqs) + "/24h");
