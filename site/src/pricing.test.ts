@@ -843,4 +843,124 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       globalThis.fetch = origFetch;
     }
   });
+
+  test("Solana USDC payment pins exact feePayer/facilitator and enforces Dexter 635 vs PayAI 100 floor", async () => {
+    const rt = createEdgeRuntime();
+    // Advance rotationCursor onto Dexter (index 1) so an unpinned call would rotate onto Dexter (635 floor)
+    rt.facilitators.rotationCursor = 1;
+    const payaiNode = rt.facilitators.nodes.find((n) => n.name === "PayAI")!;
+    const dexterNode = rt.facilitators.nodes.find((n) => n.name === "Dexter")!;
+    expect(payaiNode.solanaFeePayer).toBeTruthy();
+    expect(dexterNode.solanaFeePayer).toBeTruthy();
+
+    const verifiedUrls: string[] = [];
+    const seenFeePayers: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/verify")) {
+        verifiedUrls.push(u);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          paymentRequirements?: { extra?: { feePayer?: string } };
+        };
+        seenFeePayers.push(String(body.paymentRequirements?.extra?.feePayer ?? ""));
+        return new Response(JSON.stringify({ isValid: true, payer: "331nExternalPayerTest11111111111111111111111" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.endsWith("/settle")) {
+        return new Response(
+          JSON.stringify({ success: true, transaction: "5TestSigPin111", network: SOLANA_MAINNET_CAIP2, payer: "331nExternalPayerTest11111111111111111111111" }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480880111 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const payaiPayload = {
+        x402Version: 2,
+        accepted: {
+          scheme: "exact",
+          network: SOLANA_MAINNET_CAIP2,
+          amount: "100",
+          asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+          payTo: TEST_ENV.TREASURY_SOL,
+          extra: { feePayer: payaiNode.solanaFeePayer, facilitator: payaiNode.url },
+        },
+        payload: { transaction: "base64MockSolTx" },
+      };
+      const hdrPayai = Buffer.from(JSON.stringify(payaiPayload)).toString("base64");
+      const r1 = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json", [HEADER_PAYMENT_SIGNATURE]: hdrPayai },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        { ...TEST_ENV, HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret" },
+        rt,
+        0.068
+      );
+      expect(r1.status).toBe(200);
+      expect(verifiedUrls[0]).toBe(`${payaiNode.url}/verify`);
+      expect(seenFeePayers[0]).toBe(payaiNode.solanaFeePayer);
+
+      // Dexter with 100 micro-USDC must fail (< 635 floor)
+      const dexterLow = {
+        x402Version: 2,
+        accepted: {
+          scheme: "exact",
+          network: SOLANA_MAINNET_CAIP2,
+          amount: "100",
+          asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+          payTo: TEST_ENV.TREASURY_SOL,
+          extra: { feePayer: dexterNode.solanaFeePayer, facilitator: dexterNode.url },
+        },
+        payload: { transaction: "base64MockSolTx" },
+      };
+      const rLow = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [HEADER_PAYMENT_SIGNATURE]: Buffer.from(JSON.stringify(dexterLow)).toString("base64"),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
+        }),
+        { ...TEST_ENV, HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret" },
+        rt,
+        0.068
+      );
+      expect(rLow.status).toBe(402);
+
+      // Dexter with 635 micro-USDC succeeds and routes strictly to Dexter even if cursor is on PayAI
+      rt.facilitators.rotationCursor = 0;
+      const dexterOk = {
+        ...dexterLow,
+        accepted: { ...dexterLow.accepted, amount: "635" },
+      };
+      const rOk = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [HEADER_PAYMENT_SIGNATURE]: Buffer.from(JSON.stringify(dexterOk)).toString("base64"),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "getSlot", params: [] }),
+        }),
+        { ...TEST_ENV, HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret" },
+        rt,
+        0.068
+      );
+      expect(rOk.status).toBe(200);
+      expect(verifiedUrls[1]).toBe(`${dexterNode.url}/verify`);
+      expect(seenFeePayers[1]).toBe(dexterNode.solanaFeePayer);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -660,9 +660,29 @@ export interface FacilitatorVerifyResult {
   }>;
 }
 
+export function findFacilitatorByHint(
+  pool: FacilitatorPool,
+  feePayer?: string,
+  facilitatorUrl?: string
+): FacilitatorNode | undefined {
+  const cleanFeePayer = typeof feePayer === "string" ? feePayer.trim() : "";
+  if (cleanFeePayer) {
+    const byPayer = pool.nodes.find((n) => n.solanaFeePayer === cleanFeePayer);
+    if (byPayer) return byPayer;
+  }
+  const cleanUrl = typeof facilitatorUrl === "string" ? facilitatorUrl.trim().replace(/\/$/, "").toLowerCase() : "";
+  if (cleanUrl) {
+    const byUrl = pool.nodes.find((n) => n.url.replace(/\/$/, "").toLowerCase() === cleanUrl);
+    if (byUrl) return byUrl;
+  }
+  return undefined;
+}
+
 /**
  * Verifies an x402 v2 PaymentPayload against the auto-rotating third-party facilitator pool
  * (`POST /verify`), automatically failing over on 429/5xx/network errors with cooldowns.
+ * When `accepted.extra.feePayer` or `accepted.extra.facilitator` pins a specific facilitator,
+ * routes FIRST to that matching node (for Solana feePayer-signed txs, strictly to that node).
  * Returns a `settle()` closure to call `POST /settle` after RPC execution succeeds.
  */
 export async function verifyWithFacilitatorPool(
@@ -675,7 +695,41 @@ export async function verifyWithFacilitatorPool(
   syncPoolWithEnv(pool, env);
   const network = String(paymentRequirements.network ?? "");
   const scheme = String(paymentRequirements.scheme ?? "");
-  const candidates = pickHealthyFacilitators(pool, network, scheme, nowMs);
+  const acceptedObj =
+    paymentPayload.accepted && typeof paymentPayload.accepted === "object"
+      ? (paymentPayload.accepted as Record<string, unknown>)
+      : undefined;
+  const acceptedExtra =
+    acceptedObj?.extra && typeof acceptedObj.extra === "object"
+      ? (acceptedObj.extra as Record<string, unknown>)
+      : undefined;
+  const reqExtra =
+    paymentRequirements.extra && typeof paymentRequirements.extra === "object"
+      ? (paymentRequirements.extra as Record<string, unknown>)
+      : undefined;
+  const hintFeePayer =
+    typeof acceptedExtra?.feePayer === "string"
+      ? acceptedExtra.feePayer
+      : typeof reqExtra?.feePayer === "string"
+        ? reqExtra.feePayer
+        : undefined;
+  const hintFacUrl =
+    typeof acceptedExtra?.facilitator === "string"
+      ? acceptedExtra.facilitator
+      : typeof reqExtra?.facilitator === "string"
+        ? reqExtra.facilitator
+        : undefined;
+  const pinnedNode = findFacilitatorByHint(pool, hintFeePayer, hintFacUrl);
+  let candidates: FacilitatorNode[];
+  if (pinnedNode && hintFeePayer && network.startsWith("solana:")) {
+    // Solana exact transactions are signed with a specific facilitator's feePayer keypair.
+    candidates = [pinnedNode];
+  } else {
+    const healthy = pickHealthyFacilitators(pool, network, scheme, nowMs);
+    candidates = pinnedNode
+      ? [pinnedNode, ...healthy.filter((n) => n.url !== pinnedNode.url)]
+      : healthy;
+  }
 
   let lastErr = "no healthy facilitator available";
   let anyRetriable = false;

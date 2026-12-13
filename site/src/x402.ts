@@ -4,6 +4,7 @@ import {
   buildBazaarExtension,
   buildMultiChainAccepts,
   createFacilitatorPool,
+  findFacilitatorByHint,
   refreshFacilitatorSupported,
   verifyWithFacilitatorPool,
 } from "./facilitators";
@@ -2309,7 +2310,26 @@ export async function handleRpcPost(
           classification.bucket
         );
       }
-      if (BigInt(String(acc?.amount ?? "0")) < BigInt(matched.amount)) {
+      const accExtra =
+        acc?.extra && typeof acc.extra === "object"
+          ? (acc.extra as Record<string, unknown>)
+          : undefined;
+      const hintFeePayer = typeof accExtra?.feePayer === "string" ? accExtra.feePayer : undefined;
+      const hintFacUrl = typeof accExtra?.facilitator === "string" ? accExtra.facilitator : undefined;
+      const pinnedNode = findFacilitatorByHint(runtime.facilitators, hintFeePayer, hintFacUrl);
+      const isSolanaUsdcExact =
+        matched.network === SOLANA_MAINNET_CAIP2 &&
+        matched.scheme === "exact" &&
+        matched.asset.toLowerCase() === USDC_MAINNET_MINT.toLowerCase();
+      const requiredAmount = isSolanaUsdcExact
+        ? BigInt(
+            pinnedNode?.name === "Dexter"
+              ? Math.max(635, quote.usdcMicroAmount)
+              : quote.usdcMicroAmount
+          )
+        : BigInt(matched.amount);
+      const acceptedAmount = BigInt(String(acc?.amount ?? "0"));
+      if (acceptedAmount < requiredAmount) {
         return build402Response(
           env,
           runtime,
@@ -2324,11 +2344,22 @@ export async function handleRpcPost(
           classification.bucket
         );
       }
+      const effectiveRequirements = {
+        ...matched,
+        amount: acceptedAmount.toString(),
+        extra: {
+          ...matched.extra,
+          ...(pinnedNode ? { facilitator: pinnedNode.url } : {}),
+          ...(isSolanaUsdcExact && pinnedNode?.solanaFeePayer
+            ? { feePayer: pinnedNode.solanaFeePayer }
+            : {}),
+        },
+      };
       const vRes = await verifyWithFacilitatorPool(
         runtime.facilitators,
         env,
         payPayload as unknown as Record<string, unknown>,
-        matched as unknown as Record<string, unknown>,
+        effectiveRequirements as unknown as Record<string, unknown>,
         nowMs
       );
       if (!vRes.ok) {
