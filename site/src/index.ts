@@ -42,6 +42,7 @@ import {
 } from "./facilitators";
 import {
   DEFAULT_EVM_UPSTREAMS,
+  EVM_SHARD_MAP,
   ESCROW_PROGRAM_ID,
   FunnelSnapshot,
   GatewayEnv,
@@ -445,6 +446,15 @@ interface NodeMetricsPayload {
   recentFleetEvents?: RawFleetEvent[];
   recent_events?: RawFleetEvent[];
   recentEvents?: RawFleetEvent[];
+  evmShardId?: string;
+  evmChainsOwned?: number;
+  evmChainsSynced?: number;
+  evmOwnedChains?: string[];
+  evmLocalHits?: number;
+  evmLocalHitRatePct?: number;
+  evmE8CompressionRatio?: number;
+  evmArchiveBytes?: number;
+  evmBytecodesCached?: number;
 }
 
 interface StreamInfoUpstream {
@@ -561,6 +571,11 @@ interface FleetNodeView {
   diskUsedPct?: number | null;
   diskEmergency?: boolean;
   runwayDays: number | null;
+  evmShardId?: string | null;
+  evmChainsSynced?: number;
+  evmLocalHitRatePct?: number;
+  evmE8CompressionRatio?: number;
+  evmBytecodesCached?: number;
 }
 
 interface FleetStatsPayload {
@@ -991,6 +1006,15 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
         m && m.disk_used_pct !== undefined ? Number(asNum(m.disk_used_pct).toFixed(1)) : null,
       diskEmergency: Boolean(m?.disk_emergency),
       runwayDays,
+      ...(m?.evmShardId
+        ? {
+            evmShardId: String(m.evmShardId),
+            evmChainsSynced: Math.round(asNum(m.evmChainsSynced)),
+            evmLocalHitRatePct: Number(asNum(m.evmLocalHitRatePct).toFixed(2)),
+            evmE8CompressionRatio: Number(asNum(m.evmE8CompressionRatio).toFixed(2)),
+            evmBytecodesCached: Math.round(asNum(m.evmBytecodesCached)),
+          }
+        : {}),
     };
   });
 
@@ -2624,12 +2648,20 @@ async function routeRequest(
       return Response.json({ error: "unsupported EVM chain" }, { status: 404, headers: { "access-control-allow-origin": "*" } });
     }
     recordFunnelDiscovery(runtime, request, env, `/evm/${canonicalSlug}`, request.method);
+    const shardInfo = EVM_SHARD_MAP[canonicalSlug];
     const meta = {
       endpoint: `https://holosol.xyz/evm/${canonicalSlug}`,
       chain: entry.slug,
       name: entry.name,
       caip2: entry.caip2,
       chainIdHex: entry.chainIdHex,
+      ...(shardInfo
+        ? {
+            evmShard: shardInfo.shardId,
+            evmShardNode: shardInfo.nodeName,
+            evmShardPlane: shardInfo.planeLabel,
+          }
+        : {}),
       usage: "POST JSON-RPC 2.0",
       freeProbes: ["eth_chainId"],
       freeTrialReadsPer10m: 5,

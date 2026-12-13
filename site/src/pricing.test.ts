@@ -18,6 +18,7 @@ import {
   updateEwmaCreditsPerHr,
 } from "./pricing";
 import {
+  EVM_SHARD_MAP,
   GatewayEnv,
   HEADER_PAYMENT_REQUIRED,
   HEADER_PAYMENT_RESPONSE,
@@ -42,6 +43,7 @@ import {
   probeTreasuryOnchainSettlements,
   recordFunnelDropoff,
   redactSecrets,
+  selectEvmReadCandidates,
 } from "./x402";
 import {
   buildFacilitatorVerifyBody,
@@ -3048,5 +3050,137 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("#700 EVM_SHARD_MAP routes 13/13 chains shard-first (chi1 Shard A / lt1 Shard B) with public fallback + isolated 30s cooldown", async () => {
+    const shardAChains = ["base", "arbitrum", "optimism", "robinhood", "monad", "sei"];
+    const shardBChains = ["ethereum", "polygon", "bnb", "avalanche", "hyperevm", "xlayer", "elysium"];
+    expect(Object.keys(EVM_SHARD_MAP).length).toBe(13);
+    for (const c of shardAChains) {
+      expect(EVM_SHARD_MAP[c].shardId).toBe("shard-a");
+      expect(EVM_SHARD_MAP[c].url).toBe(`https://chi1.holosol.xyz/evm/${c}`);
+      expect(EVM_SHARD_MAP[c].planeLabel).toBe("cherry-chi1-evm");
+    }
+    for (const c of shardBChains) {
+      expect(EVM_SHARD_MAP[c].shardId).toBe("shard-b");
+      expect(EVM_SHARD_MAP[c].url).toBe(`https://lt1.holosol.xyz/evm/${c}`);
+      expect(EVM_SHARD_MAP[c].planeLabel).toBe("cherry-lt1-evm");
+    }
+
+    const rt = createEdgeRuntime(1_700_000_000_000);
+    const envWithFleet: GatewayEnv = { ...TEST_ENV, HOLOSOL_FLEET_TOKEN: "fleet_evm_test_tok" };
+
+    // Without fleet token: skips bare-metal shard, goes directly to public fallbacks
+    const noTokenCands = selectEvmReadCandidates(TEST_ENV, rt, "base", "https://base-rpc.publicnode.com", "evm-base", 1_700_000_000_000);
+    expect(noTokenCands[0].url).toBe("https://base-rpc.publicnode.com");
+    expect(noTokenCands[0].evmShardKey).toBeUndefined();
+
+    // With fleet token: Shard A (4663 alias -> robinhood) and Shard B (ethereum) come FIRST with auth headers
+    const rhCands = selectEvmReadCandidates(envWithFleet, rt, "4663", "https://rpc.mainnet.chain.robinhood.com", "evm-4663", 1_700_000_000_000);
+    expect(rhCands[0].url).toBe("https://chi1.holosol.xyz/evm/robinhood");
+    expect(rhCands[0].planeLabel).toBe("cherry-chi1-evm");
+    expect(rhCands[0].headers["x-holosol-fleet-token"]).toBe("fleet_evm_test_tok");
+    expect(rhCands[0].headers.authorization).toBe("Bearer fleet_evm_test_tok");
+    expect(rhCands[1].url).toBe("https://rpc.mainnet.chain.robinhood.com");
+
+    const ethCands = selectEvmReadCandidates(envWithFleet, rt, "ethereum", "https://ethereum-rpc.publicnode.com", "evm-ethereum", 1_700_000_000_000);
+    expect(ethCands[0].url).toBe("https://lt1.holosol.xyz/evm/ethereum");
+    expect(ethCands[0].planeLabel).toBe("cherry-lt1-evm");
+
+    // End-to-end handleRpcPost: Shard A hit + Shard B hit + failover on 503 with isolated cooldown
+    const origFetch = globalThis.fetch;
+    const seenCalls: Array<{ url: string; fleetHdr: string | null }> = [];
+    let failBaseShard = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const hdrs = new Headers(init?.headers);
+      seenCalls.push({ url: u, fleetHdr: hdrs.get("x-holosol-fleet-token") });
+      if (u === "https://chi1.holosol.xyz/evm/base") {
+        if (failBaseShard) {
+          return new Response("shard down", { status: 503 });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x123456" }), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-holosol-plane": "evm-e8-local" },
+        });
+      }
+      if (u === "https://lt1.holosol.xyz/evm/ethereum") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, result: "0x1963901" }), {
+          status: 200,
+          headers: { "content-type": "application/json", "x-holosol-plane": "evm-e8-local" },
+        });
+      }
+      if (u === "https://base-rpc.publicnode.com") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 3, result: "0x123457" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 9, result: "0x1" }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const rBase = await handleRpcPost(
+        new Request("https://holosol.xyz/evm/base", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77", "user-agent": "ext-bot/1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+        }),
+        envWithFleet,
+        rt,
+        0.5,
+        { url: "https://base-rpc.publicnode.com", planeLabel: "evm-base" }
+      );
+      expect(rBase.status).toBe(200);
+      expect(rBase.headers.get("x-holosol-upstream")).toBe("cherry-chi1-evm");
+      expect(rBase.headers.get("x-holosol-shard-plane")).toBe("evm-e8-local");
+      expect(seenCalls[0].url).toBe("https://chi1.holosol.xyz/evm/base");
+      expect(seenCalls[0].fleetHdr).toBe("fleet_evm_test_tok");
+
+      const rEth = await handleRpcPost(
+        new Request("https://holosol.xyz/evm/ethereum", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.78", "user-agent": "ext-bot/1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_blockNumber", params: [] }),
+        }),
+        envWithFleet,
+        rt,
+        0.5,
+        { url: "https://ethereum-rpc.publicnode.com", planeLabel: "evm-ethereum" }
+      );
+      expect(rEth.status).toBe(200);
+      expect(rEth.headers.get("x-holosol-upstream")).toBe("cherry-lt1-evm");
+      expect(rEth.headers.get("x-holosol-shard-plane")).toBe("evm-e8-local");
+
+      // Simulate chi1 /evm/base 503 -> seamless failover to base-rpc.publicnode.com + 30s shard cooldown (Solana pool untouched!)
+      failBaseShard = true;
+      rt.rpcCache.clear();
+      const rFailover = await handleRpcPost(
+        new Request("https://holosol.xyz/evm/base", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.79", "user-agent": "ext-bot/1.0" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "eth_blockNumber", params: [] }),
+        }),
+        envWithFleet,
+        rt,
+        0.5,
+        { url: "https://base-rpc.publicnode.com", planeLabel: "evm-base" }
+      );
+      expect(rFailover.status).toBe(200);
+      expect(rFailover.headers.get("x-holosol-upstream")).toBe("evm-base");
+      expect(rFailover.headers.get("x-holosol-shard-plane")).toBeNull();
+      expect((rt.evmShardCooldownUntilMs.get("shard-a:base") ?? 0) > Date.now()).toBe(true);
+      // Solana bareMetalReadPool must remain completely unaffected by EVM shard cooldown
+      expect(rt.bareMetalReadPool.every((n) => n.cooldownUntilMs === 0)).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // GET /evm/base metadata advertises shard-a / holosol-chi-1
+    const rMeta = await worker.fetch(new Request("https://holosol.xyz/evm/base", { method: "GET" }), TEST_ENV);
+    expect(rMeta.status).toBe(200);
+    const jMeta = (await rMeta.json()) as { evmShard?: string; evmShardNode?: string };
+    expect(jMeta.evmShard).toBe("shard-a");
+    expect(jMeta.evmShardNode).toBe("holosol-chi-1");
   });
 });

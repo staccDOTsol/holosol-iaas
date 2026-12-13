@@ -136,6 +136,31 @@ export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   "4663": "https://rpc.mainnet.chain.robinhood.com",
 };
 
+export interface EvmShardTarget {
+  shardId: "shard-a" | "shard-b";
+  nodeName: "holosol-chi-1" | "holosol-lt-1";
+  planeLabel: "cherry-chi1-evm" | "cherry-lt1-evm";
+  url: string;
+}
+
+export const EVM_SHARD_MAP: Record<string, EvmShardTarget> = {
+  // Shard A (holosol-chi-1, US): 6 chains
+  base: { shardId: "shard-a", nodeName: "holosol-chi-1", planeLabel: "cherry-chi1-evm", url: "https://chi1.holosol.xyz/evm/base" },
+  arbitrum: { shardId: "shard-a", nodeName: "holosol-chi-1", planeLabel: "cherry-chi1-evm", url: "https://chi1.holosol.xyz/evm/arbitrum" },
+  optimism: { shardId: "shard-a", nodeName: "holosol-chi-1", planeLabel: "cherry-chi1-evm", url: "https://chi1.holosol.xyz/evm/optimism" },
+  robinhood: { shardId: "shard-a", nodeName: "holosol-chi-1", planeLabel: "cherry-chi1-evm", url: "https://chi1.holosol.xyz/evm/robinhood" },
+  monad: { shardId: "shard-a", nodeName: "holosol-chi-1", planeLabel: "cherry-chi1-evm", url: "https://chi1.holosol.xyz/evm/monad" },
+  sei: { shardId: "shard-a", nodeName: "holosol-chi-1", planeLabel: "cherry-chi1-evm", url: "https://chi1.holosol.xyz/evm/sei" },
+  // Shard B (holosol-lt-1, EU): 7 chains
+  ethereum: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/ethereum" },
+  polygon: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/polygon" },
+  bnb: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/bnb" },
+  avalanche: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/avalanche" },
+  hyperevm: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/hyperevm" },
+  xlayer: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/xlayer" },
+  elysium: { shardId: "shard-b", nodeName: "holosol-lt-1", planeLabel: "cherry-lt1-evm", url: "https://lt1.holosol.xyz/evm/elysium" },
+};
+
 export const EVM_FALLBACK_UPSTREAMS: Record<string, string[]> = {
   ethereum: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"],
   base: ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org"],
@@ -771,6 +796,7 @@ export interface EdgeRuntime {
   facilitators: FacilitatorPool;
   bareMetalReadPool: BareMetalReadNodeState[];
   bareMetalReadCursor: number;
+  evmShardCooldownUntilMs: Map<string, number>;
   waresSnapshot: Record<string, unknown> | null;
   waresTopEvHeader: string;
   funnel: {
@@ -847,6 +873,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       { name: "holosol-lt-1", planeLabel: "cherry-lt1", url: "https://lt1.holosol.xyz/", weight: 1, cooldownUntilMs: 0, failCount: 0 },
     ],
     bareMetalReadCursor: 0,
+    evmShardCooldownUntilMs: new Map(),
     waresSnapshot: null,
     waresTopEvHeader: "holosol:rpc=$0.10/1k;holosol:snapshots=live;ftl:dex-venues=37",
     funnel: {
@@ -4358,6 +4385,7 @@ export interface SolanaReadUpstreamCandidate {
   planeLabel: string;
   headers: Record<string, string>;
   bareMetalNode?: BareMetalReadNodeState;
+  evmShardKey?: string;
 }
 
 export function selectSolanaReadCandidates(
@@ -4412,31 +4440,61 @@ export function selectSolanaReadCandidates(
   return candidates;
 }
 
-function selectEvmReadCandidates(
+export function selectEvmReadCandidates(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
   chainSlug: string | undefined,
   primaryUrl: string | undefined,
-  planeLabel: string
+  planeLabel: string,
+  nowMs = Date.now()
 ): SolanaReadUpstreamCandidate[] {
+  const candidates: SolanaReadUpstreamCandidate[] = [];
+  const key = chainSlug === "4663" ? "robinhood" : (chainSlug ?? "").toLowerCase();
+  const fleetToken = env.HOLOSOL_FLEET_TOKEN?.trim() || "";
+  const shard = Object.prototype.hasOwnProperty.call(EVM_SHARD_MAP, key)
+    ? EVM_SHARD_MAP[key]
+    : undefined;
+
+  if (fleetToken && shard) {
+    const shardKey = `${shard.shardId}:${key}`;
+    const cooldownUntil = runtime.evmShardCooldownUntilMs.get(shardKey) ?? 0;
+    if (cooldownUntil <= nowMs) {
+      candidates.push({
+        url: shard.url,
+        planeLabel: shard.planeLabel,
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${fleetToken}`,
+          "x-holosol-fleet-token": fleetToken,
+          "x-holosol-app": "holosol-edge",
+        },
+        evmShardKey: shardKey,
+      });
+    }
+  }
+
   const urls: string[] = [];
   const pushUnique = (u: string | undefined) => {
     const clean = u?.trim();
     if (clean && !urls.includes(clean)) urls.push(clean);
   };
   pushUnique(primaryUrl);
-  const key = chainSlug === "4663" ? "robinhood" : (chainSlug ?? "").toLowerCase();
   const fallbacks = Object.prototype.hasOwnProperty.call(EVM_FALLBACK_UPSTREAMS, key)
     ? EVM_FALLBACK_UPSTREAMS[key]
     : [];
   for (const fb of fallbacks) pushUnique(fb);
-  // Single-provider chains (elysium/robinhood): allow 1 clean retry on transient blip
-  if (urls.length === 1) {
+  // Single-provider chains when no shard is active: allow 1 clean retry on transient blip
+  if (candidates.length === 0 && urls.length === 1) {
     urls.push(urls[0]);
   }
-  return urls.map((u) => ({
-    url: u,
-    planeLabel,
-    headers: { "content-type": "application/json", "user-agent": "curl/8.7.1" },
-  }));
+  for (const u of urls) {
+    candidates.push({
+      url: u,
+      planeLabel,
+      headers: { "content-type": "application/json", "user-agent": "curl/8.7.1" },
+    });
+  }
+  return candidates;
 }
 
 function isRpcBodyTransientFailure(bodyTxt: string): boolean {
@@ -5260,6 +5318,7 @@ export async function handleRpcPost(
   let autoChunks = 0;
   let upstream429 = false;
   let resolvedPlaneLabel = planeLabel;
+  let resolvedShardPlane: string | undefined = undefined;
 
   if (cachedBody !== null) {
     cacheHit = true;
@@ -5276,7 +5335,7 @@ export async function handleRpcPost(
       !isEvmRoute && !upstreamOverride?.url
         ? selectSolanaReadCandidates(env, runtime, reqs, nowMs)
         : isEvmRoute
-          ? selectEvmReadCandidates(affinityChainSlug, upstreamUrl, planeLabel)
+          ? selectEvmReadCandidates(env, runtime, affinityChainSlug, upstreamUrl, planeLabel, nowMs)
           : upstreamUrl
             ? [{ url: upstreamUrl, planeLabel, headers: { "content-type": "application/json" } }]
             : [];
@@ -5361,7 +5420,8 @@ export async function handleRpcPost(
           const cand = readCandidates[ci];
           const isLast = ci === readCandidates.length - 1;
           const acUp = new AbortController();
-          const upTimer = setTimeout(() => acUp.abort(), cand.bareMetalNode ? 2500 : isLast ? 8000 : 3500);
+          const isBareMetal = Boolean(cand.bareMetalNode || cand.evmShardKey);
+          const upTimer = setTimeout(() => acUp.abort(), isBareMetal ? 2500 : isLast ? 8000 : 3500);
           try {
             const upstream = await fetch(cand.url, {
               method: "POST",
@@ -5374,13 +5434,18 @@ export async function handleRpcPost(
             if (upstream.status === 429) upstream429 = true;
             // Fail over cleanly across bare-metal AND multi-provider EVM fallbacks on non-200 or rate-limit/unavailable JSON-RPC error
             let candidateFailed = !upstream.ok;
-            if (!candidateFailed && !isLast && (cand.bareMetalNode || isEvmRoute)) {
+            if (!candidateFailed && !isLast && (isBareMetal || isEvmRoute)) {
               candidateFailed = isRpcBodyTransientFailure(bodyTxt);
             }
             if (!candidateFailed) {
               if (cand.bareMetalNode) {
                 cand.bareMetalNode.failCount = 0;
                 cand.bareMetalNode.cooldownUntilMs = 0;
+              }
+              if (cand.evmShardKey) {
+                runtime.evmShardCooldownUntilMs.delete(cand.evmShardKey);
+                const shardPlaneHdr = upstream.headers.get("x-holosol-plane")?.trim();
+                if (shardPlaneHdr) resolvedShardPlane = shardPlaneHdr;
               }
               resolvedPlaneLabel = cand.planeLabel;
               lastBody = bodyTxt;
@@ -5391,12 +5456,18 @@ export async function handleRpcPost(
               cand.bareMetalNode.failCount += 1;
               cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
             }
+            if (cand.evmShardKey) {
+              runtime.evmShardCooldownUntilMs.set(cand.evmShardKey, Date.now() + 30_000);
+            }
             lastBody = bodyTxt;
             lastErrText = `Upstream HTTP ${upstream.status}`;
           } catch (err) {
             if (cand.bareMetalNode) {
               cand.bareMetalNode.failCount += 1;
               cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
+            }
+            if (cand.evmShardKey) {
+              runtime.evmShardCooldownUntilMs.set(cand.evmShardKey, Date.now() + 30_000);
             }
             lastErrText = redactSecrets(err instanceof Error ? err.message : String(err), cand.url);
             if (isLast) throw err;
@@ -5643,7 +5714,7 @@ export async function handleRpcPost(
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Shard-Plane, X-Holosol-Auto-Chunks",
     [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
     "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
     "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
@@ -5664,6 +5735,9 @@ export async function handleRpcPost(
   if (isDevTrial) {
     outHeaders["x-holosol-trial-remaining"] = String(trialRemaining);
     outHeaders["x-holosol-trial-limit"] = String(FREE_TRIAL_LIMIT);
+  }
+  if (resolvedShardPlane) {
+    outHeaders["x-holosol-shard-plane"] = resolvedShardPlane;
   }
   if (autoChunks > 0) {
     outHeaders["x-holosol-auto-chunks"] = String(autoChunks);
