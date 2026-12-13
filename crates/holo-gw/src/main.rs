@@ -12,10 +12,11 @@ mod state;
 mod stream_http;
 mod stream_hub;
 mod sweeper;
+mod wares;
 mod ws_rpc;
 
 use axum::{
-    Router,
+    Router, middleware,
     routing::{get, post},
 };
 use clap::Parser;
@@ -46,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
     state.clone().spawn_peer_sync_loop();
     state.stream_hub.clone().spawn_background_loops(state.clone());
     sweeper::spawn_voucher_sweeper(state.clone());
+    wares::spawn_wares_loop(state.clone());
 
     // Spawn Yellowstone Dragon's Mouth HTTP/2 gRPC server on HOLO_GRPC_BIND
     if !grpc_bind.trim().is_empty() && !grpc_bind.eq_ignore_ascii_case("disabled") {
@@ -122,6 +124,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/keys", post(http_rpc::handle_admin_mint_key))
         .fallback(snapshots::handle_root_snapshot_fallback)
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            wares::wares_headers_middleware,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

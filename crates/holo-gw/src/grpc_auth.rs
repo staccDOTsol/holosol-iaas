@@ -66,7 +66,11 @@ pub async fn handle_grpc_ext_authz(
         10,
         Some("Provide Yellowstone x-token / Bearer sessionToken or PAYMENT-SIGNATURE".into()),
     );
-    let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+    let mut resp = (
+        StatusCode::PAYMENT_REQUIRED,
+        Json(json!({ "paymentRequired": pr, "wares": state.wares.body() })),
+    )
+        .into_response();
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {

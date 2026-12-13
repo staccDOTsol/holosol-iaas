@@ -1,4 +1,4 @@
-use crate::{config::GwConfig, stream_hub::StreamHub};
+use crate::{config::GwConfig, stream_hub::StreamHub, wares::WaresCache};
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures_util::future::join_all;
@@ -207,6 +207,7 @@ pub struct AppState {
     pub evm_response_cache: Cache<String, CachedRpcBody>,
     pub metrics: GwMetrics,
     pub stream_hub: Arc<StreamHub>,
+    pub wares: Arc<WaresCache>,
 }
 
 fn default_zero_str() -> String {
@@ -329,6 +330,7 @@ impl AppState {
             evm_response_cache,
             metrics,
             stream_hub,
+            wares: Arc::new(WaresCache::new_default()),
         });
 
         // Initialize leaf health slots

@@ -452,7 +452,10 @@ pub fn build_402_response(
         credits_required,
         error_msg,
     );
-    let body = payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr);
+    let body = crate::wares::inject_wares_into_json(
+        payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr),
+        state,
+    );
     let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response();
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
@@ -496,6 +499,7 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
             "sendTransaction": "Plane 4 SWQoS + Jito Block Engine parallel fanout"
         },
         "agentGuide": crate::facilitator::build_agent_guide(&state),
+        "wares": state.wares.body(),
     }))
 }
 
@@ -515,7 +519,7 @@ pub async fn handle_session_topup(
             state.cfg.session_topup_credits,
             Some("PAYMENT-SIGNATURE header required".into()),
         );
-        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr, "wares": state.wares.body() }))).into_response();
         if let Ok(enc) = encode_header_json(&pr)
             && let Ok(hv) = HeaderValue::from_str(&enc)
         {
@@ -547,6 +551,7 @@ pub async fn handle_session_topup(
                     "creditsRemaining": outcome.credits_remaining,
                     "transaction": outcome.transaction_id,
                     "network": outcome.network,
+                    "wares": state.wares.body(),
                 })),
             )
                 .into_response();
@@ -557,7 +562,7 @@ pub async fn handle_session_topup(
             }
             resp
         }
-        Err(e) => (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": e, "wares": state.wares.body() }))).into_response(),
     }
 }
 
@@ -586,7 +591,7 @@ pub async fn handle_ws_ticket(
             5,
             Some("Provide funded API key or PAYMENT-SIGNATURE".into()),
         );
-        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr, "wares": state.wares.body() }))).into_response();
         if let Ok(enc) = encode_header_json(&pr)
             && let Ok(hv) = HeaderValue::from_str(&enc)
         {
@@ -604,7 +609,7 @@ pub async fn handle_ws_ticket(
             5,
             Some("insufficient credits for WS session".into()),
         );
-        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr, "wares": state.wares.body() }))).into_response();
         if let Ok(enc) = encode_header_json(&pr)
             && let Ok(hv) = HeaderValue::from_str(&enc)
         {
