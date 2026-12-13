@@ -790,6 +790,13 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
         status: "LIVE",
       },
     },
+    compactSnapshots: {
+      latestManifest: "https://us1.holosol.xyz/snapshots/latest.json",
+      downloadBase: "https://us1.holosol.xyz/snapshots/",
+      network: "10 Gbps",
+      billing: "pay-per-snapshot over x402 v2 (latest.json free)",
+      node: "holosol-us-1 (AMD EPYC 9254P compact-file)",
+    },
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
     streamInfoEndpoint: `${edgeOrigin}/api/stream-info`,
@@ -1114,12 +1121,12 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span>3. SDK / WSS / Yellowstone gRPC / MCP</span>
-        <button class="copy-mini" type="button" data-copy="import { createX402Fetch } from '@holosol/x402-solana'; // RPC: https://rpc.holosol.xyz | WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz | MCP: https://holosol.xyz/mcp">Copy</button>
+        <span>3. SDK / WSS / gRPC / MCP / Snapshots</span>
+        <button class="copy-mini" type="button" data-copy="import { createX402Fetch } from '@holosol/x402-solana'; // RPC: https://rpc.holosol.xyz | WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz | MCP: https://holosol.xyz/mcp | Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json">Copy</button>
       </div>
-      <pre class="setup-code">createX402Fetch("https://rpc.holosol.xyz") // @holosol/x402-solana
-WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz
-MCP: POST https://holosol.xyz/mcp (holosol_pricing / holosol_rpc_quote)</pre>
+      <pre class="setup-code">createX402Fetch("https://rpc.holosol.xyz") | wss://rpc.holosol.xyz/ws
+gRPC: https://grpc.holosol.xyz | MCP: POST https://holosol.xyz/mcp
+Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json</pre>
     </div>
   </section>
 
