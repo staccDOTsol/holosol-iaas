@@ -1533,7 +1533,7 @@ export function buildAgentGuide(
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
   return {
     summary:
-      "Holosol x402 v2 Real-Time Break-Even & Live Usage-Adjusted Solana JSON-RPC Edge Gateway (uncapped auto-chunked getMultipleAccounts up to 10,000 keys; batches up to 500 items). Zero signup required.",
+      "Holosol x402 v2 Real-Time Break-Even & Live Usage-Adjusted Solana JSON-RPC Edge Gateway (100x+ limits, auto-chunked, paid per chunk: 10k gMA vs 100, 10k gSFA vs 1k, 5M getBlocks vs 500k, 500k eth_getLogs vs 10k, 500 batch). Zero signup required.",
     discoveryUrls: {
       manifest: `${base}/.well-known/x402.json`,
       pricing: `${base}/x402/pricing`,

@@ -1401,7 +1401,7 @@ function renderOgSvg(env: Env, pricing: DynamicPricingSnapshot): string {
   <rect width="1200" height="630" fill="url(#bg)"/>
   <rect x="28" y="28" width="1144" height="574" rx="22" fill="#0d1118" stroke="#222836" stroke-width="2"/>
   <rect x="28" y="28" width="1144" height="6" rx="3" fill="url(#accent)"/>
-  <text x="72" y="130" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">HOLOSOL x402 v2 · LIVE PMF &amp; UNCAPPED RPC TELEMETRY</text>
+  <text x="72" y="130" fill="#52ffa8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="700">HOLOSOL x402 v2 · LIVE PMF &amp; 100x+ AUTO-CHUNKED RPC</text>
   <text x="72" y="245" fill="#e8edf7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="78" font-weight="800">$${pricing.effectiveCostPer1k.toFixed(2)} / 1k</text>
   <text x="72" y="305" fill="#ffd166" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="28" font-weight="700">$${pricing.effectiveCostPer1k.toFixed(2)}/1k dynamic · ${heliusTier.breakEvenRps.toFixed(2)} RPS break-even</text>
   <text x="72" y="390" fill="#9fb0ca" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22">RPC + WSS :8900 + Yellowstone gRPC :443/:10000 · 10k auto-chunked</text>
@@ -1442,7 +1442,7 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
     out[slug] = {
       c1: `curl -i ${url} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1000000","toBlock":"0x10061a7"}]}'`,
       c2: `import { createPublicClient, http } from 'viem';\nconst client = createPublicClient({ transport: http('${url}', { fetchFn: x402Fetch }) });`,
-      c3: `Chain: ${name} (${caip} · eth_chainId ${hexId} FREE)\nAccepts #1 (affinity): ${rail} · Uncapped eth_getLogs 500k blks`,
+      c3: `Chain: ${name} (${caip} · eth_chainId ${hexId} FREE)\nAccepts #1 (affinity): ${rail} · Auto-chunked eth_getLogs 500k blks (50x vs 10k)`,
     };
   }
   return out;
@@ -1453,8 +1453,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   const u = stats.usage;
   const pmf = stats.pmf;
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
-  const ogTitle = `Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k Uncapped x402 RPC`;
-  const ogDesc = `Live Solana+EVM x402 v2 Activity & PMF Dashboard. ${u.totalHttpRequests.toLocaleString()} reqs, $${pmf.liveBurnUsdPerHr.toFixed(3)}/hr burn, Yellowstone gRPC + WSS + uncapped 10k auto-chunked RPC.`;
+  const ogTitle = `Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k 100x+ Auto-Chunked x402 RPC`;
+  const ogDesc = `Live Solana+EVM x402 v2 Activity & PMF Dashboard. $${pmf.liveBurnUsdPerHr.toFixed(3)}/hr burn, Yellowstone gRPC + WSS + 100x+ limits (auto-chunked, paid per chunk: 10k gMA vs 100, 500k eth_getLogs vs 10k, 500 batch).`;
   const safeChainsJson = JSON.stringify(buildChainSnippets())
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
@@ -1548,7 +1548,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k Uncapped x402 RPC</title>
+<title>Holosol Live PMF · $${p.effectiveCostPer1k.toFixed(2)}/1k 100x+ Auto-Chunked x402 RPC</title>
 <meta name="description" content="${ogDesc}" />
 <link rel="canonical" href="https://holosol.xyz/" />
 <link rel="icon" type="image/svg+xml" href="/og.svg" />
@@ -1816,7 +1816,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <section class="setup-grid" id="setup-guide">
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s1-title">1. RPC / Uncapped (curl)</span>
+        <span id="s1-title">1. RPC / 100x+ Auto-Chunked (curl)</span>
         <button id="s1-btn" class="copy-mini" type="button" data-copy="curl -i https://rpc.holosol.xyz -H 'Content-Type: application/json' -d '{&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;id&quot;:1,&quot;method&quot;:&quot;getMultipleAccounts&quot;,&quot;params&quot;:[[&quot;11111111111111111111111111111111&quot;]]}'">Copy</button>
       </div>
       <pre id="s1-code" class="setup-code">curl -i https://rpc.holosol.xyz \

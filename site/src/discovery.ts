@@ -73,7 +73,7 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
   return {
     name: "Holosol x402 Multi-Chain RPC Agent",
     description:
-      "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods over x402 v2.",
+      "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.",
     url: "https://holosol.xyz",
     version: "2.0.0",
     provider: {
@@ -103,17 +103,17 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
     skills: [
       {
         id: "solana-x402-rpc",
-        name: "Uncapped Solana JSON-RPC, WSS & gRPC over x402 v2",
+        name: "100x+ Limit Solana JSON-RPC, WSS & gRPC over x402 v2",
         description:
-          "Pay-per-credit Solana JSON-RPC including uncapped getMultipleAccounts (10k keys), getSignatureStatuses (10k sigs), getSignaturesForAddress (limit 10k), getBlocks (5M slot span), and batches (500 calls), plus WSS and Yellowstone gRPC.",
-        tags: ["solana", "rpc", "wss", "grpc", "x402", "uncapped", "dynamic-pricing"],
+          "Pay-per-credit Solana JSON-RPC with 100x+ limits (auto-chunked, paid per chunk): getMultipleAccounts (10k vs 100), getSignatureStatuses (10k vs 256), getSignaturesForAddress (10k vs 1k), getBlocks (5M vs 500k), and batches (500 calls), plus WSS and Yellowstone gRPC.",
+        tags: ["solana", "rpc", "wss", "grpc", "x402", "auto-chunked", "dynamic-pricing"],
         examples: [
           'POST https://holosol.xyz/rpc {"jsonrpc":"2.0","id":1,"method":"getMultipleAccounts","params":[["...500 keys..."]]}',
         ],
       },
       {
         id: "evm-13-chains-x402-rpc",
-        name: "13-Chain EVM JSON-RPC with Uncapped eth_getLogs",
+        name: "13-Chain EVM JSON-RPC with 500k Auto-Split eth_getLogs",
         description:
           "Base, Ethereum, Arbitrum, Optimism, Polygon, Avalanche, BNB, Monad, Sei, X Layer, HyperEVM, Elysium, and Robinhood Chain 4663 JSON-RPC with automatic 5,000-block eth_getLogs range splitting up to 500,000 blocks.",
         tags: ["evm", "eth_getLogs", "x402", "base", "ethereum", "arbitrum", "robinhood", "monad", "hyperevm"],
@@ -188,7 +188,7 @@ export function buildMcpManifest() {
 export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
   return `# Holosol x402 v2 (https://holosol.xyz)
 
-> Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with real-time dynamic break-even pricing and uncapped auto-chunked RPC over x402 v2.
+> Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with real-time dynamic break-even pricing and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.
 
 ## Discovery Manifests (Free HTTP 200)
 - x402 Payment Manifest: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402)
@@ -209,8 +209,8 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter, Mogami + Holosol native voucher/SOL/NOFLOWERS
 - Flow: POST without payment -> HTTP 402 + base64 PAYMENT-REQUIRED header -> sign tx -> retry with PAYMENT-SIGNATURE header -> HTTP 200 + PAYMENT-RESPONSE
 
-## Uncapped Auto-Chunked Methods
-- getMultipleAccounts (10k keys), getSignatureStatuses (10k sigs), getSignaturesForAddress (10k limit), getBlocks (5M slots), eth_getLogs (500k blocks on all 13 EVM chains), JSON-RPC batches (500 calls)
+## 100x+ Limits (Auto-Chunked, Paid Per Chunk)
+- getMultipleAccounts (10k gMA vs 100), getSignatureStatuses (10k vs 256), getSignaturesForAddress (10k gSFA vs 1k), getBlocks (5M vs 500k), eth_getLogs (500k vs 10k on all 13 EVM chains), JSON-RPC batches (500 batch)
 
 ## Live Proof: FTL (https://ftl.holosol.xyz)
 - FTL (Social LP Aggregator + Atomic Composer) was sunset at $500 to $2,500+/mo incumbent RPC/DAS/stream + Fly compute bills (11 DEXs).
@@ -258,13 +258,13 @@ ${chainLines}
 - Formula: \`clamp($0.000005, (burnUsdPerHr * 1.35) / max(ewmaCreditsPerHr, 1800), $0.000050)\`
 - Congestion multiplier: \`0.85x..3.0x\` per method; caller volume tier: \`1.0x..0.55x\` automatic discount
 
-## 5. Uncapped Auto-Chunked Methods
-- \`getMultipleAccounts\`: up to \`10,000\` keys (auto-chunked \`<= 100\`, exact order merge), \`1 + ceil(N/10)\` cr
+## 5. 100x+ Limits (Auto-Chunked, Paid Per Chunk)
+- \`getMultipleAccounts\`: up to \`10,000\` keys (\`10k gMA vs 100\`, auto-chunked \`<= 100\`, exact order merge), \`1 + ceil(N/10)\` cr
 - \`getSignatureStatuses\`: up to \`10,000\` signatures (auto-chunked \`<= 256\`), \`1 + ceil(N/32)\` cr
-- \`getSignaturesForAddress\`: up to \`limit=10,000\` (auto-paginated via \`before\` cursor), \`3 * ceil(limit/1000)\` cr
-- \`getBlocks\`: up to \`5,000,000\` slot span (auto-split \`<= 500k\` windows), \`5 * ceil(span/500000)\` cr
-- \`eth_getLogs\`: up to \`500,000\` block span on all 13 EVM chains (auto-split \`<= 5,000\` chunks), \`3 * ceil(span/5000)\` cr
-- JSON-RPC batch arrays: up to \`500\` items
+- \`getSignaturesForAddress\`: up to \`limit=10,000\` (\`10k gSFA vs 1k\`, auto-paginated via \`before\` cursor), \`3 * ceil(limit/1000)\` cr
+- \`getBlocks\`: up to \`5,000,000\` slot span (\`5M getBlocks vs 500k\`, auto-split \`<= 500k\` windows), \`5 * ceil(span/500000)\` cr
+- \`eth_getLogs\`: up to \`500,000\` block span (\`500k eth_getLogs vs 10k\` on all 13 EVM chains, auto-split \`<= 5,000\` chunks), \`3 * ceil(span/5000)\` cr
+- JSON-RPC batch arrays: up to \`500\` items (\`500 batch\`)
 
 ## 6. Machine-Readable Discovery & Telemetry
 - \`GET https://holosol.xyz/.well-known/x402.json\` (alias \`/.well-known/x402\`)
@@ -293,7 +293,7 @@ export function buildOpenApiSpec() {
   for (const chain of evmChains) {
     concreteEvmPaths[`/evm/${chain.slug}`] = {
       post: {
-        summary: `${chain.name} (${chain.caip2}) JSON-RPC 2.0 with uncapped eth_getLogs (x402 v2)`,
+        summary: `${chain.name} (${chain.caip2}) JSON-RPC 2.0 with 500k auto-split eth_getLogs (x402 v2)`,
         "x-payment-info": dynamicPaymentInfo,
         "x-x402": { paid: true, freeMethods: ["eth_chainId"], network: chain.caip2 },
         requestBody: {
@@ -327,10 +327,10 @@ export function buildOpenApiSpec() {
   return {
     openapi: "3.1.0",
     info: {
-      title: "Holosol x402 v2 Multi-Chain Uncapped RPC API",
+      title: "Holosol x402 v2 Multi-Chain 100x+ Auto-Chunked RPC API",
       version: "2.0.0",
       description:
-        "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and uncapped auto-chunked RPC methods.",
+        "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time break-even pricing, per-method congestion scaling, caller volume tiers, and 100x+ limits (auto-chunked, paid per chunk).",
       contact: { url: "https://holosol.xyz" },
       "x-guidance":
         "Send JSON-RPC 2.0 POST requests to /rpc (Solana) or /evm/{chain} (13 EVM chains). Free probes (getHealth, getVersion, eth_chainId) return HTTP 200 at 0 credits. Paid methods return HTTP 402 with a base64 PAYMENT-REQUIRED header containing x402 v2 accepts[] across PayAI, Kobaru, Ultravioleta, Dexter, Mogami, and native rails; sign and retry with PAYMENT-SIGNATURE.",
@@ -423,7 +423,7 @@ export function buildOpenApiSpec() {
       ...concreteEvmPaths,
       "/evm/{chain}": {
         post: {
-          summary: "13-Chain EVM JSON-RPC 2.0 with uncapped auto-split eth_getLogs (x402 v2)",
+          summary: "13-Chain EVM JSON-RPC 2.0 with 500k auto-split eth_getLogs (x402 v2)",
           "x-payment-info": dynamicPaymentInfo,
           "x-x402": { paid: true, freeMethods: ["eth_chainId"], chains: evmSlugs },
           parameters: [
@@ -533,7 +533,7 @@ export function buildAiPluginManifest() {
     description_for_human:
       "Zero-signup 14-chain Solana & EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshots paid per credit over x402 v2.",
     description_for_model:
-      "Multi-chain Solana + 13 EVM JSON-RPC gateway over x402 v2 with uncapped auto-chunking (getMultipleAccounts 10k, eth_getLogs 500k) and real-time dynamic break-even pricing. Free probes: getHealth, getVersion, eth_chainId. Paid methods return HTTP 402 PAYMENT-REQUIRED.",
+      "Multi-chain Solana + 13 EVM JSON-RPC gateway over x402 v2 with 100x+ limits (auto-chunked, paid per chunk: 10k gMA vs 100, 500k eth_getLogs vs 10k, 500 batch) and real-time dynamic break-even pricing. Free probes: getHealth, getVersion, eth_chainId. Paid methods return HTTP 402 PAYMENT-REQUIRED.",
     auth: { type: "none" },
     api: {
       type: "openapi",
