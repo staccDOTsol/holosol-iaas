@@ -121,29 +121,36 @@ export const UNCAPPED_METHODS_DISCOVERY = {
 
 export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   ethereum: "https://ethereum-rpc.publicnode.com",
-  base: "https://base.drpc.org",
+  base: "https://1rpc.io/base",
   arbitrum: "https://arb1.arbitrum.io/rpc",
-  optimism: "https://mainnet.optimism.io",
+  optimism: "https://1rpc.io/op",
   polygon: "https://1rpc.io/matic",
-  avalanche: "https://api.avax.network/ext/bc/C/rpc",
-  bnb: "https://bsc-rpc.publicnode.com",
-  monad: "https://rpc.monad.xyz",
+  avalanche: "https://1rpc.io/avax/c",
+  bnb: "https://1rpc.io/bnb",
+  monad: "https://rpc3.monad.xyz",
   sei: "https://evm-rpc.sei-apis.com",
-  xlayer: "https://rpc.xlayer.tech",
-  hyperevm: "https://rpc.hyperliquid.xyz/evm",
+  xlayer: "https://xlayer.drpc.org",
+  hyperevm: "https://hyperliquid.drpc.org",
   elysium: "https://rpc.montramarkets.xyz",
   robinhood: "https://rpc.mainnet.chain.robinhood.com",
   "4663": "https://rpc.mainnet.chain.robinhood.com",
 };
 
 export const EVM_FALLBACK_UPSTREAMS: Record<string, string[]> = {
-  ethereum: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"],
-  base: ["https://base.drpc.org", "https://1rpc.io/base", "https://base.llamarpc.com", "https://base-rpc.publicnode.com", "https://mainnet.base.org"],
-  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://1rpc.io/arb"],
-  optimism: ["https://mainnet.optimism.io", "https://optimism.drpc.org", "https://1rpc.io/op"],
-  polygon: ["https://1rpc.io/matic", "https://polygon.drpc.org", "https://polygon-rpc.com", "https://polygon-bor-rpc.publicnode.com"],
-  avalanche: ["https://api.avax.network/ext/bc/C/rpc", "https://avalanche.drpc.org"],
-  bnb: ["https://bsc-rpc.publicnode.com", "https://bsc.drpc.org", "https://bsc-dataseed.binance.org"],
+  ethereum: ["https://ethereum-rpc.publicnode.com", "https://1rpc.io/eth", "https://eth.drpc.org"],
+  base: ["https://1rpc.io/base", "https://base.drpc.org", "https://base-rpc.publicnode.com", "https://mainnet.base.org"],
+  arbitrum: ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://arbitrum-one-rpc.publicnode.com", "https://1rpc.io/arb"],
+  optimism: ["https://1rpc.io/op", "https://optimism.drpc.org", "https://mainnet.optimism.io", "https://optimism-rpc.publicnode.com"],
+  polygon: ["https://1rpc.io/matic", "https://polygon.drpc.org", "https://polygon-bor-rpc.publicnode.com"],
+  avalanche: ["https://1rpc.io/avax/c", "https://api.avax.network/ext/bc/C/rpc", "https://avalanche.drpc.org", "https://avalanche-c-chain-rpc.publicnode.com"],
+  bnb: ["https://1rpc.io/bnb", "https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
+  monad: ["https://rpc3.monad.xyz", "https://rpc.monad.xyz", "https://rpc1.monad.xyz", "https://monad-mainnet.drpc.org"],
+  sei: ["https://evm-rpc.sei-apis.com", "https://sei-evm-rpc.publicnode.com", "https://sei.drpc.org"],
+  xlayer: ["https://xlayer.drpc.org", "https://xlayerrpc.okx.com", "https://rpc.xlayer.tech"],
+  hyperevm: ["https://hyperliquid.drpc.org", "https://rpc.hyperlend.finance", "https://rpc.hyperliquid.xyz/evm"],
+  elysium: ["https://rpc.montramarkets.xyz"],
+  robinhood: ["https://rpc.mainnet.chain.robinhood.com"],
+  "4663": ["https://rpc.mainnet.chain.robinhood.com"],
 };
 
 export const EVM_CHAIN_IDS_HEX: Record<string, string> = {
@@ -500,7 +507,7 @@ function matchStaccWallet(payer: string | null | undefined): boolean {
 }
 
 const STACC_FLEET_UA_RE =
-  /^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-)/i;
+  /^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-|evm-relaunch-prep|portfolio-indexer|capital-watcher|wave0-live-wrappers|wave0-games|qwencoin-games|sbfv3-)/i;
 
 /**
  * Strictly separates STACC / adjacent internal dogfood from TRUE EXTERNAL non-stacc PMF.
@@ -1036,10 +1043,22 @@ export function buildFunnelSnapshot(
 
     const discovered = state.discovered + upDisc;
     const challenged_402 = state.challenged402 + up402;
-    const attempted_payment = state.attemptedPayment + upAtt;
-    const verify_failed = state.verifyFailed + upVf;
-    const settle_failed = state.settleFailed + upSf;
+    let verify_failed = state.verifyFailed + upVf;
+    let settle_failed = state.settleFailed + upSf;
     const settled_200 = state.settled200 + up200;
+    let attempted_payment = state.attemptedPayment + upAtt;
+    if (up !== undefined) {
+      let dropVf = 0;
+      let dropSf = 0;
+      for (const d of state.dropoffs.values()) {
+        if (!isDropoffFresh(d, nowMs)) continue;
+        if (d.stage === "verify_failed") dropVf += d.count;
+        if (d.stage === "settle_failed") dropSf += d.count;
+      }
+      verify_failed = Math.max(verify_failed, dropVf);
+      settle_failed = Math.max(settle_failed, dropSf);
+    }
+    attempted_payment = Math.max(attempted_payment, verify_failed + settle_failed + settled_200);
     const repeat_callers = localRepeat + upRep;
     const no_retry_after_402 = localNoRetry + upNoRetry;
 
@@ -4392,6 +4411,52 @@ export function selectSolanaReadCandidates(
   return candidates;
 }
 
+function selectEvmReadCandidates(
+  chainSlug: string | undefined,
+  primaryUrl: string | undefined,
+  planeLabel: string
+): SolanaReadUpstreamCandidate[] {
+  const urls: string[] = [];
+  const pushUnique = (u: string | undefined) => {
+    const clean = u?.trim();
+    if (clean && !urls.includes(clean)) urls.push(clean);
+  };
+  pushUnique(primaryUrl);
+  const key = chainSlug === "4663" ? "robinhood" : (chainSlug ?? "").toLowerCase();
+  const fallbacks = Object.prototype.hasOwnProperty.call(EVM_FALLBACK_UPSTREAMS, key)
+    ? EVM_FALLBACK_UPSTREAMS[key]
+    : [];
+  for (const fb of fallbacks) pushUnique(fb);
+  // Single-provider chains (elysium/robinhood): allow 1 clean retry on transient blip
+  if (urls.length === 1) {
+    urls.push(urls[0]);
+  }
+  return urls.map((u) => ({
+    url: u,
+    planeLabel,
+    headers: { "content-type": "application/json", "user-agent": "curl/8.7.1" },
+  }));
+}
+
+function isRpcBodyTransientFailure(bodyTxt: string): boolean {
+  try {
+    const parsedCheck = JSON.parse(bodyTxt) as { error?: { code?: number; message?: string } };
+    if (
+      parsedCheck?.error &&
+      (parsedCheck.error.code === -32005 ||
+        parsedCheck.error.code === 429 ||
+        /unhealthy|behind|unavailable|timeout|rate limit|too many requests|limit exceeded|unauthorized|cannot fulfill/i.test(
+          String(parsedCheck.error.message ?? "")
+        ))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export async function handleRpcPost(
   request: Request,
   env: GatewayEnv,
@@ -5208,9 +5273,11 @@ export async function handleRpcPost(
     const readCandidates: SolanaReadUpstreamCandidate[] =
       !isEvmRoute && !upstreamOverride?.url
         ? selectSolanaReadCandidates(env, runtime, reqs, nowMs)
-        : upstreamUrl
-          ? [{ url: upstreamUrl, planeLabel, headers: { "content-type": "application/json" } }]
-          : [];
+        : isEvmRoute
+          ? selectEvmReadCandidates(affinityChainSlug, upstreamUrl, planeLabel)
+          : upstreamUrl
+            ? [{ url: upstreamUrl, planeLabel, headers: { "content-type": "application/json" } }]
+            : [];
 
     if (readCandidates.length === 0) {
       await refundReservedCredits();
@@ -5292,7 +5359,7 @@ export async function handleRpcPost(
           const cand = readCandidates[ci];
           const isLast = ci === readCandidates.length - 1;
           const acUp = new AbortController();
-          const upTimer = setTimeout(() => acUp.abort(), cand.bareMetalNode ? 2500 : 10000);
+          const upTimer = setTimeout(() => acUp.abort(), cand.bareMetalNode ? 2500 : isLast ? 8000 : 3500);
           try {
             const upstream = await fetch(cand.url, {
               method: "POST",
@@ -5303,23 +5370,12 @@ export async function handleRpcPost(
             const bodyTxt = await upstream.text();
             finalStatus = upstream.status;
             if (upstream.status === 429) upstream429 = true;
-            // Fail over cleanly if a bare-metal node returns non-200 or backend-unavailable JSON-RPC error
-            let bareMetalUnhealthy = !upstream.ok;
-            if (!bareMetalUnhealthy && cand.bareMetalNode && !isLast) {
-              try {
-                const parsedCheck = JSON.parse(bodyTxt) as { error?: { code?: number; message?: string } };
-                if (
-                  parsedCheck?.error &&
-                  (parsedCheck.error.code === -32005 ||
-                    /unhealthy|behind|unavailable|timeout/i.test(String(parsedCheck.error.message ?? "")))
-                ) {
-                  bareMetalUnhealthy = true;
-                }
-              } catch {
-                bareMetalUnhealthy = true;
-              }
+            // Fail over cleanly across bare-metal AND multi-provider EVM fallbacks on non-200 or rate-limit/unavailable JSON-RPC error
+            let candidateFailed = !upstream.ok;
+            if (!candidateFailed && !isLast && (cand.bareMetalNode || isEvmRoute)) {
+              candidateFailed = isRpcBodyTransientFailure(bodyTxt);
             }
-            if (!bareMetalUnhealthy) {
+            if (!candidateFailed) {
               if (cand.bareMetalNode) {
                 cand.bareMetalNode.failCount = 0;
                 cand.bareMetalNode.cooldownUntilMs = 0;

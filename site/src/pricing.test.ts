@@ -2853,4 +2853,70 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
   });
+
+  test("#674 EVM multi-provider failover recovers from primary 429/525, funnel counters stay consistent with dropoffs, and swarm UAs classify as stacc", async () => {
+    const rt = createEdgeRuntime();
+    const seenUrls: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(u);
+      if (u.includes("1rpc.io/base")) {
+        return new Response("rate limited", { status: 429 });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x42b322c" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const resp = await handleRpcPost(
+        new Request("https://holosol.xyz/evm/base", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.244",
+            "user-agent": "lumiere-paycheck-prober/1.0",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+        }),
+        TEST_ENV,
+        rt,
+        undefined,
+        { url: "https://1rpc.io/base", planeLabel: "evm-base" }
+      );
+      expect(resp.status).toBe(200);
+      const j = (await resp.json()) as { result: string };
+      expect(j.result).toBe("0x42b322c");
+      expect(seenUrls[0]).toBe("https://1rpc.io/base");
+      expect(seenUrls[1]).toBe("https://base.drpc.org");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Funnel counter consistency: KV-hydrated settle_failed dropoff guarantees attempted_payment >= settle_failed >= 1
+    const rtConsistency = createEdgeRuntime();
+    const now = Date.now();
+    rtConsistency.funnel.external.dropoffs.set("settle_failed:upstream_rpc_err", {
+      stage: "settle_failed",
+      reason: "upstream_rpc_err",
+      count: 1,
+      lastSeen: new Date(now - 30_000).toISOString(),
+      sampleMethod: "eth_blockNumber",
+      sampleUa: "lumiere-paycheck-prober/1.0",
+    });
+    const snap = buildFunnelSnapshot(rtConsistency, {}, now);
+    expect(snap.external.settle_failed).toBeGreaterThanOrEqual(1);
+    expect(snap.external.attempted_payment).toBeGreaterThanOrEqual(1);
+
+    // Swarm UAs classify strictly as stacc
+    for (const ua of ["evm-relaunch-prep/1.0", "portfolio-indexer/1.0", "capital-watcher/1.0", "wave0-live-wrappers/1.0"]) {
+      const cls = classifyCaller(
+        new Request("https://holosol.xyz/evm/base", { method: "POST", headers: { "user-agent": ua } }),
+        TEST_ENV
+      );
+      expect(cls.bucket).toBe("stacc");
+    }
+  });
 });
