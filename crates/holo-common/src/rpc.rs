@@ -250,22 +250,72 @@ pub fn admission_floor_credits(payload: &JsonRpcPayload) -> u64 {
         .max(1)
 }
 
+pub const ZERO_SDK_CLAIM_URL: &str = "https://holosol.xyz/x402/claim";
+
+pub fn format_zero_sdk_unlock_message(
+    reason: Option<&str>,
+    chain: &str,
+    pay_to_sol: &str,
+    pay_to_evm: &str,
+) -> String {
+    let prefix = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Payment Required (x402 v2)");
+    if prefix.contains(ZERO_SDK_CLAIM_URL) && prefix.contains("curl -sX POST") {
+        return prefix.to_string();
+    }
+    let (chain_arg, tx_field, tx_val, drop_in) = if chain == "solana" {
+        (
+            "solana",
+            "txSig",
+            "<sig>",
+            "https://holosol.xyz/s/<token>".to_string(),
+        )
+    } else if chain == "multi" {
+        (
+            "ethereum",
+            "txHash",
+            "0x...",
+            "https://holosol.xyz/s/<token>/evm/ethereum or https://holosol.xyz/s/<token>"
+                .to_string(),
+        )
+    } else {
+        (
+            chain,
+            "txHash",
+            "0x...",
+            format!("https://holosol.xyz/s/<token>/evm/{chain}"),
+        )
+    };
+    format!(
+        "{prefix}. Unlock zero-SDK plain URL: send ETH/USDC to {pay_to_evm} (EVM) or SOL/USDC to {pay_to_sol} (Solana), then run: curl -sX POST {ZERO_SDK_CLAIM_URL} -H 'Content-Type: application/json' -d '{{\"chain\":\"{chain_arg}\",\"{tx_field}\":\"{tx_val}\"}}' for {drop_in} (or attach PAYMENT-SIGNATURE header; manifest https://holosol.xyz/.well-known/x402.json)."
+    )
+}
+
 pub fn payment_required_jsonrpc_body(
     id: Value,
     credits_required: u64,
     credits_remaining: u64,
     pr: &PaymentRequired,
 ) -> Value {
+    let message = pr
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Payment Required (x402 v2). Unlock via https://holosol.xyz/x402/claim");
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": {
             "code": JSONRPC_ERR_PAYMENT_REQUIRED,
-            "message": "Payment Required",
+            "message": message,
             "data": {
                 "creditsRequired": credits_required,
                 "creditsRemaining": credits_remaining,
                 "x402Version": pr.x402_version,
+                "zeroSdkClaimEndpoint": ZERO_SDK_CLAIM_URL,
                 "paymentRequired": pr,
             }
         }

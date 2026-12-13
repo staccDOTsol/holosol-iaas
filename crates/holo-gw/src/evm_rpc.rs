@@ -21,8 +21,9 @@ use holo_common::{
         supports_evm_archive_fallback,
     },
     rpc::{
-        JsonRpcPayload, JsonRpcRequest, MAX_JSONRPC_BATCH, dynamic_execution_credits,
-        jsonrpc_error, payment_required_jsonrpc_body,
+        JsonRpcPayload, JsonRpcRequest, MAX_JSONRPC_BATCH, ZERO_SDK_CLAIM_URL,
+        dynamic_execution_credits, format_zero_sdk_unlock_message, jsonrpc_error,
+        payment_required_jsonrpc_body,
     },
     x402::{
         HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -245,7 +246,7 @@ pub async fn handle_evm_rpc_post(
                 admission_floor,
                 0,
                 &methods_summary,
-                Some("PAYMENT-SIGNATURE header or funded API key required".into()),
+                Some("Payment Required (x402 v2): PAYMENT-SIGNATURE header or Zero-SDK /x402/claim session required".into()),
             );
         };
         match state.try_debit(k, admission_floor) {
@@ -516,12 +517,18 @@ fn build_evm_402_response(
         .metrics
         .total_402_challenges
         .fetch_add(1, Ordering::Relaxed);
+    let unlock_msg = format_zero_sdk_unlock_message(
+        error_msg.as_deref(),
+        chain,
+        &state.cfg.pay_to_sol,
+        &state.cfg.pay_to_evm,
+    );
     let pr = build_rpc_payment_required(
         state,
         &format!("/evm/{chain}"),
         format!("EVM ({chain}) JSON-RPC ({methods_summary}, min {credits_required} cr; dynamically metered)"),
         credits_required,
-        error_msg,
+        Some(unlock_msg),
     );
     let body = crate::wares::inject_wares_into_json(
         payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr),
@@ -529,6 +536,10 @@ fn build_evm_402_response(
         &format!("evm:{chain}"),
     );
     let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response();
+    resp.headers_mut().insert(
+        "x-holosol-claim",
+        HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
@@ -956,6 +967,11 @@ mod tests {
         let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body_json["id"], 7);
         assert_eq!(body_json["error"]["code"], -32042);
+        let err_msg = body_json["error"]["message"].as_str().unwrap_or("");
+        assert!(err_msg.contains("https://holosol.xyz/x402/claim"), "missing claim URL: {err_msg}");
+        assert!(err_msg.contains("curl -sX POST https://holosol.xyz/x402/claim"), "missing 1-liner: {err_msg}");
+        assert!(err_msg.contains("\"chain\":\"elysium\""), "missing chain in 1-liner: {err_msg}");
+        assert_eq!(body_json["error"]["data"]["zeroSdkClaimEndpoint"], "https://holosol.xyz/x402/claim");
         assert!(body_json["error"]["data"]["paymentRequired"]["extensions"]["agentGuide"].is_object());
         assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_file(&state.cfg.state_path);

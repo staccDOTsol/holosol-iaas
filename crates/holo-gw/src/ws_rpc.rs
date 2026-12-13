@@ -28,10 +28,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
-use holo_common::x402::{
-    HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
-    JSONRPC_ERR_PAYMENT_REQUIRED, PaymentPayload, WS_CLOSE_PAYMENT_REQUIRED, WS_SUBPROTOCOL_V2,
-    decode_header_json, encode_header_json, extract_ws_subprotocol_payload,
+use holo_common::{
+    rpc::{ZERO_SDK_CLAIM_URL, format_zero_sdk_unlock_message},
+    x402::{
+        HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
+        JSONRPC_ERR_PAYMENT_REQUIRED, PaymentPayload, WS_CLOSE_PAYMENT_REQUIRED, WS_SUBPROTOCOL_V2,
+        decode_header_json, encode_header_json, extract_ws_subprotocol_payload,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -154,22 +157,34 @@ fn ws_402(state: &AppState, err: Option<String>) -> Response {
         .metrics
         .total_402_challenges
         .fetch_add(1, Ordering::Relaxed);
+    let unlock_msg = format_zero_sdk_unlock_message(
+        err.as_deref(),
+        "solana",
+        &state.cfg.pay_to_sol,
+        &state.cfg.pay_to_evm,
+    );
     let pr = build_rpc_payment_required(
         state,
         "/ws",
         "Solana WebSocket subscription stream (x402 v2)".into(),
         5,
-        err,
+        Some(unlock_msg.clone()),
     );
     let mut resp = (
         StatusCode::PAYMENT_REQUIRED,
         Json(json!({
             "error": pr.error,
+            "message": unlock_msg,
+            "zeroSdkClaim": ZERO_SDK_CLAIM_URL,
             "paymentRequired": pr,
             "wares": crate::wares::wares_for_context(state, "ws"),
         })),
     )
         .into_response();
+    resp.headers_mut().insert(
+        "x-holosol-claim",
+        HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
@@ -283,20 +298,26 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
                                     }
                                     Err(rem) => {
                                         let id = val.get("id").cloned().unwrap_or(Value::Null);
+                                        let unlock_msg = format_zero_sdk_unlock_message(
+                                            Some("insufficient credits for subscription"),
+                                            "solana",
+                                            &state.cfg.pay_to_sol,
+                                            &state.cfg.pay_to_evm,
+                                        );
                                         let pr = build_rpc_payment_required(
                                             &state,
                                             "/ws",
                                             format!("Open {method} subscription (5 credits)"),
                                             5,
-                                            Some("insufficient credits for subscription".into()),
+                                            Some(unlock_msg.clone()),
                                         );
                                         let err = json!({
                                             "jsonrpc": "2.0",
                                             "id": id,
                                             "error": {
                                                 "code": JSONRPC_ERR_PAYMENT_REQUIRED,
-                                                "message": "Payment Required",
-                                                "data": { "creditsRemaining": rem, "paymentRequired": pr }
+                                                "message": unlock_msg,
+                                                "data": { "creditsRemaining": rem, "zeroSdkClaimEndpoint": ZERO_SDK_CLAIM_URL, "paymentRequired": pr }
                                             }
                                         });
                                         let _ = client_ws.send(Message::Text(err.to_string().into())).await;

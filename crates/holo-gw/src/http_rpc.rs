@@ -15,8 +15,9 @@ use axum::{
 };
 use holo_common::{
     rpc::{
-        JsonRpcPayload, MAX_JSONRPC_BATCH, admission_floor_credits, dynamic_execution_credits,
-        jsonrpc_error, payment_required_jsonrpc_body, pricing_menu_json,
+        JsonRpcPayload, MAX_JSONRPC_BATCH, ZERO_SDK_CLAIM_URL, admission_floor_credits,
+        dynamic_execution_credits, format_zero_sdk_unlock_message, jsonrpc_error,
+        payment_required_jsonrpc_body, pricing_menu_json,
     },
     x402::{
         HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -296,7 +297,7 @@ pub async fn handle_rpc_post(
                 admission_floor,
                 0,
                 &methods_summary,
-                Some("PAYMENT-SIGNATURE header or funded API key required".into()),
+                Some("Payment Required (x402 v2): PAYMENT-SIGNATURE header or Zero-SDK /x402/claim session required".into()),
             );
         };
         match state.try_debit(k, admission_floor) {
@@ -445,12 +446,18 @@ pub fn build_402_response(
         .metrics
         .total_402_challenges
         .fetch_add(1, Ordering::Relaxed);
+    let unlock_msg = format_zero_sdk_unlock_message(
+        error_msg.as_deref(),
+        "solana",
+        &state.cfg.pay_to_sol,
+        &state.cfg.pay_to_evm,
+    );
     let pr = build_rpc_payment_required(
         state,
         "/",
         format!("Solana JSON-RPC ({methods_summary}, min {credits_required} cr; dynamically metered)"),
         credits_required,
-        error_msg,
+        Some(unlock_msg),
     );
     let body = crate::wares::inject_wares_into_json(
         payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr),
@@ -458,6 +465,10 @@ pub fn build_402_response(
         "solana",
     );
     let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response();
+    resp.headers_mut().insert(
+        "x-holosol-claim",
+        HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
