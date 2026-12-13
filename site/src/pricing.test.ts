@@ -749,6 +749,96 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       const strippedAfterFooter = afterFooter.replace(/<script>[\s\S]*?<\/script>/gi, "");
       expect(strippedAfterFooter).not.toContain("document.addEventListener");
       expect(strippedAfterFooter).not.toContain("pollLoop");
+      expect(html).toContain('data-chain="robinhood"');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("Robinhood Chain 4663 (/evm/robinhood and /evm/4663) supports free eth_chainId 0x1237 and uncapped eth_getLogs 402", async () => {
+    for (const slug of ["robinhood", "4663"]) {
+      const r = await worker.fetch(
+        new Request(`https://holosol.xyz/evm/${slug}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+        }),
+        TEST_ENV
+      );
+      expect(r.status).toBe(200);
+      expect(((await r.json()) as { result: string }).result).toBe("0x1237");
+    }
+
+    const rLogs = await worker.fetch(
+      new Request("https://holosol.xyz/evm/robinhood", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-holosol-source": "stacc-probe" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "eth_getLogs",
+          params: [{ fromBlock: "0x1000000", toBlock: "0x10061a7" }],
+        }),
+      }),
+      TEST_ENV
+    );
+    expect(rLogs.status).toBe(402);
+    const prHdr = rLogs.headers.get(HEADER_PAYMENT_REQUIRED)!;
+    expect(prHdr.length).toBeLessThanOrEqual(12288);
+    const pr = decodeHeaderJson<{ extensions: { dynamicPricing: { creditsRequired: number } } }>(prHdr);
+    expect(pr.extensions.dynamicPricing.creditsRequired).toBe(15);
+  });
+
+  test("Cherry node fleet_reqs/fleet_rps/fleet_recent flow into pmf.stacc without polluting pmf.external", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url) => {
+      const u = String(url);
+      if (u.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({ status: "ok", leaves: [{ healthy: true, slot: 480880000, rttMs: 14 }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.endsWith("/metrics")) {
+        return new Response(
+          JSON.stringify({
+            httpRequests: 100,
+            x402Challenges: 100,
+            x402Settlements: 0,
+            nodeHourlyBurnEur: 0.06,
+            fleet_reqs: 4250,
+            fleet_rps: 12.4,
+            fleet_apps: ["torosol.fun", "staccgoldmine.fun", "mac1"],
+            fleet_recent: [{ ts: 1797136000, method: "getSlot", app: "torosol.fun", rtt_ms: 19, status: 200 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480880000 }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const resp = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats"), {
+        ...TEST_ENV,
+        HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret",
+        FLEET_NODES: JSON.stringify([
+          { name: "holosol-eu-1", region: "SE-Stockholm", url: "https://eu1.mock.test", hourlyBurnEur: 0.06, mode: "active" },
+        ]),
+      });
+      expect(resp.status).toBe(200);
+      const data = (await resp.json()) as {
+        pmf: {
+          external: { reqs: number; challenges402: number; paidCalls: number; coveragePct: number };
+          stacc: { reqs: number; rps: number; activeApps: string[] };
+        };
+        recentEvents: Array<{ bucket: string; label: string }>;
+      };
+      expect(data.pmf.stacc.reqs).toBeGreaterThanOrEqual(4250);
+      expect(data.pmf.stacc.rps).toBeGreaterThanOrEqual(12.4);
+      expect(data.pmf.stacc.activeApps).toContain("torosol.fun");
+      expect(data.pmf.external.paidCalls).toBe(0);
+      expect(data.pmf.external.coveragePct).toBe(0);
+      expect(data.recentEvents.some((e) => e.bucket === "stacc" && e.label.includes("getSlot"))).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

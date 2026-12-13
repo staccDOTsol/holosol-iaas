@@ -104,6 +104,7 @@ export const UNCAPPED_METHODS_DISCOVERY = {
       "xlayer",
       "hyperevm",
       "elysium",
+      "robinhood",
     ],
     maxBlockSpan: MAX_ETH_GET_LOGS_SPAN,
     upstreamChunkBlocks: UPSTREAM_ETH_GET_LOGS_CHUNK,
@@ -130,6 +131,8 @@ export const DEFAULT_EVM_UPSTREAMS: Record<string, string> = {
   xlayer: "https://rpc.xlayer.tech",
   hyperevm: "https://rpc.hyperliquid.xyz/evm",
   elysium: "https://rpc.montramarkets.xyz",
+  robinhood: "https://rpc.mainnet.chain.robinhood.com",
+  "4663": "https://rpc.mainnet.chain.robinhood.com",
 };
 
 export const EVM_CHAIN_IDS_HEX: Record<string, string> = {
@@ -145,6 +148,8 @@ export const EVM_CHAIN_IDS_HEX: Record<string, string> = {
   xlayer: "0xc4",
   hyperevm: "0x3e7",
   elysium: "0x1863d",
+  robinhood: "0x1237",
+  "4663": "0x1237",
 };
 
 const MAX_CHUNK_CONCURRENCY = 6;

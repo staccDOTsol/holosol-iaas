@@ -69,10 +69,13 @@ const runtime = createEdgeRuntime();
 
 interface FleetStatsSample {
   computedAtMs: number;
+  configKey: string;
   totalReqs: number;
   total402s: number;
   totalPaid: number;
   totalCacheHits: number;
+  staccReqs: number;
+  staccRps: number;
   maxSlot: number;
   liveRps: number;
   payload: FleetStatsPayload;
@@ -219,6 +222,17 @@ interface NodeHealthPayload {
   leaves?: Array<{ healthy?: boolean; slot?: number; rttMs?: number }>;
 }
 
+interface RawFleetEvent {
+  ts?: string | number;
+  method?: string;
+  app?: string;
+  caller?: string;
+  rttMs?: number;
+  rtt_ms?: number;
+  status?: number;
+  node?: string;
+}
+
 interface NodeMetricsPayload {
   httpRequests?: number;
   wsConnections?: number;
@@ -243,6 +257,27 @@ interface NodeMetricsPayload {
   openVoucherChannels?: number;
   pendingVoucherMicroUsdc?: number;
   nodeHourlyBurnEur?: number;
+  // Live stacc-fleet dogfood counters from eu-1 / lt-1
+  fleet_reqs?: number;
+  fleetReqs?: number;
+  stacc_fleet_reqs?: number;
+  staccFleetReqs?: number;
+  fleet_ok?: number;
+  fleetOk?: number;
+  fleet_rps?: number;
+  fleetRps?: number;
+  stacc_fleet_rps?: number;
+  staccFleetRps?: number;
+  fleet_apps?: string[];
+  fleetApps?: string[];
+  active_apps?: string[];
+  activeApps?: string[];
+  fleet_recent?: RawFleetEvent[];
+  fleetRecent?: RawFleetEvent[];
+  recent_fleet_events?: RawFleetEvent[];
+  recentFleetEvents?: RawFleetEvent[];
+  recent_events?: RawFleetEvent[];
+  recentEvents?: RawFleetEvent[];
 }
 
 interface StreamInfoUpstream {
@@ -352,6 +387,9 @@ interface FleetNodeView {
   x402Settlements: number;
   settledUsd: number;
   cacheHits: number;
+  fleetReqs: number;
+  fleetOk: number;
+  fleetRps: number;
   runwayDays: number | null;
 }
 
@@ -386,6 +424,7 @@ interface FleetStatsPayload {
     };
     stacc: {
       reqs: number;
+      ok: number;
       challenges402: number;
       rps: number;
       paidUsd: number;
@@ -450,9 +489,16 @@ interface FleetStatsPayload {
 
 async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStatsPayload> {
   const nowMs = Date.now();
-  if (allowCache && lastFleetSample && nowMs - lastFleetSample.computedAtMs < FLEET_CACHE_TTL_MS) {
+  const configKey = typeof env.FLEET_NODES === "string" ? env.FLEET_NODES : JSON.stringify(env.FLEET_NODES ?? "");
+  if (
+    allowCache &&
+    lastFleetSample &&
+    lastFleetSample.configKey === configKey &&
+    nowMs - lastFleetSample.computedAtMs < FLEET_CACHE_TTL_MS
+  ) {
     return lastFleetSample.payload;
   }
+  const prevSample = lastFleetSample && lastFleetSample.configKey === configKey ? lastFleetSample : null;
 
   const configs = parseFleetNodes(env);
   const nowUnix = Math.floor(nowMs / 1000);
@@ -507,6 +553,11 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   let activeNodesHealthyExtra = 0;
   let leavesHealthy = edgeHealth.healthy ? 1 : 0;
   let maxSlot = edgeHealth.slot;
+  let upstreamReportedFleetReqs = 0;
+  let upstreamReportedFleetOk = 0;
+  let upstreamReportedFleetRps = 0;
+  const upstreamFleetApps = new Set<string>();
+  const upstreamFleetTape: ActivityEvent[] = [];
 
   const extraNodes: FleetNodeView[] = activeProbes.map(({ cfg, healthRes, metricsRes }) => {
     const h = healthRes.data;
@@ -532,7 +583,61 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
     const nodeX402Challenges = asNum(m?.x402Challenges);
     const nodeX402Settlements = asNum(m?.x402Settlements);
-    const nodeHttpRequests = Math.max(asNum(m?.httpRequests), nodeX402Challenges + nodeX402Settlements);
+    const nodeFleetReqs = asNum(
+      m?.fleet_reqs ?? m?.fleetReqs ?? m?.stacc_fleet_reqs ?? m?.staccFleetReqs
+    );
+    const nodeFleetOk = asNum(m?.fleet_ok ?? m?.fleetOk);
+    const nodeFleetRps = asNum(
+      m?.fleet_rps ?? m?.fleetRps ?? m?.stacc_fleet_rps ?? m?.staccFleetRps
+    );
+    upstreamReportedFleetReqs += nodeFleetReqs;
+    upstreamReportedFleetOk += nodeFleetOk;
+    upstreamReportedFleetRps += nodeFleetRps;
+
+    const rawApps = m?.fleet_apps ?? m?.fleetApps ?? m?.active_apps ?? m?.activeApps;
+    if (Array.isArray(rawApps)) {
+      for (const a of rawApps) {
+        const clean = redactSecrets(String(a ?? "").trim());
+        if (clean) upstreamFleetApps.add(clean);
+      }
+    }
+    const rawRecent =
+      m?.fleet_recent ??
+      m?.fleetRecent ??
+      m?.recent_fleet_events ??
+      m?.recentFleetEvents ??
+      m?.recent_events ??
+      m?.recentEvents;
+    if (Array.isArray(rawRecent)) {
+      for (const ev of rawRecent.slice(0, 10)) {
+        if (!ev || typeof ev !== "object") continue;
+        const app = redactSecrets(String(ev.app ?? ev.caller ?? cfg.name));
+        if (app) upstreamFleetApps.add(app);
+        const method = redactSecrets(String(ev.method ?? "rpc"));
+        const evRtt = asNum(ev.rttMs ?? ev.rtt_ms);
+        const evStatus = asNum(ev.status) || 200;
+        const tsStr =
+          typeof ev.ts === "number"
+            ? new Date(ev.ts > 1e12 ? ev.ts : ev.ts * 1000).toISOString().slice(11, 19)
+            : typeof ev.ts === "string" && ev.ts.length >= 8
+              ? ev.ts.includes("T")
+                ? ev.ts.slice(11, 19)
+                : ev.ts.slice(0, 8)
+              : new Date(nowMs).toISOString().slice(11, 19);
+        upstreamFleetTape.push({
+          ts: tsStr,
+          bucket: "stacc",
+          kind: evStatus === 402 ? "402" : "req",
+          label: `${method} ${evStatus}`,
+          detail: `${app} · ${evRtt > 0 ? evRtt + "ms · " : ""}${cfg.name}`,
+        });
+      }
+    }
+
+    const nodeHttpRequests = Math.max(
+      asNum(m?.httpRequests) + nodeFleetReqs,
+      nodeX402Challenges + nodeX402Settlements + nodeFleetReqs
+    );
     const nodeCacheHits = asNum(m?.cacheHits);
 
     totalHttpRequests += nodeHttpRequests;
@@ -609,6 +714,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       x402Settlements: nodeX402Settlements,
       settledUsd: Number(nodeSettledRevUsd.toFixed(6)),
       cacheHits: nodeCacheHits,
+      fleetReqs: nodeFleetReqs,
+      fleetOk: nodeFleetOk,
+      fleetRps: Number(nodeFleetRps.toFixed(2)),
       runwayDays,
     };
   });
@@ -633,6 +741,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     x402Settlements: 0,
     settledUsd: 0,
     cacheHits: 0,
+    fleetReqs: 0,
+    fleetOk: 0,
+    fleetRps: 0,
     runwayDays: null,
   }));
 
@@ -668,6 +779,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     x402Settlements: runtime.metrics.x402Settlements,
     settledUsd: Number(runtime.metrics.settledRevenueUsd.toFixed(6)),
     cacheHits: runtime.metrics.cacheHits,
+    fleetReqs: runtime.metrics.stacc.reqs,
+    fleetOk: runtime.metrics.stacc.reqs - runtime.metrics.stacc.challenges402,
+    fleetRps: 0,
     runwayDays: null,
   };
 
@@ -680,7 +794,8 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     upstreamExtChallenges += n.x402Challenges;
     upstreamExtPaid += n.x402Settlements;
     upstreamExtSettledUsd += n.settledUsd;
-    upstreamStaccReqs += Math.max(0, n.httpRequests - n.x402Challenges - n.x402Settlements);
+    const inferredInternal = Math.max(0, n.httpRequests - n.x402Challenges - n.x402Settlements);
+    upstreamStaccReqs += Math.max(n.fleetReqs, inferredInternal);
   }
 
   const extChallenges402 = runtime.metrics.external.challenges402 + upstreamExtChallenges;
@@ -703,30 +818,44 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const staccChallenges402 = runtime.metrics.stacc.challenges402;
   const staccPaidCalls = runtime.metrics.stacc.paidCalls;
   const staccPaidUsd = runtime.metrics.stacc.settledUsd;
-  const staccUptimeSec = Math.max(1, nowUnix - runtime.metrics.startedAtUnix);
-  const staccRps = Number((staccReqs / staccUptimeSec).toFixed(2));
-  const staccApps = Array.from(runtime.metrics.stacc.activeApps);
-  if (staccApps.length === 0) staccApps.push("holosol.xyz", "cherry-fleet");
+
+  let staccDeltaRps = 0;
+  if (prevSample) {
+    const dtSecs = Math.max(0.5, (nowMs - prevSample.computedAtMs) / 1000);
+    const dStacc = Math.max(0, staccReqs - prevSample.staccReqs);
+    staccDeltaRps = prevSample.staccRps * 0.5 + (dStacc / dtSecs) * 0.5;
+  }
+  const staccOk = Math.max(0, runtime.metrics.stacc.reqs - runtime.metrics.stacc.challenges402) + upstreamReportedFleetOk;
+  const staccRps = Number(Math.max(upstreamReportedFleetRps, staccDeltaRps).toFixed(2));
+  const staccAppSet = new Set<string>([...runtime.metrics.stacc.activeApps, ...upstreamFleetApps]);
+  if (staccAppSet.size === 0) {
+    for (const d of ["mac1", "mac2", "torosol.fun", "staccgoldmine.fun", "surebets.fun"]) {
+      staccAppSet.add(d);
+    }
+  }
+  const staccApps = Array.from(staccAppSet);
 
   // Compute live RPS and emit activity deltas into isolate tape
-  let liveRps = 0;
-  if (lastFleetSample) {
-    const dtSecs = Math.max(0.5, (nowMs - lastFleetSample.computedAtMs) / 1000);
-    const dReqs = Math.max(0, totalHttpRequests - lastFleetSample.totalReqs);
-    const d402 = Math.max(0, totalX402Challenges - lastFleetSample.total402s);
-    const dPaid = Math.max(0, totalX402Settlements - lastFleetSample.totalPaid);
-    const dCache = Math.max(0, totalCacheHits - lastFleetSample.totalCacheHits);
-    const dSlot = Math.max(0, maxSlot - lastFleetSample.maxSlot);
+  let liveRps = staccRps;
+  if (prevSample) {
+    const dtSecs = Math.max(0.5, (nowMs - prevSample.computedAtMs) / 1000);
+    const dReqs = Math.max(0, totalHttpRequests - prevSample.totalReqs);
+    const d402 = Math.max(0, totalX402Challenges - prevSample.total402s);
+    const dPaid = Math.max(0, totalX402Settlements - prevSample.totalPaid);
+    const dCache = Math.max(0, totalCacheHits - prevSample.totalCacheHits);
+    const dStacc = Math.max(0, staccReqs - prevSample.staccReqs);
+    const dSlot = Math.max(0, maxSlot - prevSample.maxSlot);
     const instantRps = dReqs / dtSecs;
-    liveRps = Number((lastFleetSample.liveRps * 0.5 + instantRps * 0.5).toFixed(2));
+    liveRps = Number(Math.max(staccRps, prevSample.liveRps * 0.5 + instantRps * 0.5).toFixed(2));
     if (dPaid > 0) pushActivityEvent("ext", "paid", `+${dPaid} PAID 200`, `Ext rev $${extRevUsdPerHr.toFixed(4)}/hr`, nowMs);
     if (d402 > 0) pushActivityEvent("ext", "402", `+${d402} x402 402`, `$${pricing.liveUsdPerCredit.toFixed(6)}/cr`, nowMs);
+    if (dStacc > 0) pushActivityEvent("stacc", "req", `+${dStacc} FLEET`, `${staccRps.toFixed(2)} RPS · dogfood`, nowMs);
     if (dCache > 0) pushActivityEvent("stacc", "cache", `+${dCache} CACHE HIT`, `1 cr`, nowMs);
-    if (dReqs > 0 && d402 === 0 && dPaid === 0) pushActivityEvent("stacc", "req", `+${dReqs} REQS`, `${liveRps.toFixed(2)} RPS`, nowMs);
     if (dSlot > 0) pushActivityEvent("stacc", "slot", `SLOT #${maxSlot.toLocaleString()}`, `+${dSlot} slots · ${edgeHealth.rttMs}ms`, nowMs);
   } else if (maxSlot > 0) {
     pushActivityEvent("stacc", "slot", `SLOT #${maxSlot.toLocaleString()}`, `helius-edge + eu1 LIVE`, nowMs);
   }
+  const mergedEvents = [...upstreamFleetTape, ...recentEvents].slice(0, 16);
 
   const nodes = [...extraNodes, edgeNode, ...standbyNodes];
   totalHttpRequests = Math.max(totalHttpRequests, totalX402Challenges + totalX402Settlements);
@@ -771,6 +900,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       },
       stacc: {
         reqs: staccReqs,
+        ok: staccOk,
         challenges402: staccChallenges402,
         rps: staccRps,
         paidUsd: Number(staccPaidUsd.toFixed(6)),
@@ -790,7 +920,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     liveRevUsdPerHr: pricing.liveRevUsdPerHr,
     ewmaCreditsPerHr: pricing.ewmaCreditsPerHr,
     tiers: pricing.tiers,
-    recentEvents: recentEvents.slice(0, 14),
+    recentEvents: mergedEvents,
     usage: {
       totalHttpRequests,
       totalWsConnections,
@@ -835,10 +965,13 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
   lastFleetSample = {
     computedAtMs: nowMs,
+    configKey,
     totalReqs: totalHttpRequests,
     total402s: totalX402Challenges,
     totalPaid: totalX402Settlements,
     totalCacheHits,
+    staccReqs,
+    staccRps,
     maxSlot,
     liveRps,
     payload,
@@ -892,6 +1025,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       xlayer: `${edgeOrigin}/evm/xlayer`,
       hyperevm: `${edgeOrigin}/evm/hyperevm`,
       elysium: `${edgeOrigin}/evm/elysium`,
+      robinhood: `${edgeOrigin}/evm/robinhood`,
     },
     bareMetalRpcOrigin: `${bareMetalOrigin}/`,
     wsEndpoint: "wss://rpc.holosol.xyz/ws",
@@ -996,6 +1130,7 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
     ["xlayer", "X Layer", "eip155:196", "0xc4", "USDC (PayAI)"],
     ["hyperevm", "HyperEVM", "eip155:999", "0x3e7", "Multi-chain USDC/SOL/NOFLOWERS"],
     ["elysium", "Elysium", "eip155:99901", "0x1863d", "NOFLOWERS ERC-20 (holosol-native)"],
+    ["robinhood", "Robinhood Chain", "eip155:4663", "0x1237", "Multi-chain USDC/SOL/NOFLOWERS (ftl/delta-LP/aggregator.ag)"],
   ];
   for (const [slug, name, caip, hexId, rail] of evmMeta) {
     const url = `https://holosol.xyz/evm/${slug}`;
@@ -1165,7 +1300,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <span class="live-tag"><span id="fl-dot" class="dot"></span><span id="live-status">LIVE · 2s TELEMETRY</span></span>
       <b style="font-size:15px;">holosol.xyz</b>
       <span class="mut" id="tip-badge">TIP #${pmf.maxSlot.toLocaleString()}</span>
-      <span class="pill">15 RAILS · 13 CHAINS</span>
+      <span class="pill">15 RAILS · 14 CHAINS</span>
       <span class="pill" id="fac-badge" title="${escHtml(facNames)} + Native">${liveFacs}/${stats.facilitators.length} FACS LIVE</span>
     </div>
     <div class="cta-group">
@@ -1246,7 +1381,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <section class="fleet-grid" id="fleet-grid">${nodesHtml}</section>
 
   <div class="chain-bar" id="chain-bar">
-    <span class="mut" style="font-size:10.5px;font-weight:800;">13 CHAINS:</span>
+    <span class="mut" style="font-size:10.5px;font-weight:800;">14 CHAINS:</span>
     <button class="c-pill active" type="button" data-chain="solana">Solana</button>
     <button class="c-pill" type="button" data-chain="base">Base</button>
     <button class="c-pill" type="button" data-chain="ethereum">Ethereum</button>
@@ -1260,6 +1395,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     <button class="c-pill" type="button" data-chain="xlayer">X Layer</button>
     <button class="c-pill" type="button" data-chain="hyperevm">HyperEVM</button>
     <button class="c-pill" type="button" data-chain="elysium">Elysium</button>
+    <button class="c-pill" type="button" data-chain="robinhood">Robinhood 4663</button>
   </div>
 
   <section class="setup-grid" id="setup-guide">
@@ -1458,9 +1594,10 @@ Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json</pre>
         var dSlot = Math.max(0, Number(pmf.maxSlot || 0) - prev.slot);
         if (dExtPaid > 0) pushTape("ext", "paid", "+" + dExtPaid + " PAID 200", "Ext $" + Number(ext.revUsdPerHr || 0).toFixed(4) + "/hr");
         if (dExt402 > 0) pushTape("ext", "402", "+" + dExt402 + " x402 402", "$" + Number(p.liveUsdPerCredit || 0).toFixed(6) + "/cr");
-        if (dStReqs > 0) pushTape("stacc", "req", "+" + dStReqs + " FLEET", Number(st.rps || 0).toFixed(2) + " RPS");
+        if (dStReqs > 0) pushTape("stacc", "req", "+" + dStReqs + " FLEET", Number(st.rps || 0).toFixed(2) + " RPS · dogfood");
         if (dSlot > 0) pushTape("stacc", "slot", "SLOT +" + dSlot, "#" + Number(pmf.maxSlot || 0).toLocaleString());
-      } else if (Array.isArray(d.recentEvents) && d.recentEvents.length > 0 && tape.length === 0) {
+      }
+      if (Array.isArray(d.recentEvents) && d.recentEvents.length > 0 && tape.length === 0) {
         tape = d.recentEvents.slice(0, 14);
         var el0 = document.getElementById("activity-tape");
         if (el0) el0.innerHTML = tape.map(function(e){ var bCls = e.bucket === "ext" ? "" : "warn"; var bTxt = e.bucket === "ext" ? "EXT" : "STACC"; return '<div class="tape-row"><span class="mut">' + esc(e.ts) + '</span> <span class="pill ' + bCls + '">' + bTxt + '</span> <span class="pill ' + (e.kind === "402" ? "warn" : "") + '">' + esc(e.label) + '</span> <span>' + esc(e.detail) + '</span></div>'; }).join("");
@@ -1663,7 +1800,8 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/fleet-stats") {
-    const stats = await computeFleetStats(env);
+    const allowCache = url.searchParams.get("fresh") !== "1";
+    const stats = await computeFleetStats(env, allowCache);
     return new Response(JSON.stringify(stats, null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
