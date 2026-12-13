@@ -12,6 +12,8 @@ import {
   computeFeePerCall,
   computeMethodUsageMult,
   computePricingSnapshot,
+  computeStreamByteCredits,
+  computeStreamUsdPerGb,
   computeUsdPerCredit,
   updateEwmaCreditsPerHr,
 } from "./pricing";
@@ -152,6 +154,13 @@ describe("real-time dynamic break-even & usage pricing", () => {
 
     const e25k = computeFeePerCall("eth_getLogs", false, 0.00005, EMPTY_METHOD_USAGE, EMPTY_CALLER_USAGE, DEFAULT_PRICING_CONFIG, 25_000);
     expect(e25k.effectiveCredits).toBe(15);
+
+    expect(computeStreamByteCredits(0, 0)).toBe(0);
+    expect(computeStreamByteCredits(1024, 64_512)).toBe(1);
+    expect(computeStreamByteCredits(1024, 64_513)).toBe(2);
+    expect(computeStreamByteCredits(0, 1_048_576)).toBe(16);
+    expect(computeStreamUsdPerGb(0.00005)).toBeCloseTo(0.8, 4);
+    expect(computeStreamUsdPerGb(0.000005)).toBeCloseTo(0.08, 4);
   });
 });
 

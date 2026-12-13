@@ -5,6 +5,7 @@ import {
   HELIUS_EDGE_MONTHLY_USD,
   METHOD_CREDIT_WEIGHTS,
   NOFLOWERS_WEI_PER_USD,
+  buildStreamingMetering,
   computePricingSnapshot,
 } from "./pricing";
 import {
@@ -99,12 +100,12 @@ const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
     spec: "B2-4-4gb · RPC+WSS+gRPC",
   },
   {
-    name: "holosol-us-1",
-    region: "US-Chicago",
-    url: "https://us1.holosol.xyz",
-    hourlyBurnEur: 0.84,
-    mode: "standby",
-    spec: "EPYC 9254P 192GB 2x1TB NVMe",
+    name: "holosol-lt-1",
+    region: "LT-Siauliai",
+    url: "https://lt1.holosol.xyz",
+    hourlyBurnEur: 0.2652,
+    mode: "active",
+    spec: "G1-16-64gb-400nv-ded · 64GB compact-file",
   },
   {
     name: "holosol-fra-1",
@@ -354,10 +355,12 @@ interface FleetStatsPayload {
     cherryRunwayDays: number | null;
     pmfCoveragePct: number;
     conv402ToPaidPct: number;
+    activeBreakEvenRps: number;
     liveRps: number;
     maxSlot: number;
   };
   pricing: DynamicPricingSnapshot;
+  streamingMetering: ReturnType<typeof buildStreamingMetering>;
   methodFees: LiveMethodFeeRow[];
   uncappedGetMultipleAccounts: typeof UNCAPPED_GMA_DISCOVERY;
   uncappedMethods: typeof UNCAPPED_METHODS_DISCOVERY;
@@ -492,9 +495,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     cherryBurnEurPerHr += hourlyBurnEur;
     activeInfraBurnUsdPerHr += hourlyBurnUsd;
 
-    const nodeHttpRequests = asNum(m?.httpRequests);
     const nodeX402Challenges = asNum(m?.x402Challenges);
     const nodeX402Settlements = asNum(m?.x402Settlements);
+    const nodeHttpRequests = Math.max(asNum(m?.httpRequests), nodeX402Challenges + nodeX402Settlements);
     const nodeCacheHits = asNum(m?.cacheHits);
 
     totalHttpRequests += nodeHttpRequests;
@@ -654,6 +657,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   }
 
   const nodes = [...extraNodes, edgeNode, ...standbyNodes];
+  totalHttpRequests = Math.max(totalHttpRequests, totalX402Challenges + totalX402Settlements);
   const activeNodesTotal = 1 + extraNodes.length;
   const activeNodesHealthy = (edgeHealth.healthy ? 1 : 0) + activeNodesHealthyExtra;
   const cacheHitRatePct =
@@ -668,6 +672,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       : 0;
   const cherryRunwayDays =
     cherryBurnEurPerHr > 0 ? Number((cherryCreditEur / (cherryBurnEurPerHr * 24)).toFixed(1)) : null;
+  const activeBreakEvenRps = Number(
+    (liveBurnUsdPerHr / pricing.liveUsdPerCredit / (3600 * DEFAULT_PRICING_CONFIG.avgCreditsPerReq)).toFixed(2)
+  );
 
   const payload: FleetStatsPayload = {
     updatedAt: new Date(nowMs).toISOString(),
@@ -685,10 +692,12 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       cherryRunwayDays,
       pmfCoveragePct,
       conv402ToPaidPct,
+      activeBreakEvenRps,
       liveRps,
       maxSlot,
     },
     pricing,
+    streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
     methodFees,
     uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
     uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
@@ -791,11 +800,11 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       },
     },
     compactSnapshots: {
-      latestManifest: "https://us1.holosol.xyz/snapshots/latest.json",
-      downloadBase: "https://us1.holosol.xyz/snapshots/",
+      latestManifest: "https://lt1.holosol.xyz/snapshots/latest.json",
+      downloadBase: "https://lt1.holosol.xyz/snapshots/",
       network: "10 Gbps",
       billing: "pay-per-snapshot over x402 v2 (latest.json free)",
-      node: "holosol-us-1 (AMD EPYC 9254P compact-file)",
+      node: "holosol-lt-1 (G1-16-64gb-400nv-ded compact-file)",
     },
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
@@ -809,6 +818,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     },
     freeProbes: ["getHealth", "getVersion", "eth_chainId"],
     pricing,
+    streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
     methodWeights: METHOD_CREDIT_WEIGHTS,
     methodFees,
     uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
@@ -968,7 +978,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; min-width:0; }
   .kpi .lbl { font-size:10px; color:var(--mut); text-transform:uppercase; letter-spacing:0.06em; }
   .kpi .val { font-size:21px; font-weight:900; margin-top:2px; letter-spacing:-0.02em; }
-  .kpi .sub { font-size:10.5px; color:var(--mut); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .kpi .sub { font-size:10.5px; color:var(--mut); margin-top:3px; line-height:1.3; white-space:normal; overflow-wrap:anywhere; }
   .pmf-bar-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-top:8px; }
   .pmf-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; margin-bottom:6px; }
   .track { height:9px; background:#05070b; border:1px solid var(--line); border-radius:999px; overflow:hidden; }
@@ -985,10 +995,12 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   th, td { padding:5px 4px; border-bottom:1px solid #161d2b; text-align:left; }
   th { color:var(--mut); font-size:10px; text-transform:uppercase; }
   .num { text-align:right; white-space:nowrap; }
-  .fleet-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:8px; margin-top:10px; }
-  .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
-  .node-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-size:12px; }
-  .node-metrics { display:flex; flex-wrap:wrap; gap:8px; font-size:11px; color:var(--mut); }
+  .fleet-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin-top:10px; }
+  @media (max-width:960px) { .fleet-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  @media (max-width:540px) { .fleet-grid { grid-template-columns:1fr; } }
+  .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; min-width:0; }
+  .node-top { display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:6px; font-size:11.5px; }
+  .node-metrics { display:flex; flex-wrap:wrap; gap:6px 8px; font-size:10.5px; color:var(--mut); }
   .node-metrics b { color:var(--fg); }
   .pill { display:inline-block; padding:2px 6px; border:1px solid #265f4b; background:#091813; color:var(--acc); border-radius:5px; font-size:10px; font-weight:800; white-space:nowrap; }
   .pill.warn { color:var(--warn); border-color:#4d3f1a; background:#191407; }
@@ -997,12 +1009,15 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .warn-t { color:var(--warn); }
   .mut { color:var(--mut); }
   .uncap-bar { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
-  .u-chip { background:#08121b; border:1px solid #1b3648; color:#bceeff; border-radius:5px; padding:3px 7px; font-size:10.5px; font-weight:700; }
+  .u-chip { background:#08121b; border:1px solid #1b3648; color:#bceeff; border-radius:5px; padding:4px 8px; font:700 10.5px inherit; cursor:pointer; transition:border-color .1s, background .1s; }
+  .u-chip:hover { border-color:var(--acc); background:#0c1e24; color:var(--acc); }
+  .u-chip.flashed { border-color:var(--acc); background:#0a2219; color:var(--acc); }
   .footer-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:12px; padding-top:10px; border-top:1px solid var(--line); font-size:11px; }
-  .setup-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:8px; margin-top:10px; }
+  .setup-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-top:10px; }
+  @media (max-width:860px) { .setup-grid { grid-template-columns:1fr; } }
   .setup-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 11px; display:flex; flex-direction:column; gap:6px; min-width:0; }
-  .setup-top { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; font-weight:800; color:var(--acc); text-transform:uppercase; letter-spacing:0.04em; }
-  .setup-code { margin:0; background:#070a10; border:1px solid #161d2b; border-radius:6px; padding:7px 8px; font-size:11px; color:#d8e6ff; overflow-x:auto; white-space:pre; line-height:1.4; }
+  .setup-top { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; font-weight:800; color:var(--acc); text-transform:uppercase; letter-spacing:0.04em; white-space:nowrap; }
+  .setup-code { margin:0; background:#070a10; border:1px solid #161d2b; border-radius:6px; padding:7px 8px; font-size:10.5px; color:#d8e6ff; white-space:pre-wrap; word-break:break-all; overflow-wrap:anywhere; line-height:1.4; }
   .copy-mini { background:#091a14; color:var(--acc); border:1px solid #265f4b; border-radius:5px; padding:3px 8px; font:700 10.5px inherit; cursor:pointer; }
   .copy-mini:hover { border-color:var(--acc); }
   .disc-links { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
@@ -1034,33 +1049,33 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     <div class="kpi">
       <div class="lbl">Live Burn / Hr</div>
       <div class="val warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}</div>
-      <div class="sub" id="k-burn-sub">Cherry €${pmf.cherryBurnEurPerHr.toFixed(2)}/hr${pmf.cherryRunwayDays ? " · " + pmf.cherryRunwayDays + "d" : ""}</div>
+      <div class="sub" id="k-burn-sub">Cherry €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr${pmf.cherryRunwayDays ? " · " + pmf.cherryRunwayDays + "d" : ""}</div>
     </div>
     <div class="kpi">
       <div class="lbl">Total Reqs</div>
       <div class="val" id="k-reqs">${u.totalHttpRequests.toLocaleString()}</div>
-      <div class="sub" id="k-rps">${pmf.liveRps.toFixed(2)} live RPS · ${u.cacheHitRatePct.toFixed(1)}% cache</div>
+      <div class="sub" id="k-rps">${pmf.liveRps.toFixed(2)} RPS · ${u.cacheHitRatePct.toFixed(1)}% cache</div>
     </div>
     <div class="kpi">
       <div class="lbl">402 Challenges</div>
       <div class="val warn-t" id="k-402">${u.totalX402Challenges.toLocaleString()}</div>
-      <div class="sub" id="k-conv">Paid ${u.totalX402Settlements.toLocaleString()} (${pmf.conv402ToPaidPct.toFixed(1)}% conv)</div>
+      <div class="sub" id="k-conv">Paid ${u.totalX402Settlements.toLocaleString()} (${pmf.conv402ToPaidPct.toFixed(1)}%)</div>
     </div>
     <div class="kpi">
       <div class="lbl">Dynamic $/1k</div>
       <div class="val hi" id="k-1k">$${p.effectiveCostPer1k.toFixed(2)}</div>
-      <div class="sub" id="k-cr">$${p.liveUsdPerCredit.toFixed(6)}/cr · ${p.vsHeliusLowUtilMultiplier.toFixed(0)}x vs Helius</div>
+      <div class="sub" id="k-cr">$${p.liveUsdPerCredit.toFixed(5)}/cr · ${p.vsHeliusLowUtilMultiplier.toFixed(0)}x vs Helius</div>
     </div>
     <div class="kpi">
       <div class="lbl">PMF Coverage</div>
       <div class="val hi" id="k-pmf">${pmf.pmfCoveragePct.toFixed(1)}%</div>
-      <div class="sub" id="k-be">Break-even ${p.tiers[0].breakEvenRps.toFixed(2)} RPS</div>
+      <div class="sub" id="k-be">Active BE ${pmf.activeBreakEvenRps.toFixed(2)} RPS</div>
     </div>
   </section>
 
   <section class="pmf-bar-card">
     <div class="pmf-head">
-      <span><b>PMF COVERAGE</b> (Live Paid Rev / Active Burn)</span>
+      <span><b>PMF COVERAGE</b> (Cherry €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Helius Edge · Break-even <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
       <span id="pmf-detail" class="hi">$${pmf.liveRevUsdPerHr.toFixed(4)} / $${pmf.liveBurnUsdPerHr.toFixed(3)} per hr (${pmf.pmfCoveragePct.toFixed(1)}%)</span>
     </div>
     <div class="track"><div id="pmf-fill" class="fill" style="width:${Math.max(pmf.pmfCoveragePct, 1)}%"></div></div>
@@ -1076,13 +1091,13 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <span id="tape-meta" class="hi">2s poll</span>
       </div>
       <div class="tape" id="activity-tape">${initialEventsHtml || '<div class="tape-row"><span class="mut">live</span><span class="pill">READY</span><span>Streaming fleet deltas</span></div>'}</div>
-      <div class="uncap-bar">
-        <span class="u-chip">gMA 10k</span>
-        <span class="u-chip">gSS 10k</span>
-        <span class="u-chip">gSFA 10k</span>
-        <span class="u-chip">getBlocks 5M</span>
-        <span class="u-chip">eth_getLogs 500k</span>
-        <span class="u-chip">Batch 500</span>
+      <div class="uncap-bar" title="Click any chip to fire a live 402 quote probe">
+        <button class="u-chip" type="button" data-probe="gma">gMA 10k</button>
+        <button class="u-chip" type="button" data-probe="gss">gSS 10k</button>
+        <button class="u-chip" type="button" data-probe="gsfa">gSFA 10k</button>
+        <button class="u-chip" type="button" data-probe="blocks">getBlocks 5M</button>
+        <button class="u-chip" type="button" data-probe="logs">eth_getLogs 500k</button>
+        <button class="u-chip" type="button" data-probe="batch">Batch 500</button>
       </div>
     </div>
 
@@ -1121,12 +1136,12 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     </div>
     <div class="setup-card">
       <div class="setup-top">
-        <span>3. SDK / WSS / gRPC / MCP / Snapshots</span>
-        <button class="copy-mini" type="button" data-copy="import { createX402Fetch } from '@holosol/x402-solana'; // RPC: https://rpc.holosol.xyz | WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz | MCP: https://holosol.xyz/mcp | Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json">Copy</button>
+        <span>3. SDK · WSS · gRPC · MCP</span>
+        <button class="copy-mini" type="button" data-copy="import { createX402Fetch } from '@holosol/x402-solana'; // RPC: https://rpc.holosol.xyz | WSS: wss://rpc.holosol.xyz/ws | gRPC: https://grpc.holosol.xyz | MCP: https://holosol.xyz/mcp | Snapshots (10G x402): https://lt1.holosol.xyz/snapshots/latest.json">Copy</button>
       </div>
-      <pre class="setup-code">createX402Fetch("https://rpc.holosol.xyz") | wss://rpc.holosol.xyz/ws
-gRPC: https://grpc.holosol.xyz | MCP: POST https://holosol.xyz/mcp
-Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json</pre>
+      <pre class="setup-code">createX402Fetch("https://rpc.holosol.xyz")
+WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz
+MCP: https://holosol.xyz/mcp · Snapshots: https://lt1.holosol.xyz/snapshots/latest.json</pre>
     </div>
   </section>
 
@@ -1137,8 +1152,7 @@ Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json</pre>
       <a class="d-link" href="/.well-known/mcp.json">mcp</a>
       <a class="d-link" href="/llms.txt">llms.txt</a>
       <a class="d-link" href="/openapi.json">openapi</a>
-      <span class="pill">WSS wss://rpc.holosol.xyz :8900</span>
-      <span class="pill">gRPC grpc.holosol.xyz:443 :10000</span>
+      <span class="pill">WSS :8900 · gRPC :443/:10000 ($${stats.streamingMetering.liveUsdPerGb.toFixed(2)}/GB &rarr; $0.08/GB · 1cr/64KiB)</span>
     </div>
     <span class="mut">SOL/USDC <code>${env.TREASURY_SOL.slice(0, 6)}..${env.TREASURY_SOL.slice(-4)}</code> · NF <code>${payToEvm.slice(0, 6)}..${payToEvm.slice(-4)}</code> · Free: getHealth/getVersion/eth_chainId</span>
   </footer>
@@ -1182,35 +1196,87 @@ Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json</pre>
     });
   }
 
-  var fireBtn = document.getElementById("fire-500-btn");
-  if (fireBtn) {
-    fireBtn.addEventListener("click", async function(){
-      fireBtn.textContent = "Quoting...";
-      try {
-        var keys = [];
-        for (var i = 0; i < 500; i++) keys.push("11111111111111111111111111111111");
-        var t0 = performance.now();
-        var r = await fetch("/rpc", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getMultipleAccounts", params: [keys] })
-        });
-        var ms = Math.round(performance.now() - t0);
-        var j = await r.json();
-        var d = j && j.error && j.error.data ? j.error.data : {};
-        pushTape("402", "402 500-KEY", d.creditsRequired + " cr · $" + Number(d.feePerCallUsd || 0).toFixed(5) + " · " + Number(d.methodUsageMult || 1).toFixed(2) + "x · " + ms + "ms");
-      } catch (e) {
-        pushTape("bad", "PROBE ERR", "network error");
-      } finally {
-        fireBtn.textContent = "Fire 500-Key 402";
+  var probeInFlight = false;
+  async function runLiveProbe(kind, triggerBtn, resetLabel){
+    if (probeInFlight) return;
+    probeInFlight = true;
+    if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = "Quoting..."; }
+    try {
+      var endpoint = "/rpc";
+      var label = "402 500-KEY";
+      var bodyObj;
+      if (kind === "gma") {
+        var keys = []; for (var i = 0; i < 500; i++) keys.push("11111111111111111111111111111111");
+        bodyObj = { jsonrpc: "2.0", id: 1, method: "getMultipleAccounts", params: [keys] };
+      } else if (kind === "gss") {
+        var sigs = []; for (var j = 0; j < 1000; j++) sigs.push("5".repeat(64));
+        label = "402 gSS 1k";
+        bodyObj = { jsonrpc: "2.0", id: 2, method: "getSignatureStatuses", params: [sigs] };
+      } else if (kind === "gsfa") {
+        label = "402 gSFA 3.5k";
+        bodyObj = { jsonrpc: "2.0", id: 3, method: "getSignaturesForAddress", params: ["11111111111111111111111111111111", { limit: 3500 }] };
+      } else if (kind === "blocks") {
+        label = "402 BLOCKS 1.2M";
+        bodyObj = { jsonrpc: "2.0", id: 4, method: "getBlocks", params: [100, 1200099] };
+      } else if (kind === "logs") {
+        endpoint = "/evm/base";
+        label = "402 LOGS 25k";
+        bodyObj = { jsonrpc: "2.0", id: 5, method: "eth_getLogs", params: [{ fromBlock: "0x1000000", toBlock: "0x10061a7" }] };
+      } else {
+        label = "402 BATCH 10";
+        bodyObj = []; for (var b = 0; b < 10; b++) bodyObj.push({ jsonrpc: "2.0", id: b + 1, method: "getSlot", params: [] });
       }
-    });
+      var t0 = performance.now();
+      var r = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(bodyObj)
+      });
+      var ms = Math.round(performance.now() - t0);
+      var j = await r.json();
+      var d = j && j.error && j.error.data ? j.error.data : {};
+      var summary = "402 · " + d.creditsRequired + " cr · $" + Number(d.feePerCallUsd || 0).toFixed(5) + " · " + ms + "ms";
+      pushTape("402", label, summary + " · " + Number(d.methodUsageMult || 1).toFixed(2) + "x");
+      if (triggerBtn) {
+        triggerBtn.textContent = summary;
+        triggerBtn.classList.add("flashed");
+        setTimeout(function(){
+          triggerBtn.textContent = resetLabel;
+          triggerBtn.classList.remove("flashed");
+          triggerBtn.disabled = false;
+          probeInFlight = false;
+        }, 2500);
+        return;
+      }
+    } catch (e) {
+      pushTape("bad", "PROBE ERR", "network error");
+    }
+    if (triggerBtn) { triggerBtn.textContent = resetLabel; triggerBtn.disabled = false; }
+    probeInFlight = false;
   }
 
+  var fireBtn = document.getElementById("fire-500-btn");
+  if (fireBtn) {
+    fireBtn.addEventListener("click", function(){ runLiveProbe("gma", fireBtn, "Fire 500-Key 402"); });
+  }
+  document.addEventListener("click", function(ev){
+    var chip = ev.target && ev.target.closest ? ev.target.closest(".u-chip[data-probe]") : null;
+    if (!chip) return;
+    var orig = chip.getAttribute("data-orig") || chip.textContent;
+    chip.setAttribute("data-orig", orig);
+    runLiveProbe(chip.getAttribute("data-probe"), chip, orig);
+  });
+
   var prev = null;
-  async function poll(){
+  var stopped = false;
+  var activeAc = null;
+  var pollTimer = null;
+
+  async function pollLoop(){
+    if (stopped) return;
+    activeAc = new AbortController();
     try {
-      var res = await fetch("/api/fleet-stats", { cache: "no-store" });
+      var res = await fetch("/api/fleet-stats", { cache: "no-store", signal: activeAc.signal });
       if (!res.ok) return;
       var d = await res.json();
       var p = d.pricing || {}, u = d.usage || {}, pmf = d.pmf || {}, f = d.financials || {};
@@ -1245,15 +1311,16 @@ Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json</pre>
       setTxt("k-rev", "$" + Number(pmf.liveRevUsdPerHr || 0).toFixed(4));
       setTxt("k-rev-sub", "Settled $" + Number(f.settledRevenueUsd || 0).toFixed(4));
       setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3));
-      setTxt("k-burn-sub", "Cherry €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(2) + "/hr" + (pmf.cherryRunwayDays ? " · " + pmf.cherryRunwayDays + "d" : ""));
+      setTxt("k-burn-sub", "Cherry €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/hr" + (pmf.cherryRunwayDays ? " · " + pmf.cherryRunwayDays + "d" : ""));
       setTxt("k-reqs", Number(u.totalHttpRequests || 0).toLocaleString());
-      setTxt("k-rps", clientRps.toFixed(2) + " live RPS · " + Number(u.cacheHitRatePct || 0).toFixed(1) + "% cache");
+      setTxt("k-rps", clientRps.toFixed(2) + " RPS · " + Number(u.cacheHitRatePct || 0).toFixed(1) + "% cache");
       setTxt("k-402", Number(u.totalX402Challenges || 0).toLocaleString());
-      setTxt("k-conv", "Paid " + Number(u.totalX402Settlements || 0).toLocaleString() + " (" + Number(pmf.conv402ToPaidPct || 0).toFixed(1) + "% conv)");
+      setTxt("k-conv", "Paid " + Number(u.totalX402Settlements || 0).toLocaleString() + " (" + Number(pmf.conv402ToPaidPct || 0).toFixed(1) + "%)");
       setTxt("k-1k", "$" + Number(p.effectiveCostPer1k || 0).toFixed(2));
-      setTxt("k-cr", "$" + Number(p.liveUsdPerCredit || 0).toFixed(6) + "/cr · " + Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x vs Helius");
+      setTxt("k-cr", "$" + Number(p.liveUsdPerCredit || 0).toFixed(5) + "/cr · " + Number(p.vsHeliusLowUtilMultiplier || 0).toFixed(0) + "x vs Helius");
       setTxt("k-pmf", Number(pmf.pmfCoveragePct || 0).toFixed(1) + "%");
-      if (Array.isArray(p.tiers) && p.tiers[0]) setTxt("k-be", "Break-even " + Number(p.tiers[0].breakEvenRps || 0).toFixed(2) + " RPS");
+      setTxt("k-be", "Active BE " + Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
+      setTxt("pmf-be-rps", Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
       setTxt("pmf-detail", "$" + Number(pmf.liveRevUsdPerHr || 0).toFixed(4) + " / $" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + " per hr (" + Number(pmf.pmfCoveragePct || 0).toFixed(1) + "%)");
       var fill = document.getElementById("pmf-fill");
       if (fill) fill.style.width = Math.max(Number(pmf.pmfCoveragePct || 0), 1) + "%";
@@ -1270,14 +1337,24 @@ Snapshots (10G x402): https://us1.holosol.xyz/snapshots/latest.json</pre>
       if (fg && Array.isArray(d.nodes)) {
         fg.innerHTML = d.nodes.map(function(n){
           var cls = n.status === "LIVE" ? "" : (n.status === "DEGRADED" ? "bad" : "warn");
-          var rw = n.runwayDays != null ? " · " + n.runwayDays + "d runway" : "";
+          var rw = n.runwayDays != null ? " · " + n.runwayDays + "d" : "";
           return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'n/a') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : '0ms') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span><span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
         }).join("");
       }
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+      activeAc = null;
+      if (!stopped) pollTimer = setTimeout(pollLoop, 2000);
+    }
   }
 
-  setInterval(poll, 2000);
+  window.addEventListener("pagehide", function(){
+    stopped = true;
+    if (pollTimer) clearTimeout(pollTimer);
+    if (activeAc) activeAc.abort();
+  });
+
+  pollTimer = setTimeout(pollLoop, 2000);
 })();
 </script>
 </body>
@@ -1399,6 +1476,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
           x402Version: 2,
           updatedAt: new Date().toISOString(),
           pricing,
+          streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
           methodFees,
           uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
           uncappedMethods: UNCAPPED_METHODS_DISCOVERY,

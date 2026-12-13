@@ -121,7 +121,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Solana Mainnet JSON-RPC (POST): https://holosol.xyz/rpc (and POST https://holosol.xyz/, https://rpc.holosol.xyz/)
 - Solana Live WebSockets (WSS): wss://rpc.holosol.xyz/ws (bare-IP port :8900)
 - Live Yellowstone / LaserStream gRPC (HTTP/2): https://grpc.holosol.xyz:443 (bare-IP port :10000, geyser.Geyser/*)
-- 10 Gbps Compact Snapshots (x402): https://us1.holosol.xyz/snapshots/latest.json (pay-per-snapshot over x402 v2)
+- 10 Gbps Compact Snapshots (x402): https://lt1.holosol.xyz/snapshots/latest.json (pay-per-snapshot over x402 v2)
 - EVM JSON-RPC (POST): https://holosol.xyz/evm/{base|ethereum|arbitrum|hyperevm|elysium}
 - Free Probes (0 cr, HTTP 200): getHealth, getVersion, eth_chainId
 

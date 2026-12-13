@@ -35,6 +35,41 @@ export const UPSTREAM_GET_BLOCKS_WINDOW = 500_000;
 export const MAX_ETH_GET_LOGS_SPAN = 500_000;
 export const UPSTREAM_ETH_GET_LOGS_CHUNK = 5_000;
 export const MAX_JSONRPC_BATCH_SIZE = 500;
+export const STREAM_BYTES_PER_CREDIT = 65_536; // 1 cr / 64 KiB = 16 cr/MB
+
+/**
+ * Ingress + egress byte metering for gRPC / LaserStream / WSS streams:
+ * `ceil((ingressBytes + egressBytes) / 65536)` credits (`1 cr / 64 KiB` = `16 cr/MB`).
+ */
+export function computeStreamByteCredits(ingressBytes: number, egressBytes: number): number {
+  const total =
+    Math.max(0, Math.trunc(Number.isFinite(ingressBytes) ? ingressBytes : 0)) +
+    Math.max(0, Math.trunc(Number.isFinite(egressBytes) ? egressBytes : 0));
+  if (total === 0) return 0;
+  return Math.ceil(total / STREAM_BYTES_PER_CREDIT);
+}
+
+/**
+ * Live USD per GB (16,000 cr/GB): `$0.80/GB` at cold-start `$0.00005/cr`,
+ * scaling smoothly down to `$0.08/GB` floor at `$0.000005/cr`.
+ */
+export function computeStreamUsdPerGb(liveUsdPerCredit: number): number {
+  return Number((16_000 * liveUsdPerCredit).toFixed(4));
+}
+
+export function buildStreamingMetering(liveUsdPerCredit: number) {
+  return {
+    formula: "ceil((ingressBytes + egressBytes) / 65536)",
+    bytesPerCredit: STREAM_BYTES_PER_CREDIT,
+    creditsPer64KiB: 1,
+    creditsPerMb: 16,
+    liveUsdPerGb: computeStreamUsdPerGb(liveUsdPerCredit),
+    floorUsdPerGb: computeStreamUsdPerGb(DEFAULT_FLOOR_USD_PER_CREDIT),
+    ceilingUsdPerGb: computeStreamUsdPerGb(DEFAULT_CEILING_USD_PER_CREDIT),
+    heliusLaserStreamUpstreamRef: "2 cr / 0.1 MB (20 cr/MB) uncompressed or $0.08/GB ($400/5TB)",
+    cherryFreeEgress: "100 TB/mo included",
+  };
+}
 
 /**
  * Proportional credit weight for uncapped `getMultipleAccounts` (up to 10,000 keys):

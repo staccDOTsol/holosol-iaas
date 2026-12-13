@@ -35,6 +35,23 @@ pub const UPSTREAM_GET_BLOCKS_WINDOW: u64 = 500_000;
 pub const MAX_ETH_GET_LOGS_SPAN: u64 = 500_000;
 pub const UPSTREAM_ETH_GET_LOGS_CHUNK: u64 = 5_000;
 pub const MAX_JSONRPC_BATCH_SIZE: usize = 500;
+pub const STREAM_BYTES_PER_CREDIT: u64 = 65_536; // 1 cr / 64 KiB = 16 cr/MB
+
+/// Ingress + egress byte metering for gRPC / LaserStream / WSS streams:
+/// `ceil((ingressBytes + egressBytes) / 65536)` credits (`1 cr / 64 KiB` = `16 cr/MB`).
+pub fn compute_stream_byte_credits(ingress_bytes: u64, egress_bytes: u64) -> u64 {
+    let total = ingress_bytes.saturating_add(egress_bytes);
+    if total == 0 {
+        return 0;
+    }
+    total.div_ceil(STREAM_BYTES_PER_CREDIT)
+}
+
+/// Live USD per GB (16,000 credits/GB at 16 cr/MB): `$0.80/GB` at cold-start `$0.00005/cr`,
+/// scaling smoothly down to `$0.08/GB` at floor `$0.000005/cr`.
+pub fn compute_stream_usd_per_gb(live_usd_per_credit: f64) -> f64 {
+    16_000.0 * live_usd_per_credit
+}
 
 /// Proportional credit weight for uncapped `getMultipleAccounts` (up to 10,000 keys):
 /// `baseRead(1) + ceil(max(1, keyCount) / 10)`.
@@ -720,5 +737,15 @@ mod tests {
         let e5k = compute_fee_per_call_with_units("eth_getLogs", false, Some(5_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
         let e25k = compute_fee_per_call_with_units("eth_getLogs", false, Some(25_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
         assert_eq!((e5k.effective_credits, e25k.effective_credits), (3, 15));
+    }
+
+    #[test]
+    fn stream_ingress_egress_byte_metering_scales_from_080_to_008_per_gb() {
+        assert_eq!(compute_stream_byte_credits(0, 0), 0);
+        assert_eq!(compute_stream_byte_credits(1024, 64_512), 1);
+        assert_eq!(compute_stream_byte_credits(1024, 64_513), 2);
+        assert_eq!(compute_stream_byte_credits(0, 1_048_576), 16);
+        assert!((compute_stream_usd_per_gb(DEFAULT_CEILING_USD_PER_CREDIT) - 0.80).abs() < 1e-9);
+        assert!((compute_stream_usd_per_gb(DEFAULT_FLOOR_USD_PER_CREDIT) - 0.08).abs() < 1e-9);
     }
 }
