@@ -577,6 +577,7 @@ export interface SessionLedgerEntry {
   payer: string;
   credits: number;
   createdAtMs: number;
+  updatedAtMs?: number;
   rail?: string;
   usdDeposited?: number;
 }
@@ -1412,6 +1413,15 @@ export function redactSecrets(input: string, secretUrl?: string): string {
   return out;
 }
 
+function getColoEdgeCache(): Cache | null {
+  try {
+    const c = (globalThis as unknown as { caches?: { default?: Cache } }).caches?.default;
+    return c && typeof c.match === "function" && typeof c.put === "function" ? c : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function loadSessionByToken(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -1419,47 +1429,90 @@ export async function loadSessionByToken(
 ): Promise<SessionLedgerEntry | null> {
   const clean = token.trim();
   if (!clean) return null;
+  const candidates: SessionLedgerEntry[] = [];
   const mem = runtime.sessions.get(clean);
-  if (mem) return mem;
-  if (!env.HOLOSOL_TELEMETRY_KV || !clean.startsWith("hs_")) return null;
-  try {
-    const raw = await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + clean);
+  if (mem) candidates.push(mem);
+
+  const parseEntry = (raw: string | null): SessionLedgerEntry | null => {
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SessionLedgerEntry>;
-    if (!parsed || typeof parsed.token !== "string" || typeof parsed.credits !== "number") {
+    try {
+      const parsed = JSON.parse(raw) as Partial<SessionLedgerEntry>;
+      if (!parsed || typeof parsed.token !== "string" || typeof parsed.credits !== "number") return null;
+      return {
+        token: parsed.token,
+        payer: typeof parsed.payer === "string" ? parsed.payer : "solana-payer",
+        credits: Math.max(0, Math.floor(parsed.credits)),
+        createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now(),
+        updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : (parsed.createdAtMs ?? 0),
+        ...(parsed.rail ? { rail: parsed.rail } : {}),
+        ...(typeof parsed.usdDeposited === "number" ? { usdDeposited: parsed.usdDeposited } : {}),
+      };
+    } catch {
       return null;
     }
-    const entry: SessionLedgerEntry = {
-      token: parsed.token,
-      payer: typeof parsed.payer === "string" ? parsed.payer : "solana-payer",
-      credits: Math.max(0, Math.floor(parsed.credits)),
-      createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now(),
-      ...(parsed.rail ? { rail: parsed.rail } : {}),
-      ...(typeof parsed.usdDeposited === "number" ? { usdDeposited: parsed.usdDeposited } : {}),
-    };
-    if (runtime.sessions.size >= 2000) {
-      const oldest = runtime.sessions.keys().next().value;
-      if (oldest) runtime.sessions.delete(oldest);
+  };
+
+  if (clean.startsWith("hs_")) {
+    const edgeCache = getColoEdgeCache();
+    if (edgeCache) {
+      try {
+        const hit = await edgeCache.match(new Request(`https://holosol.xyz/__edge_sess/${encodeURIComponent(clean)}`));
+        if (hit) {
+          const parsed = parseEntry(await hit.text());
+          if (parsed) candidates.push(parsed);
+        }
+      } catch {
+        // ignore edge cache read error
+      }
     }
-    runtime.sessions.set(entry.token, entry);
-    return entry;
-  } catch {
-    return null;
+    if (env.HOLOSOL_TELEMETRY_KV && candidates.length === 0) {
+      try {
+        const raw = await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + clean);
+        const parsed = parseEntry(raw);
+        if (parsed) candidates.push(parsed);
+      } catch {
+        // ignore KV read error
+      }
+    }
   }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => (b.updatedAtMs ?? b.createdAtMs) - (a.updatedAtMs ?? a.createdAtMs));
+  const best = candidates[0];
+  if (runtime.sessions.size >= 2000 && !runtime.sessions.has(best.token)) {
+    const oldest = runtime.sessions.keys().next().value;
+    if (oldest) runtime.sessions.delete(oldest);
+  }
+  runtime.sessions.set(best.token, best);
+  return best;
 }
 
 export async function saveSessionToKv(
   env: GatewayEnv,
   session: SessionLedgerEntry
 ): Promise<void> {
-  if (!env.HOLOSOL_TELEMETRY_KV) return;
-  try {
-    await env.HOLOSOL_TELEMETRY_KV.put(SESSION_KV_PREFIX + session.token, JSON.stringify(session), {
-      expirationTtl: SESSION_KV_TTL_SECS,
-    });
-  } catch {
-    // Best-effort KV persistence
+  session.updatedAtMs = Date.now();
+  const body = JSON.stringify(session);
+  const ops: Promise<unknown>[] = [];
+  const edgeCache = getColoEdgeCache();
+  if (edgeCache) {
+    ops.push(
+      edgeCache
+        .put(
+          new Request(`https://holosol.xyz/__edge_sess/${encodeURIComponent(session.token)}`),
+          new Response(body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } })
+        )
+        .catch(() => {})
+    );
   }
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    ops.push(
+      env.HOLOSOL_TELEMETRY_KV
+        .put(SESSION_KV_PREFIX + session.token, body, { expirationTtl: SESSION_KV_TTL_SECS })
+        .catch(() => {})
+    );
+  }
+  if (ops.length > 0) await Promise.all(ops);
 }
 
 export function buildSessionUrls(token: string, origin = "https://holosol.xyz") {
@@ -4342,16 +4395,31 @@ export async function handleRpcPost(
       const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
       const trialMemKey = classification.callerHash;
       const trialKvKey = `${TRIAL_KV_PREFIX}${trialMemKey}:${windowId}`;
+      const trialCacheReq = new Request(`https://holosol.xyz/__edge_trial/${trialMemKey}/${windowId}`);
+      const edgeCache = getColoEdgeCache();
+
       let usedCount = 0;
       const memRec = runtime.trialUsage.get(trialMemKey);
       if (memRec && memRec.windowId === windowId) {
-        usedCount = memRec.count;
-      } else if (env.HOLOSOL_TELEMETRY_KV) {
+        usedCount = Math.max(usedCount, memRec.count);
+      }
+      if (edgeCache) {
+        try {
+          const hit = await edgeCache.match(trialCacheReq);
+          if (hit) {
+            const parsedCnt = Number.parseInt(await hit.text(), 10);
+            if (Number.isFinite(parsedCnt) && parsedCnt > usedCount) usedCount = parsedCnt;
+          }
+        } catch {
+          // ignore edge cache read error
+        }
+      }
+      if (usedCount === 0 && env.HOLOSOL_TELEMETRY_KV) {
         try {
           const kvRaw = await env.HOLOSOL_TELEMETRY_KV.get(trialKvKey);
           if (kvRaw) {
             const parsedCnt = Number.parseInt(kvRaw, 10);
-            if (Number.isFinite(parsedCnt) && parsedCnt > 0) usedCount = parsedCnt;
+            if (Number.isFinite(parsedCnt) && parsedCnt > usedCount) usedCount = parsedCnt;
           }
         } catch {
           // fall back to in-memory counter
@@ -4364,6 +4432,17 @@ export async function handleRpcPost(
           if (oldest) runtime.trialUsage.delete(oldest);
         }
         runtime.trialUsage.set(trialMemKey, { windowId, count: nextCount });
+        // Strongly consistent per-colo write via CF edge cache (awaited before response!) + KV backup
+        if (edgeCache) {
+          await edgeCache
+            .put(
+              trialCacheReq,
+              new Response(String(nextCount), {
+                headers: { "content-type": "text/plain", "cache-control": `public, max-age=${TRIAL_KV_TTL_SECS}` },
+              })
+            )
+            .catch(() => {});
+        }
         if (env.HOLOSOL_TELEMETRY_KV) {
           const putP = env.HOLOSOL_TELEMETRY_KV
             .put(trialKvKey, String(nextCount), { expirationTtl: TRIAL_KV_TTL_SECS })
