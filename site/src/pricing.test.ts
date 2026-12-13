@@ -36,6 +36,13 @@ import {
   handleRpcPost,
   redactSecrets,
 } from "./x402";
+import {
+  buildMultiChainAccepts,
+  createFacilitatorPool,
+  pickHealthyFacilitators,
+  usdcMicroToChainAmount,
+  verifyWithFacilitatorPool,
+} from "./facilitators";
 import worker from "./index";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -481,6 +488,149 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
       expect(resp2.headers.get("x-holosol-cache")).toBe("HIT");
       expect(resp2.headers.get("x-holosol-credits-charged")).toBe("1");
       expect(upstreamCalls).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery", () => {
+  test("12 mainnet accepts include 18-dec BNB USDC, 6-dec EVM USDC, chain affinity, zero dEaD, and Bazaar metadata", async () => {
+    expect(usdcMicroToChainAmount(2550, 6)).toBe("2550");
+    expect(usdcMicroToChainAmount(2550, 18)).toBe("2550000000000000");
+
+    const rt = createEdgeRuntime();
+    const rSol = await handleRpcPost(
+      new Request("https://holosol.xyz/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+      }),
+      TEST_ENV,
+      rt
+    );
+    expect(rSol.status).toBe(402);
+    const prSol = decodeHeaderJson<{
+      accepts: Array<{ scheme: string; network: string; asset: string; payTo: string; amount: string; extra?: { decimals?: number } }>;
+      extensions: { bazaar: { discoverable: boolean; outputSchema: Record<string, unknown> } };
+    }>(rSol.headers.get(HEADER_PAYMENT_REQUIRED)!);
+
+    expect(prSol.accepts.length).toBe(15);
+    expect(prSol.accepts.some((a) => a.network === "eip155:1")).toBe(true);
+    expect(prSol.accepts.some((a) => a.network === "eip155:10")).toBe(true);
+    expect(prSol.accepts.some((a) => a.network === "eip155:143")).toBe(true);
+    expect(prSol.accepts.some((a) => a.payTo.toLowerCase().includes("dead"))).toBe(false);
+    const bnb = prSol.accepts.find((a) => a.network === "eip155:56")!;
+    expect(bnb.extra?.decimals).toBe(18);
+    expect(bnb.amount).toBe("100000000000000"); // 100 micro-USDC * 1e12
+    const base = prSol.accepts.find((a) => a.network === "eip155:8453" && a.scheme === "exact")!;
+    expect(base.extra?.decimals).toBe(6);
+    expect(base.amount).toBe("100");
+    expect(prSol.extensions.bazaar.discoverable).toBe(true);
+    expect(prSol.extensions.bazaar.outputSchema).toBeTruthy();
+
+    // Chain affinity: /evm/base puts Base (eip155:8453) first!
+    const rBase = await handleRpcPost(
+      new Request("https://holosol.xyz/evm/base", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+      }),
+      TEST_ENV,
+      rt,
+      undefined,
+      { url: "https://mainnet.base.org", planeLabel: "evm-base" }
+    );
+    const prBase = decodeHeaderJson<{ accepts: Array<{ network: string }> }>(
+      rBase.headers.get(HEADER_PAYMENT_REQUIRED)!
+    );
+    expect(prBase.accepts[0].network).toBe("eip155:8453");
+  });
+
+  test("facilitator pool rotates, fails over on 429/5xx with cooldown, and runs verify -> RPC -> settle -> 200", async () => {
+    const pool = createFacilitatorPool({
+      FACILITATOR_URLS: "https://fac-a.test,https://fac-b.test",
+    });
+    const firstOrder = pickHealthyFacilitators(pool, "eip155:8453", "exact").map((n) => n.url);
+    const secondOrder = pickHealthyFacilitators(pool, "eip155:8453", "exact").map((n) => n.url);
+    expect(firstOrder[0]).not.toBe(secondOrder[0]);
+
+    const origFetch = globalThis.fetch;
+    const calls: string[] = [];
+    globalThis.fetch = (async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith("https://fac-a.test/verify")) {
+        return new Response("rate limited", { status: 429 });
+      }
+      if (u.startsWith("https://fac-b.test/verify")) {
+        return new Response(JSON.stringify({ isValid: true, payer: "0xBasePayer" }), { status: 200 });
+      }
+      if (u.startsWith("https://fac-b.test/settle")) {
+        return new Response(
+          JSON.stringify({ success: true, transaction: "0xsettledtx", network: "eip155:8453", payer: "0xBasePayer" }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480870000 }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const envFac: GatewayEnv = {
+        ...TEST_ENV,
+        FACILITATOR_URLS: "https://fac-a.test,https://fac-b.test",
+        HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret",
+      };
+      const rt = createEdgeRuntime(Date.now(), envFac);
+      const baseAccept = buildMultiChainAccepts({
+        pool: rt.facilitators,
+        treasurySol: envFac.TREASURY_SOL,
+        treasuryEvm: "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
+        noflowersCa: envFac.NOFLOWERS_CA,
+        elysiumRpc: envFac.ELYSIUM_RPC,
+        escrowProgram: "HoLoEscrow111111111111111111111111111111111",
+        usdcMicroAmount: 100,
+        solLamportsAmount: 700,
+        noflowersWeiAmount: "10000000000000000",
+        credits: 2,
+        usdPerCredit: 0.00005,
+        methodUsageMult: 1,
+        callerTierMult: 1,
+        feePerCallUsd: 0.0001,
+      }).find((a) => a.network === "eip155:8453" && a.scheme === "exact")!;
+
+      const payPayload = {
+        x402Version: 2,
+        accepted: baseAccept,
+        payload: { authorization: { from: "0xBasePayer" }, signature: "0xsig" },
+      };
+
+      const resp = await handleRpcPost(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [HEADER_PAYMENT_SIGNATURE]: encodeHeaderJson(payPayload),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envFac,
+        rt
+      );
+
+      expect(resp.status).toBe(200);
+      const pr = decodeHeaderJson<{ success: boolean; transaction: string; facilitator: string }>(
+        resp.headers.get(HEADER_PAYMENT_RESPONSE)!
+      );
+      expect(pr.success).toBe(true);
+      expect(pr.transaction).toBe("0xsettledtx");
+      expect(pr.facilitator).toBe("https://fac-b.test");
+      expect(rt.metrics.x402Settlements).toBe(1);
+      expect(rt.metrics.settledRevenueUsd).toBeGreaterThan(0);
+      // Verify fac-a entered cooldown after 429
+      const facA = rt.facilitators.nodes.find((n) => n.url === "https://fac-a.test")!;
+      expect(facA.cooldownUntilMs).toBeGreaterThan(Date.now());
+      expect(calls.some((c) => c.endsWith("/settle"))).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

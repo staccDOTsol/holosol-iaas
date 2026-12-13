@@ -13,6 +13,9 @@
     { "pattern": "holosol.xyz", "custom_domain": true },
     { "pattern": "www.holosol.xyz", "custom_domain": true }
   ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
   "vars": {
     "RPC_ORIGIN": "https://holosol.xyz",
     "BARE_METAL_RPC_ORIGIN": "https://rpc.holosol.xyz",

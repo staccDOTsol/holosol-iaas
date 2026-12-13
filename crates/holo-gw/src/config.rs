@@ -102,7 +102,7 @@ pub struct GwConfig {
     pub noflowers_token: String,
 
     /// EVM treasury address receiving NOFLOWERS x402 payments
-    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x000000000000000000000000000000000000dEaD")]
+    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1")]
     pub pay_to_evm: String,
 
     /// Price per credit in micro-USDC (1e-6 USDC). Default: 5 = $0.000005/credit ($5 / 1M credits)

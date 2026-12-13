@@ -18,7 +18,14 @@ import {
   withDiscoveryHeaders,
 } from "./discovery";
 import {
+  buildBazaarExtension,
+  buildMultiChainAccepts,
+  getFacilitatorStatusSummary,
+  refreshFacilitatorSupported,
+} from "./facilitators";
+import {
   DEFAULT_EVM_UPSTREAMS,
+  ESCROW_PROGRAM_ID,
   GatewayEnv,
   LiveMethodFeeRow,
   TREASURY_EVM_DEFAULT,
@@ -361,6 +368,7 @@ interface FleetStatsPayload {
   };
   pricing: DynamicPricingSnapshot;
   streamingMetering: ReturnType<typeof buildStreamingMetering>;
+  facilitators: ReturnType<typeof getFacilitatorStatusSummary>;
   methodFees: LiveMethodFeeRow[];
   uncappedGetMultipleAccounts: typeof UNCAPPED_GMA_DISCOVERY;
   uncappedMethods: typeof UNCAPPED_METHODS_DISCOVERY;
@@ -698,6 +706,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     },
     pricing,
     streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
+    facilitators: getFacilitatorStatusSummary(runtime.facilitators, nowMs),
     methodFees,
     uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
     uncappedMethods: UNCAPPED_METHODS_DISCOVERY,
@@ -768,6 +777,26 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
   const edgeOrigin = "https://holosol.xyz";
   const bareMetalOrigin = (env.BARE_METAL_RPC_ORIGIN ?? "https://rpc.holosol.xyz").replace(/\/$/, "");
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
+  const standardFeeUsd = 2 * pricing.liveUsdPerCredit;
+  const standardUsdcMicro = Math.max(1, Math.ceil(standardFeeUsd * 1_000_000));
+  const standardSolLamports = Math.max(1, Math.ceil(2 * pricing.lamportsPerCredit));
+  const standardNfWei = BigInt(Math.max(1, Math.ceil(standardFeeUsd * NOFLOWERS_WEI_PER_USD))).toString();
+  const acceptedRails = buildMultiChainAccepts({
+    pool: runtime.facilitators,
+    treasurySol: env.TREASURY_SOL,
+    treasuryEvm: payToEvm,
+    noflowersCa: env.NOFLOWERS_CA,
+    elysiumRpc: env.ELYSIUM_RPC,
+    escrowProgram: ESCROW_PROGRAM_ID,
+    usdcMicroAmount: standardUsdcMicro,
+    solLamportsAmount: standardSolLamports,
+    noflowersWeiAmount: standardNfWei,
+    credits: 2,
+    usdPerCredit: pricing.liveUsdPerCredit,
+    methodUsageMult: 1,
+    callerTierMult: 1,
+    feePerCallUsd: standardFeeUsd,
+  });
   return {
     x402Version: 2,
     brand: "Holosol",
@@ -819,6 +848,10 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     freeProbes: ["getHealth", "getVersion", "eth_chainId"],
     pricing,
     streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
+    facilitators: getFacilitatorStatusSummary(runtime.facilitators),
+    extensions: {
+      bazaar: buildBazaarExtension(runtime.facilitators, `${edgeOrigin}/rpc`, "getSlot,getMultipleAccounts"),
+    },
     methodWeights: METHOD_CREDIT_WEIGHTS,
     methodFees,
     uncappedGetMultipleAccounts: UNCAPPED_GMA_DISCOVERY,
@@ -828,44 +861,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       validatorFork: env.REPO_AGAVE,
       iaasStack: env.REPO_IAAS,
     },
-    acceptedRails: [
-      {
-        scheme: "batch-settlement",
-        network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-        asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-        payTo: env.TREASURY_SOL,
-        symbol: "USDC",
-        liveMicroUsdcPerCredit: pricing.microUsdcPerCredit,
-        notes: "Zero-gas 175B Ed25519 monotonic vouchers verified at edge.",
-      },
-      {
-        scheme: "exact",
-        network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-        asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-        payTo: env.TREASURY_SOL,
-        symbol: "USDC",
-        sessionCreditsPerUsd: pricing.sessionCreditsPerUsd,
-        notes: "On-chain USDC transfer; mints live dynamic credits + volume tier discounts.",
-      },
-      {
-        scheme: "exact",
-        network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-        asset: "So11111111111111111111111111111111111111112",
-        payTo: env.TREASURY_SOL,
-        symbol: "SOL",
-        liveLamportsPerCredit: pricing.lamportsPerCredit,
-        notes: "Direct SOL transfer verified on Solana mainnet.",
-      },
-      {
-        scheme: "exact",
-        network: "eip155:99901",
-        asset: env.NOFLOWERS_CA,
-        symbol: "NOFLOWERS",
-        payTo: payToEvm,
-        rpcUrl: env.ELYSIUM_RPC,
-        notes: "Immutable ERC-20 on Elysium 99901.",
-      },
-    ],
+    acceptedRails,
   };
 }
 
@@ -1032,7 +1028,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
       <span class="live-tag"><span id="fl-dot" class="dot"></span><span id="live-status">LIVE · 2s TELEMETRY</span></span>
       <b style="font-size:15px;">holosol.xyz</b>
       <span class="mut" id="tip-badge">TIP #${pmf.maxSlot.toLocaleString()}</span>
-      <span class="pill">USDC · SOL · NOFLOWERS</span>
+      <span class="pill">15 RAILS · 12 CHAINS</span>
+      <span class="pill" id="fac-badge">${stats.facilitators.filter((f) => f.healthy).length}/${stats.facilitators.length} LIVE: ${stats.facilitators.map((f) => escHtml(f.name)).join(" · ")} + Native</span>
     </div>
     <div class="cta-group">
       <button id="copy-rpc-btn" class="btn-primary" type="button">Copy RPC URL</button>
@@ -1405,6 +1402,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/.well-known/x402.json") {
+    await refreshFacilitatorSupported(runtime.facilitators, env);
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     const methodFees = getMethodFeesSnapshot(runtime, pricing);
     return new Response(JSON.stringify(wellKnownX402(env, pricing, methodFees), null, 2), {
@@ -1572,5 +1570,16 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const resp = await routeRequest(request, env);
     return withDiscoveryHeaders(resp);
+  },
+  async scheduled(_controller: unknown, env: Env, ctx?: { waitUntil?: (p: Promise<unknown>) => void }): Promise<void> {
+    const task = (async () => {
+      await refreshFacilitatorSupported(runtime.facilitators, env);
+      await computeFleetStats(env, false);
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+    } else {
+      await task;
+    }
   },
 };

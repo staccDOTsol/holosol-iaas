@@ -1,0 +1,761 @@
+export const PAYAI_FACILITATOR_URL = "https://facilitator.payai.network";
+export const DEXTER_FACILITATOR_URL = "https://x402.dexter.cash";
+export const DAYDREAMS_FACILITATOR_URL = "https://facilitator.daydreams.systems";
+export const ULTRAVIOLETA_FACILITATOR_URL = "https://facilitator.ultravioletadao.xyz";
+export const OPENX402_FACILITATOR_URL = "https://facilitator.openx402.ai";
+export const KOBARU_FACILITATOR_URL = "https://facilitator.kobaru.io";
+export const MOGAMI_FACILITATOR_URL = "https://facilitator.mogami.tech";
+export const COINBASE_CDP_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402";
+export const DEFAULT_PAYAI_SOLANA_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+export const DEFAULT_DEXTER_SOLANA_FEE_PAYER = "DeXterR2kQm8AvRHnNPatWkE46TfAcMeBDjb6FySoAb8";
+export const DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER = "DuQ4jFMmVABWGxabYHFkGzdyeJgS1hp4wrRuCtsJgT9a";
+export const FACILITATOR_USER_AGENT = "holosol-x402/2 (+https://holosol.xyz)";
+export const DEFAULT_FACILITATOR_URLS = [
+  PAYAI_FACILITATOR_URL,
+  DEXTER_FACILITATOR_URL,
+  DAYDREAMS_FACILITATOR_URL,
+  ULTRAVIOLETA_FACILITATOR_URL,
+  OPENX402_FACILITATOR_URL,
+  KOBARU_FACILITATOR_URL,
+  MOGAMI_FACILITATOR_URL,
+];
+
+export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+export const USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const NATIVE_SOL_ASSET = "So11111111111111111111111111111111111111112";
+export const ELYSIUM_CAIP2 = "eip155:99901";
+
+export interface FacilitatorEnv {
+  FACILITATOR_URLS?: string;
+  CDP_API_KEY_ID?: string;
+  CDP_API_KEY_SECRET?: string;
+  CDP_AUTH_TOKEN?: string;
+  TREASURY_SOL: string;
+  TREASURY_EVM?: string;
+  NOFLOWERS_CA: string;
+  ELYSIUM_RPC: string;
+}
+
+export interface SupportedKind {
+  x402Version: number;
+  scheme: string;
+  network: string;
+  extra?: Record<string, unknown>;
+}
+
+export interface FacilitatorNodeState {
+  url: string;
+  name: string;
+  requiresAuth: boolean;
+  supportedFetchedAtMs: number;
+  kinds: SupportedKind[];
+  solanaFeePayer: string | null;
+  ewmaRttMs: number;
+  failCount: number;
+  cooldownUntilMs: number;
+  lastError?: string;
+}
+
+export interface FacilitatorPool {
+  nodes: FacilitatorNodeState[];
+  rotationCursor: number;
+}
+
+export interface ChainUsdcRail {
+  slug: string;
+  network: string;
+  name: string;
+  asset: string;
+  decimals: number;
+  eip3009Name?: string;
+  eip3009Version?: string;
+  supportsBatchSettlement?: boolean;
+}
+
+export const MULTI_CHAIN_USDC_RAILS: ChainUsdcRail[] = [
+  {
+    slug: "ethereum",
+    network: "eip155:1",
+    name: "Ethereum",
+    asset: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+  },
+  {
+    slug: "base",
+    network: "eip155:8453",
+    name: "Base",
+    asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+    supportsBatchSettlement: true,
+  },
+  {
+    slug: "optimism",
+    network: "eip155:10",
+    name: "Optimism",
+    asset: "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+  },
+  {
+    slug: "arbitrum",
+    network: "eip155:42161",
+    name: "Arbitrum",
+    asset: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+  },
+  {
+    slug: "polygon",
+    network: "eip155:137",
+    name: "Polygon",
+    asset: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+  },
+  {
+    slug: "avalanche",
+    network: "eip155:43114",
+    name: "Avalanche",
+    asset: "0xB97EF9Ef8734C71904D8002F8b6bc66Dd9c48a6E",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+  },
+  {
+    slug: "bnb",
+    network: "eip155:56",
+    name: "BNB Chain",
+    asset: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d",
+    decimals: 18,
+  },
+  {
+    slug: "monad",
+    network: "eip155:143",
+    name: "Monad",
+    asset: "0x754704Bc059F8C67012fEd69BC8A327a5aafb603",
+    decimals: 6,
+    eip3009Name: "USDC",
+    eip3009Version: "2",
+  },
+  {
+    slug: "sei",
+    network: "eip155:1329",
+    name: "Sei",
+    asset: "0xe15fC38F6D8c56aF07bbCBe3BAf5708A2Bf42392",
+    decimals: 6,
+    eip3009Name: "USDC",
+    eip3009Version: "2",
+  },
+  {
+    slug: "xlayer",
+    network: "eip155:196",
+    name: "X Layer",
+    asset: "0x74b7F16337b8972027F6196A17a631aC6dE26d22",
+    decimals: 6,
+    eip3009Name: "USD Coin",
+    eip3009Version: "2",
+  },
+];
+
+const SUPPORTED_TTL_MS = 5 * 60 * 1000;
+
+export function resolveFacilitatorUrls(env: FacilitatorEnv): string[] {
+  const urls: string[] = [];
+  if (env.FACILITATOR_URLS && env.FACILITATOR_URLS.trim().length > 0) {
+    for (const part of env.FACILITATOR_URLS.split(",")) {
+      const clean = part.trim().replace(/\/$/, "");
+      if (clean && !urls.includes(clean)) urls.push(clean);
+    }
+  } else {
+    urls.push(...DEFAULT_FACILITATOR_URLS);
+  }
+  const hasCdpAuth = Boolean(
+    (env.CDP_API_KEY_ID && env.CDP_API_KEY_SECRET) || env.CDP_AUTH_TOKEN
+  );
+  if (hasCdpAuth && !urls.includes(COINBASE_CDP_FACILITATOR_URL)) {
+    urls.push(COINBASE_CDP_FACILITATOR_URL);
+  }
+  return urls;
+}
+
+function makeFacilitatorNode(url: string): FacilitatorNodeState {
+  const isPayai = url.includes("payai");
+  const isDexter = url.includes("dexter");
+  const isDaydreams = url.includes("daydreams");
+  const isUltravioleta = url.includes("ultravioleta");
+  const isOpenx402 = url.includes("openx402");
+  const isKobaru = url.includes("kobaru");
+  const isMogami = url.includes("mogami");
+  const isCdp = url.includes("coinbase");
+  const name = isPayai
+    ? "PayAI"
+    : isDexter
+      ? "Dexter"
+      : isDaydreams
+        ? "Daydreams"
+        : isUltravioleta
+          ? "Ultravioleta"
+          : isOpenx402
+            ? "OpenX402"
+            : isKobaru
+              ? "Kobaru"
+              : isMogami
+                ? "Mogami"
+                : isCdp
+                  ? "Coinbase-CDP"
+                  : url;
+  return {
+    url,
+    name,
+    requiresAuth: isCdp,
+    supportedFetchedAtMs: 0,
+    kinds: isDexter
+      ? [
+          { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_DEXTER_SOLANA_FEE_PAYER, minPaymentAmountAtomic: 635 } },
+          { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+          { x402Version: 2, scheme: "exact", network: "eip155:137" },
+          { x402Version: 2, scheme: "exact", network: "eip155:42161" },
+          { x402Version: 2, scheme: "exact", network: "eip155:10" },
+          { x402Version: 2, scheme: "exact", network: "eip155:143" },
+        ]
+      : isDaydreams
+        ? [
+            { x402Version: 2, scheme: "exact", network: "eip155:1" },
+            { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+            { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2, extra: { feePayer: DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER } },
+          ]
+        : isOpenx402
+          ? [
+              { x402Version: 2, scheme: "exact", network: "eip155:8453" },
+              { x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 },
+            ]
+          : isKobaru
+            ? [{ x402Version: 2, scheme: "exact", network: SOLANA_MAINNET_CAIP2 }]
+            : isMogami
+              ? [{ x402Version: 2, scheme: "exact", network: "eip155:8453" }]
+              : [],
+    solanaFeePayer: isPayai
+      ? DEFAULT_PAYAI_SOLANA_FEE_PAYER
+      : isDexter
+        ? DEFAULT_DEXTER_SOLANA_FEE_PAYER
+        : isDaydreams
+          ? DEFAULT_DAYDREAMS_SOLANA_FEE_PAYER
+          : null,
+    ewmaRttMs: 120,
+    failCount: 0,
+    cooldownUntilMs: 0,
+  };
+}
+
+export function createFacilitatorPool(env?: Partial<FacilitatorEnv>): FacilitatorPool {
+  const urls = env
+    ? resolveFacilitatorUrls(env as FacilitatorEnv)
+    : [...DEFAULT_FACILITATOR_URLS];
+  return {
+    nodes: urls.map(makeFacilitatorNode),
+    rotationCursor: 0,
+  };
+}
+
+export function syncPoolWithEnv(pool: FacilitatorPool, env: FacilitatorEnv): void {
+  const desired = resolveFacilitatorUrls(env);
+  const byUrl = new Map(pool.nodes.map((n) => [n.url, n]));
+  pool.nodes = desired.map((url) => byUrl.get(url) ?? makeFacilitatorNode(url));
+}
+
+export function getFacilitatorStatusSummary(pool: FacilitatorPool, nowMs = Date.now()) {
+  return pool.nodes.map((n) => ({
+    name: n.name,
+    url: n.url,
+    healthy: n.cooldownUntilMs <= nowMs,
+    ewmaRttMs: Math.round(n.ewmaRttMs),
+    solanaFeePayer: n.solanaFeePayer,
+    kindsCount: n.kinds.length,
+    failCount: n.failCount,
+    ...(n.cooldownUntilMs > nowMs ? { cooldownRemainingSec: Math.ceil((n.cooldownUntilMs - nowMs) / 1000) } : {}),
+  }));
+}
+
+function authHeadersForFacilitator(node: FacilitatorNodeState, env: FacilitatorEnv): Record<string, string> {
+  const h: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json",
+    "user-agent": FACILITATOR_USER_AGENT,
+  };
+  if (node.requiresAuth && env.CDP_AUTH_TOKEN) {
+    h.authorization = `Bearer ${env.CDP_AUTH_TOKEN}`;
+  }
+  return h;
+}
+
+export function markFacilitatorFailure(node: FacilitatorNodeState, reason: string, nowMs = Date.now()): void {
+  node.failCount += 1;
+  const backoffMs = Math.min(120_000, 30_000 * Math.pow(2, Math.min(node.failCount - 1, 2)));
+  node.cooldownUntilMs = nowMs + backoffMs;
+  node.lastError = reason;
+}
+
+export function markFacilitatorSuccess(node: FacilitatorNodeState, rttMs: number): void {
+  node.failCount = 0;
+  node.cooldownUntilMs = 0;
+  node.lastError = undefined;
+  node.ewmaRttMs = node.ewmaRttMs * 0.7 + rttMs * 0.3;
+}
+
+export function pickHealthyFacilitators(
+  pool: FacilitatorPool,
+  network?: string,
+  scheme?: string,
+  nowMs = Date.now()
+): FacilitatorNodeState[] {
+  const healthy = pool.nodes.filter((n) => n.cooldownUntilMs <= nowMs);
+  const candidates = healthy.length > 0 ? healthy : [...pool.nodes];
+  const matching =
+    network && scheme
+      ? candidates.filter(
+          (n) =>
+            n.kinds.length === 0 ||
+            n.kinds.some((k) => k.network === network && k.scheme === scheme)
+        )
+      : candidates;
+  const list = matching.length > 0 ? matching : candidates;
+  if (list.length <= 1) return list;
+
+  // Sort by latency, then rotate among similar-latency peers for load spreading
+  const sorted = [...list].sort((a, b) => a.ewmaRttMs - b.ewmaRttMs);
+  const offset = pool.rotationCursor % sorted.length;
+  pool.rotationCursor = (pool.rotationCursor + 1) % 1_000_000;
+  return [...sorted.slice(offset), ...sorted.slice(0, offset)];
+}
+
+export async function refreshFacilitatorSupported(
+  pool: FacilitatorPool,
+  env: FacilitatorEnv,
+  nowMs = Date.now()
+): Promise<void> {
+  syncPoolWithEnv(pool, env);
+  const stale = pool.nodes.filter(
+    (n) => n.cooldownUntilMs <= nowMs && (n.supportedFetchedAtMs === 0 || nowMs - n.supportedFetchedAtMs > SUPPORTED_TTL_MS)
+  );
+  if (stale.length === 0) return;
+
+  await Promise.all(
+    stale.map(async (node) => {
+      const started = Date.now();
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 1800);
+      try {
+        const resp = await fetch(`${node.url}/supported`, {
+          signal: ac.signal,
+          headers: authHeadersForFacilitator(node, env),
+        });
+        const rttMs = Date.now() - started;
+        if (!resp.ok) {
+          markFacilitatorFailure(node, `HTTP ${resp.status}`, nowMs);
+          return;
+        }
+        const data = (await resp.json()) as { kinds?: SupportedKind[] };
+        if (Array.isArray(data.kinds)) {
+          node.kinds = data.kinds;
+          const solKind = data.kinds.find(
+            (k) =>
+              k.network === SOLANA_MAINNET_CAIP2 &&
+              k.extra &&
+              typeof k.extra.feePayer === "string"
+          );
+          if (solKind?.extra?.feePayer) {
+            node.solanaFeePayer = String(solKind.extra.feePayer);
+          }
+        }
+        node.supportedFetchedAtMs = nowMs;
+        markFacilitatorSuccess(node, rttMs);
+      } catch (err) {
+        markFacilitatorFailure(node, err instanceof Error ? err.message : "network error", nowMs);
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+}
+
+export function getActiveSolanaFeePayer(pool: FacilitatorPool, nowMs = Date.now()): string {
+  const ordered = pickHealthyFacilitators(pool, SOLANA_MAINNET_CAIP2, "exact", nowMs);
+  for (const n of ordered) {
+    if (n.solanaFeePayer) return n.solanaFeePayer;
+  }
+  return DEFAULT_PAYAI_SOLANA_FEE_PAYER;
+}
+
+export function usdcMicroToChainAmount(usdcMicro: number, decimals: number): string {
+  const micro = BigInt(Math.max(1, Math.trunc(usdcMicro)));
+  if (decimals === 6) return micro.toString();
+  if (decimals > 6) return (micro * 10n ** BigInt(decimals - 6)).toString();
+  const divisor = 10n ** BigInt(6 - decimals);
+  const q = micro / divisor;
+  return (q > 0n ? q : 1n).toString();
+}
+
+export interface MultiChainAcceptEntry {
+  scheme: string;
+  network: string;
+  amount: string;
+  asset: string;
+  payTo: string;
+  maxTimeoutSeconds: number;
+  extra: Record<string, unknown>;
+}
+
+/**
+ * Builds all 12 mainnet x402 v2 payment rails (Solana USDC/SOL + 7 EVM USDC chains incl. Base batch-settlement
+ * & 18-dec BNB Chain + Elysium NOFLOWERS), ordered with chain affinity and facilitator rotation.
+ */
+export function buildMultiChainAccepts(opts: {
+  pool: FacilitatorPool;
+  treasurySol: string;
+  treasuryEvm: string;
+  noflowersCa: string;
+  elysiumRpc: string;
+  escrowProgram: string;
+  usdcMicroAmount: number;
+  solLamportsAmount: number;
+  noflowersWeiAmount: string;
+  credits: number;
+  usdPerCredit: number;
+  methodUsageMult: number;
+  callerTierMult: number;
+  feePerCallUsd: number;
+  affinityChainSlug?: string;
+  nowMs?: number;
+}): MultiChainAcceptEntry[] {
+  const nowMs = opts.nowMs ?? Date.now();
+  const solFacs = pickHealthyFacilitators(opts.pool, SOLANA_MAINNET_CAIP2, "exact", nowMs);
+  const primarySolFac = solFacs.find((f) => Boolean(f.solanaFeePayer)) ?? solFacs[0];
+  const feePayer = primarySolFac?.solanaFeePayer ?? DEFAULT_PAYAI_SOLANA_FEE_PAYER;
+  const primarySolFacUrl = primarySolFac?.url ?? PAYAI_FACILITATOR_URL;
+  const solExactAmount =
+    primarySolFac?.name === "Dexter" ? Math.max(635, opts.usdcMicroAmount) : opts.usdcMicroAmount;
+
+  const baseFacs = pickHealthyFacilitators(opts.pool, "eip155:8453", "exact", nowMs);
+  const primaryBaseFacUrl = baseFacs[0]?.url ?? PAYAI_FACILITATOR_URL;
+  const primaryEvmFacUrl =
+    pickHealthyFacilitators(opts.pool, "eip155:42161", "exact", nowMs)[0]?.url ?? PAYAI_FACILITATOR_URL;
+
+  const commonExtra = {
+    credits: opts.credits,
+    usdPerCredit: opts.usdPerCredit,
+    methodUsageMult: opts.methodUsageMult,
+    callerTierMult: opts.callerTierMult,
+    feePerCallUsd: opts.feePerCallUsd,
+  };
+
+  const solanaRails: MultiChainAcceptEntry[] = [
+    {
+      scheme: "exact",
+      network: SOLANA_MAINNET_CAIP2,
+      amount: String(solExactAmount),
+      asset: USDC_SOLANA_MINT,
+      payTo: opts.treasurySol,
+      maxTimeoutSeconds: 60,
+      extra: {
+        ...commonExtra,
+        feePayer,
+        facilitator: primarySolFacUrl,
+        symbol: "USDC",
+        decimals: 6,
+      },
+    },
+    {
+      scheme: "batch-settlement",
+      network: SOLANA_MAINNET_CAIP2,
+      amount: String(opts.usdcMicroAmount),
+      asset: USDC_SOLANA_MINT,
+      payTo: opts.treasurySol,
+      maxTimeoutSeconds: 30,
+      extra: {
+        ...commonExtra,
+        escrowProgram: opts.escrowProgram,
+        facilitator: "holosol-native",
+        symbol: "USDC",
+        decimals: 6,
+      },
+    },
+    {
+      scheme: "exact",
+      network: SOLANA_MAINNET_CAIP2,
+      amount: String(opts.solLamportsAmount),
+      asset: NATIVE_SOL_ASSET,
+      payTo: opts.treasurySol,
+      maxTimeoutSeconds: 60,
+      extra: {
+        ...commonExtra,
+        facilitator: "holosol-native",
+        symbol: "SOL",
+        decimals: 9,
+      },
+    },
+  ];
+
+  const evmRails: Array<{ slug: string; entry: MultiChainAcceptEntry }> = [];
+  for (const chain of MULTI_CHAIN_USDC_RAILS) {
+    const chainFacs = pickHealthyFacilitators(opts.pool, chain.network, "exact", nowMs);
+    const backingFac = chainFacs.find(
+      (f) => f.kinds.length === 0 || f.kinds.some((k) => k.network === chain.network && k.scheme === "exact")
+    );
+    if (!backingFac) continue;
+    const amount = usdcMicroToChainAmount(opts.usdcMicroAmount, chain.decimals);
+    const chainFacUrl = backingFac.url;
+    evmRails.push({
+      slug: chain.slug,
+      entry: {
+        scheme: "exact",
+        network: chain.network,
+        amount,
+        asset: chain.asset,
+        payTo: opts.treasuryEvm,
+        maxTimeoutSeconds: 60,
+        extra: {
+          ...commonExtra,
+          ...(chain.eip3009Name ? { name: chain.eip3009Name, version: chain.eip3009Version } : {}),
+          chainName: chain.name,
+          facilitator: chainFacUrl,
+          symbol: "USDC",
+          decimals: chain.decimals,
+        },
+      },
+    });
+    if (chain.supportsBatchSettlement) {
+      evmRails.push({
+        slug: chain.slug,
+        entry: {
+          scheme: "batch-settlement",
+          network: chain.network,
+          amount,
+          asset: chain.asset,
+          payTo: opts.treasuryEvm,
+          maxTimeoutSeconds: 60,
+          extra: {
+            ...commonExtra,
+            ...(chain.eip3009Name ? { name: chain.eip3009Name, version: chain.eip3009Version } : {}),
+            chainName: chain.name,
+            facilitator: PAYAI_FACILITATOR_URL,
+            symbol: "USDC",
+            decimals: chain.decimals,
+          },
+        },
+      });
+    }
+  }
+
+  const elysiumRail: MultiChainAcceptEntry = {
+    scheme: "exact",
+    network: ELYSIUM_CAIP2,
+    amount: opts.noflowersWeiAmount,
+    asset: opts.noflowersCa,
+    payTo: opts.treasuryEvm,
+    maxTimeoutSeconds: 120,
+    extra: {
+      ...commonExtra,
+      rpcUrl: opts.elysiumRpc,
+      chainName: "Elysium",
+      facilitator: "holosol-native",
+      symbol: "NOFLOWERS",
+      decimals: 18,
+      settlementMode: "erc20_transfer_receipt",
+    },
+  };
+
+  // Apply chain affinity if caller targeted `/evm/{chain}`
+  if (opts.affinityChainSlug) {
+    const slug = opts.affinityChainSlug.toLowerCase();
+    if (slug === "elysium") {
+      return [elysiumRail, ...evmRails.map((r) => r.entry), ...solanaRails];
+    }
+    const matching = evmRails.filter((r) => r.slug === slug).map((r) => r.entry);
+    const rest = evmRails.filter((r) => r.slug !== slug).map((r) => r.entry);
+    if (matching.length > 0) {
+      return [...matching, ...solanaRails, ...rest, elysiumRail];
+    }
+  }
+
+  return [...solanaRails, ...evmRails.map((r) => r.entry), elysiumRail];
+}
+
+export function buildBazaarExtension(pool: FacilitatorPool, resourceUrl: string, methodSummary: string) {
+  return {
+    discoverable: true,
+    category: "blockchain-rpc",
+    tags: [
+      "solana",
+      "evm",
+      "rpc",
+      "uncapped",
+      "yellowstone-grpc",
+      "wss",
+      "x402",
+      "dynamic-pricing",
+    ],
+    facilitators: [...pool.nodes.map((n) => n.url), "holosol-native"],
+    inputSchema: {
+      type: "http",
+      method: "POST",
+      url: resourceUrl,
+      bodyType: "json",
+      bodyFields: {
+        jsonrpc: { type: "string", required: true, default: "2.0" },
+        id: { type: "number", required: true, default: 1 },
+        method: { type: "string", required: true, description: `Solana/EVM JSON-RPC method (e.g. ${methodSummary})` },
+        params: { type: "array", required: false, default: [] },
+      },
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        jsonrpc: { type: "string" },
+        id: { type: "number" },
+        result: { description: "Standard JSON-RPC 2.0 result (auto-chunked & merged for uncapped methods)" },
+      },
+    },
+  };
+}
+
+export interface FacilitatorVerifyResult {
+  ok: true;
+  facilitatorUrl: string;
+  payer: string;
+  settle: () => Promise<{
+    ok: boolean;
+    transaction?: string;
+    network?: string;
+    payer?: string;
+    error?: string;
+  }>;
+}
+
+/**
+ * Verifies an x402 v2 PaymentPayload against the auto-rotating third-party facilitator pool
+ * (`POST /verify`), automatically failing over on 429/5xx/network errors with cooldowns.
+ * Returns a `settle()` closure to call `POST /settle` after RPC execution succeeds.
+ */
+export async function verifyWithFacilitatorPool(
+  pool: FacilitatorPool,
+  env: FacilitatorEnv,
+  paymentPayload: Record<string, unknown>,
+  paymentRequirements: Record<string, unknown>,
+  nowMs = Date.now()
+): Promise<FacilitatorVerifyResult | { ok: false; error: string; retriable: boolean }> {
+  syncPoolWithEnv(pool, env);
+  const network = String(paymentRequirements.network ?? "");
+  const scheme = String(paymentRequirements.scheme ?? "");
+  const candidates = pickHealthyFacilitators(pool, network, scheme, nowMs);
+
+  let lastErr = "no healthy facilitator available";
+  let anyRetriable = false;
+
+  for (const node of candidates) {
+    const started = Date.now();
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 4500);
+    try {
+      const resp = await fetch(`${node.url}/verify`, {
+        method: "POST",
+        signal: ac.signal,
+        headers: authHeadersForFacilitator(node, env),
+        body: JSON.stringify({
+          x402Version: 2,
+          paymentPayload,
+          paymentRequirements,
+        }),
+      });
+      const rttMs = Date.now() - started;
+      if (resp.status === 429 || resp.status >= 500) {
+        markFacilitatorFailure(node, `verify HTTP ${resp.status}`, nowMs);
+        lastErr = `facilitator ${node.name} HTTP ${resp.status}`;
+        anyRetriable = true;
+        continue;
+      }
+      const data = (await resp.json()) as {
+        isValid?: boolean;
+        valid?: boolean;
+        payer?: string;
+        invalidReason?: string;
+        error?: string;
+      };
+      if (!resp.ok || (data.isValid === false || data.valid === false)) {
+        markFacilitatorSuccess(node, rttMs);
+        return {
+          ok: false,
+          error: data.invalidReason ?? data.error ?? `facilitator rejected payment (HTTP ${resp.status})`,
+          retriable: false,
+        };
+      }
+      markFacilitatorSuccess(node, rttMs);
+      const verifiedPayer = data.payer ?? "x402-facilitated-payer";
+      return {
+        ok: true,
+        facilitatorUrl: node.url,
+        payer: verifiedPayer,
+        settle: async () => {
+          const sStarted = Date.now();
+          const sAc = new AbortController();
+          const sTimer = setTimeout(() => sAc.abort(), 8000);
+          try {
+            const sResp = await fetch(`${node.url}/settle`, {
+              method: "POST",
+              signal: sAc.signal,
+              headers: authHeadersForFacilitator(node, env),
+              body: JSON.stringify({
+                x402Version: 2,
+                paymentPayload,
+                paymentRequirements,
+              }),
+            });
+            const sRtt = Date.now() - sStarted;
+            if (sResp.status === 429 || sResp.status >= 500) {
+              markFacilitatorFailure(node, `settle HTTP ${sResp.status}`);
+              return { ok: false, error: `facilitator settle HTTP ${sResp.status}` };
+            }
+            const sData = (await sResp.json()) as {
+              success?: boolean;
+              transaction?: string;
+              txHash?: string;
+              network?: string;
+              payer?: string;
+              errorReason?: string;
+              error?: string;
+            };
+            if (!sResp.ok || sData.success === false) {
+              return { ok: false, error: sData.errorReason ?? sData.error ?? "settlement rejected" };
+            }
+            markFacilitatorSuccess(node, sRtt);
+            return {
+              ok: true,
+              transaction: sData.transaction ?? sData.txHash ?? `facilitated:${node.name}:${Date.now()}`,
+              network: sData.network ?? network,
+              payer: sData.payer ?? verifiedPayer,
+            };
+          } catch (err) {
+            markFacilitatorFailure(node, err instanceof Error ? err.message : "settle network error");
+            return { ok: false, error: "facilitator settle timeout" };
+          } finally {
+            clearTimeout(sTimer);
+          }
+        },
+      };
+    } catch (err) {
+      markFacilitatorFailure(node, err instanceof Error ? err.message : "verify network error", nowMs);
+      lastErr = `facilitator ${node.name} unreachable`;
+      anyRetriable = true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { ok: false, error: lastErr, retriable: anyRetriable };
+}

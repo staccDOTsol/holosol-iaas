@@ -1,4 +1,13 @@
 import {
+  FacilitatorEnv,
+  FacilitatorPool,
+  buildBazaarExtension,
+  buildMultiChainAccepts,
+  createFacilitatorPool,
+  refreshFacilitatorSupported,
+  verifyWithFacilitatorPool,
+} from "./facilitators";
+import {
   CallFeeQuote,
   CallerUsageStats,
   DEFAULT_PRICING_CONFIG,
@@ -114,12 +123,8 @@ const BASE58_MAP = (() => {
   return m;
 })();
 
-export interface GatewayEnv {
+export interface GatewayEnv extends FacilitatorEnv {
   RPC_ORIGIN: string;
-  NOFLOWERS_CA: string;
-  ELYSIUM_RPC: string;
-  TREASURY_SOL: string;
-  TREASURY_EVM?: string;
   REPO_AGAVE: string;
   REPO_IAAS: string;
   HELIUS_RPC_URL?: string;
@@ -185,9 +190,10 @@ export interface EdgeRuntime {
   rpcCache: Map<string, CacheEntry>;
   methodUsage: Map<string, MethodUsageEntry>;
   callerUsage: Map<string, CallerUsageEntry>;
+  facilitators: FacilitatorPool;
 }
 
-export function createEdgeRuntime(nowMs = Date.now()): EdgeRuntime {
+export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>): EdgeRuntime {
   return {
     metrics: {
       startedAtUnix: Math.floor(nowMs / 1000),
@@ -210,6 +216,7 @@ export function createEdgeRuntime(nowMs = Date.now()): EdgeRuntime {
     rpcCache: new Map(),
     methodUsage: new Map(),
     callerUsage: new Map(),
+    facilitators: createFacilitatorPool(env),
   };
 }
 
@@ -836,17 +843,27 @@ export function buildPaymentRequired(
   quote: BatchFeeQuote,
   resourceUrl: string,
   methodsSummary: string,
-  errorMsg?: string
+  errorMsg?: string,
+  affinityChainSlug?: string
 ) {
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
-  const sessionCredits = Math.max(quote.totalCredits, pricing.sessionCreditsPerUsd);
-  const usdcSessionAmount = Math.max(1_000_000, quote.usdcMicroAmount, sessionCredits * pricing.microUsdcPerCredit);
-  const solSessionAmount = Math.max(quote.solLamportsAmount, sessionCredits * pricing.lamportsPerCredit);
-  const noflowersSessionWei = (
-    BigInt(Math.round(NOFLOWERS_WEI_PER_USD)) > BigInt(quote.noflowersWeiAmount)
-      ? BigInt(Math.round(NOFLOWERS_WEI_PER_USD))
-      : BigInt(quote.noflowersWeiAmount)
-  ).toString();
+  const accepts = buildMultiChainAccepts({
+    pool: runtime.facilitators,
+    treasurySol: env.TREASURY_SOL,
+    treasuryEvm: payToEvm,
+    noflowersCa: env.NOFLOWERS_CA,
+    elysiumRpc: env.ELYSIUM_RPC,
+    escrowProgram: ESCROW_PROGRAM_ID,
+    usdcMicroAmount: quote.usdcMicroAmount,
+    solLamportsAmount: quote.solLamportsAmount,
+    noflowersWeiAmount: quote.noflowersWeiAmount,
+    credits: quote.totalCredits,
+    usdPerCredit: pricing.liveUsdPerCredit,
+    methodUsageMult: quote.methodUsageMult,
+    callerTierMult: quote.callerTierMult,
+    feePerCallUsd: quote.feePerCallUsd,
+    affinityChainSlug,
+  });
 
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const issuedAt = new Date().toISOString();
@@ -856,92 +873,12 @@ export function buildPaymentRequired(
     ...(errorMsg ? { error: errorMsg } : {}),
     resource: {
       url: resourceUrl,
-      description: `Solana JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr x ${quote.methodUsageMult}x usage x ${quote.callerTierMult}x tier = $${quote.feePerCallUsd.toFixed(6)})`,
+      description: `Solana/EVM JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr x ${quote.methodUsageMult}x usage x ${quote.callerTierMult}x tier = $${quote.feePerCallUsd.toFixed(6)})`,
       mimeType: "application/json",
     },
-    accepts: [
-      {
-        scheme: "batch-settlement",
-        network: SOLANA_MAINNET_CAIP2,
-        amount: String(quote.usdcMicroAmount),
-        asset: USDC_MAINNET_MINT,
-        payTo: env.TREASURY_SOL,
-        maxTimeoutSeconds: 30,
-        extra: {
-          escrowProgram: ESCROW_PROGRAM_ID,
-          credits: quote.totalCredits,
-          usdPerCredit: pricing.liveUsdPerCredit,
-          methodUsageMult: quote.methodUsageMult,
-          callerTierMult: quote.callerTierMult,
-          feePerCallUsd: quote.feePerCallUsd,
-          symbol: "USDC",
-          decimals: 6,
-        },
-      },
-      {
-        scheme: "batch-settlement",
-        network: SOLANA_MAINNET_CAIP2,
-        amount: String(quote.solLamportsAmount),
-        asset: NATIVE_SOL_ASSET,
-        payTo: env.TREASURY_SOL,
-        maxTimeoutSeconds: 30,
-        extra: {
-          escrowProgram: ESCROW_PROGRAM_ID,
-          credits: quote.totalCredits,
-          usdPerCredit: pricing.liveUsdPerCredit,
-          methodUsageMult: quote.methodUsageMult,
-          callerTierMult: quote.callerTierMult,
-          feePerCallUsd: quote.feePerCallUsd,
-          symbol: "SOL",
-          decimals: 9,
-        },
-      },
-      {
-        scheme: "exact",
-        network: SOLANA_MAINNET_CAIP2,
-        amount: String(usdcSessionAmount),
-        asset: USDC_MAINNET_MINT,
-        payTo: env.TREASURY_SOL,
-        maxTimeoutSeconds: 60,
-        extra: {
-          mintSessionCredits: sessionCredits,
-          usdPerCredit: pricing.liveUsdPerCredit,
-          symbol: "USDC",
-          decimals: 6,
-        },
-      },
-      {
-        scheme: "exact",
-        network: SOLANA_MAINNET_CAIP2,
-        amount: String(solSessionAmount),
-        asset: NATIVE_SOL_ASSET,
-        payTo: env.TREASURY_SOL,
-        maxTimeoutSeconds: 60,
-        extra: {
-          mintSessionCredits: sessionCredits,
-          usdPerCredit: pricing.liveUsdPerCredit,
-          symbol: "SOL",
-          decimals: 9,
-        },
-      },
-      {
-        scheme: "exact",
-        network: ELYSIUM_CAIP2,
-        amount: noflowersSessionWei,
-        asset: env.NOFLOWERS_CA,
-        payTo: payToEvm,
-        maxTimeoutSeconds: 120,
-        extra: {
-          rpcUrl: env.ELYSIUM_RPC,
-          mintSessionCredits: sessionCredits,
-          usdPerCredit: pricing.liveUsdPerCredit,
-          symbol: "NOFLOWERS",
-          decimals: 18,
-          settlementMode: "erc20_transfer_receipt",
-        },
-      },
-    ],
+    accepts,
     extensions: {
+      bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, methodsSummary),
       "sign-in-with-x": {
         info: {
           domain: "holosol.xyz",
@@ -953,6 +890,7 @@ export function buildPaymentRequired(
         },
         supportedChains: [
           { chainId: SOLANA_MAINNET_CAIP2, type: "ed25519" },
+          { chainId: "eip155:8453", type: "eip191" },
           { chainId: ELYSIUM_CAIP2, type: "eip191" },
         ],
       },
@@ -982,10 +920,20 @@ export function build402Response(
   resourceUrl: string,
   methodsSummary: string,
   creditsRemaining: number,
-  errorMsg?: string
+  errorMsg?: string,
+  affinityChainSlug?: string
 ): Response {
   runtime.metrics.x402Challenges += 1;
-  const pr = buildPaymentRequired(env, runtime, pricing, quote, resourceUrl, methodsSummary, errorMsg);
+  const pr = buildPaymentRequired(
+    env,
+    runtime,
+    pricing,
+    quote,
+    resourceUrl,
+    methodsSummary,
+    errorMsg,
+    affinityChainSlug
+  );
   const encoded = encodeHeaderJson(pr);
   const body = {
     jsonrpc: "2.0",
@@ -1974,6 +1922,9 @@ export async function handleRpcPost(
   }
 
   const quote = quoteRpcPayload(reqs, cachedBody !== null, runtime, pricing, callerId, nowMs);
+  const affinityChainSlug = upstreamOverride?.planeLabel?.startsWith("evm-")
+    ? upstreamOverride.planeLabel.slice(4)
+    : undefined;
 
   if (activeSession && activeSession.credits < quote.totalCredits) {
     return build402Response(
@@ -1985,9 +1936,17 @@ export async function handleRpcPost(
       resourceUrl,
       methodsSummary,
       activeSession.credits,
-      `insufficient credits (${activeSession.credits} < ${quote.totalCredits})`
+      `insufficient credits (${activeSession.credits} < ${quote.totalCredits})`,
+      affinityChainSlug
     );
   }
+
+  let pendingFacilitatorSettle:
+    | (() => Promise<{ ok: boolean; transaction?: string; network?: string; payer?: string; error?: string }>)
+    | null = null;
+  let facilitatedNetwork: string | null = null;
+  let facilitatedPayer: string | null = null;
+  let facilitatedUrl: string | null = null;
 
   const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE);
   if (!authorizedByInternalKey && !activeSession && sigHdr) {
@@ -2004,35 +1963,133 @@ export async function handleRpcPost(
         resourceUrl,
         methodsSummary,
         0,
-        "invalid base64 JSON in PAYMENT-SIGNATURE"
+        "invalid base64 JSON in PAYMENT-SIGNATURE",
+        affinityChainSlug
       );
     }
-    const res = await verifyAndSettlePayment(env, runtime, pricing, quote, payPayload);
-    if (!res.ok) {
-      return build402Response(
+
+    const acc = payPayload.accepted;
+    const isNativeVoucher =
+      acc?.scheme === "batch-settlement" &&
+      acc?.network === SOLANA_MAINNET_CAIP2 &&
+      Boolean(payPayload.payload?.channelPda);
+    const isNativeElysium = acc?.network === ELYSIUM_CAIP2 && Boolean(payPayload.payload?.txHash);
+    const isNativeSolSig =
+      acc?.scheme === "exact" &&
+      acc?.network === SOLANA_MAINNET_CAIP2 &&
+      Boolean(payPayload.payload?.signature) &&
+      !payPayload.payload?.transaction;
+
+    if (isNativeVoucher || isNativeElysium || isNativeSolSig) {
+      const res = await verifyAndSettlePayment(env, runtime, pricing, quote, payPayload);
+      if (!res.ok) {
+        return build402Response(
+          env,
+          runtime,
+          pricing,
+          quote,
+          firstId,
+          resourceUrl,
+          methodsSummary,
+          0,
+          res.error,
+          affinityChainSlug
+        );
+      }
+      activeSession = runtime.sessions.get(res.settlement.sessionToken) ?? null;
+      callerId = res.settlement.payer;
+      paymentResponseObj = {
+        success: true,
+        transaction: res.settlement.transaction,
+        network: res.settlement.network,
+        payer: res.settlement.payer,
+        sessionToken: res.settlement.sessionToken,
+      };
+    } else {
+      // Standard third-party x402 facilitator flow: verify via auto-rotating pool -> execute RPC -> settle!
+      const validAccepts = buildMultiChainAccepts({
+        pool: runtime.facilitators,
+        treasurySol: env.TREASURY_SOL,
+        treasuryEvm: env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT,
+        noflowersCa: env.NOFLOWERS_CA,
+        elysiumRpc: env.ELYSIUM_RPC,
+        escrowProgram: ESCROW_PROGRAM_ID,
+        usdcMicroAmount: quote.usdcMicroAmount,
+        solLamportsAmount: quote.solLamportsAmount,
+        noflowersWeiAmount: quote.noflowersWeiAmount,
+        credits: quote.totalCredits,
+        usdPerCredit: pricing.liveUsdPerCredit,
+        methodUsageMult: quote.methodUsageMult,
+        callerTierMult: quote.callerTierMult,
+        feePerCallUsd: quote.feePerCallUsd,
+        affinityChainSlug,
+        nowMs,
+      });
+      const matched = validAccepts.find(
+        (a) =>
+          a.scheme === acc?.scheme &&
+          a.network === acc?.network &&
+          a.asset.toLowerCase() === String(acc?.asset ?? "").toLowerCase() &&
+          a.payTo.toLowerCase() === String(acc?.payTo ?? "").toLowerCase()
+      );
+      if (!matched) {
+        return build402Response(
+          env,
+          runtime,
+          pricing,
+          quote,
+          firstId,
+          resourceUrl,
+          methodsSummary,
+          0,
+          `unsupported or mismatched accepted rail (${String(acc?.scheme)} on ${String(acc?.network)})`,
+          affinityChainSlug
+        );
+      }
+      if (BigInt(String(acc?.amount ?? "0")) < BigInt(matched.amount)) {
+        return build402Response(
+          env,
+          runtime,
+          pricing,
+          quote,
+          firstId,
+          resourceUrl,
+          methodsSummary,
+          0,
+          "accepted amount below live dynamic requirement",
+          affinityChainSlug
+        );
+      }
+      const vRes = await verifyWithFacilitatorPool(
+        runtime.facilitators,
         env,
-        runtime,
-        pricing,
-        quote,
-        firstId,
-        resourceUrl,
-        methodsSummary,
-        0,
-        res.error
+        payPayload as unknown as Record<string, unknown>,
+        matched as unknown as Record<string, unknown>,
+        nowMs
       );
+      if (!vRes.ok) {
+        return build402Response(
+          env,
+          runtime,
+          pricing,
+          quote,
+          firstId,
+          resourceUrl,
+          methodsSummary,
+          0,
+          vRes.error,
+          affinityChainSlug
+        );
+      }
+      pendingFacilitatorSettle = vRes.settle;
+      facilitatedNetwork = matched.network;
+      facilitatedPayer = vRes.payer;
+      facilitatedUrl = vRes.facilitatorUrl;
+      callerId = vRes.payer;
     }
-    activeSession = runtime.sessions.get(res.settlement.sessionToken) ?? null;
-    callerId = res.settlement.payer;
-    paymentResponseObj = {
-      success: true,
-      transaction: res.settlement.transaction,
-      network: res.settlement.network,
-      payer: res.settlement.payer,
-      sessionToken: res.settlement.sessionToken,
-    };
   }
 
-  if (!authorizedByInternalKey && !activeSession) {
+  if (!authorizedByInternalKey && !activeSession && !pendingFacilitatorSettle) {
     return build402Response(
       env,
       runtime,
@@ -2042,7 +2099,8 @@ export async function handleRpcPost(
       resourceUrl,
       methodsSummary,
       0,
-      "PAYMENT-SIGNATURE header or funded session token required"
+      "PAYMENT-SIGNATURE header or funded session token required",
+      affinityChainSlug
     );
   }
 
@@ -2204,7 +2262,35 @@ export async function handleRpcPost(
 
   const creditsCharged = cacheHit ? METHOD_CREDIT_WEIGHTS.cache_hit : quote.totalCredits;
   let creditsRemaining = 0;
-  if (activeSession) {
+
+  if (pendingFacilitatorSettle) {
+    const settleRes = await pendingFacilitatorSettle();
+    if (!settleRes.ok) {
+      return build402Response(
+        env,
+        runtime,
+        pricing,
+        quote,
+        firstId,
+        resourceUrl,
+        methodsSummary,
+        0,
+        settleRes.error ?? "facilitator settlement failed",
+        affinityChainSlug
+      );
+    }
+    runtime.metrics.x402Settlements += 1;
+    runtime.metrics.usdcMicroSettled += quote.usdcMicroAmount;
+    recordPaidCredits(runtime, creditsCharged, quote.feePerCallUsd, finishMs);
+    recordCallerUsage(runtime, settleRes.payer ?? facilitatedPayer ?? "facilitated", creditsCharged, cacheHit, finishMs);
+    paymentResponseObj = {
+      success: true,
+      transaction: settleRes.transaction ?? "",
+      network: settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2,
+      payer: settleRes.payer ?? facilitatedPayer ?? "facilitated",
+      facilitator: facilitatedUrl,
+    };
+  } else if (activeSession) {
     activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
     creditsRemaining = activeSession.credits;
     recordPaidCredits(runtime, creditsCharged, 0, finishMs);
