@@ -93,9 +93,13 @@ pub struct GwConfig {
     )]
     pub evm_upstreams: String,
 
-    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for historical fallback
+    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for local-first serving & historical fallback
     #[arg(long, env = "HOLO_EVM_ARCHIVE_URL")]
     pub evm_archive_url: Option<String>,
+
+    /// Comma-separated EVM chain slugs owned locally by this shard's `holo-evm-archive`
+    #[arg(long, env = "HOLO_EVM_LOCAL_CHAINS", value_delimiter = ',')]
+    pub evm_local_chains: Vec<String>,
 
     /// NOFLOWERS ERC-20 contract address on Elysium (99901)
     #[arg(long, env = "HOLO_NOFLOWERS_TOKEN", default_value = NOFLOWERS_TOKEN_ADDRESS)]

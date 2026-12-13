@@ -477,8 +477,8 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
         None,
     );
     let evm_endpoints: serde_json::Map<String, Value> = state
-        .evm_upstreams
-        .keys()
+        .supported_evm_chains()
+        .into_iter()
         .map(|chain| (chain.clone(), json!(format!("{base}/evm/{chain}"))))
         .collect();
     Json(json!({
@@ -669,14 +669,18 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
             })
         })
         .collect();
-    let evm_chains: Vec<&String> = state.evm_upstreams.keys().collect();
+    let evm_chains = state.supported_evm_chains();
+    let mut evm_local_chains: Vec<String> = state.evm_local_chains.iter().cloned().collect();
+    evm_local_chains.sort();
     Json(json!({
         "status": "ok",
         "feePayer": state.fee_payer_pubkey,
         "leaves": leaves,
         "evmChains": evm_chains,
+        "evmLocalChains": evm_local_chains,
         "indexerConfigured": !state.cfg.indexer_url.trim().is_empty(),
         "archiveConfigured": !state.cfg.archive_endpoint().trim().is_empty(),
+        "evmArchiveConfigured": state.cfg.evm_archive_url.is_some(),
         "tenants": state.tenants.len(),
         "dedicatedNodes": state.dedicated_nodes.len(),
         "openVoucherChannels": state.voucher_channels.len(),
@@ -724,6 +728,93 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         pending_voucher_micro_usdc = pending_voucher_micro_usdc.saturating_add(micro_equiv);
     }
 
+    let evm_requests = m.total_evm_requests.load(Ordering::Relaxed);
+    let evm_cache_hits = m.total_evm_cache_hits.load(Ordering::Relaxed);
+    let gw_evm_local_hits = m.total_evm_local_hits.load(Ordering::Relaxed);
+    let arch_stats = state.evm_archive_stats_snapshot();
+
+    let evm_chains_synced = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmChainsSynced"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_chains_owned = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmChainsOwned"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(state.evm_local_chains.len() as u64);
+    let evm_owned_chains = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmOwnedChains"))
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut v: Vec<String> = state.evm_local_chains.iter().cloned().collect();
+            v.sort();
+            json!(v)
+        });
+    let evm_e8_ratio = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmE8CompressionRatio"))
+        .and_then(|n| n.as_f64())
+        .unwrap_or(0.0);
+    let evm_archive_bytes = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmArchiveBytes"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_archive_raw_bytes = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmArchiveRawBytes"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_healed_bytes = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmHealedBytes"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_bytecodes_cached = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmBytecodesCached"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_devp2p_peers = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("devp2pBondedPeers"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let evm_shard_id = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("shardId"))
+        .cloned()
+        .unwrap_or_else(|| json!(state.cfg.node_id));
+    let evm_chains_detail = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("chains"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let arch_local_hits = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmLocalHits"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let arch_cold_reads = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmColdReads"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let combined_local_hits = gw_evm_local_hits.max(arch_local_hits);
+    let combined_total = combined_local_hits.saturating_add(arch_cold_reads);
+    let evm_local_hit_rate_pct = if combined_total > 0 {
+        let pct = ((combined_local_hits as f64 / combined_total as f64) * 100.0).min(100.0);
+        (pct * 10.0).round() / 10.0
+    } else if evm_requests > 0 {
+        let pct = ((gw_evm_local_hits as f64 / evm_requests as f64) * 100.0).min(100.0);
+        (pct * 10.0).round() / 10.0
+    } else {
+        100.0
+    };
+
     Json(json!({
         "httpRequests": http_reqs,
         "wsConnections": m.total_ws_connections.load(Ordering::Relaxed),
@@ -735,8 +826,21 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "plane2Indexer": m.total_plane2_indexer.load(Ordering::Relaxed),
         "plane3Archive": m.total_plane3_archive.load(Ordering::Relaxed),
         "plane4SendTx": m.total_plane4_sendtx.load(Ordering::Relaxed),
-        "evmRequests": m.total_evm_requests.load(Ordering::Relaxed),
-        "evmCacheHits": m.total_evm_cache_hits.load(Ordering::Relaxed),
+        "evmRequests": evm_requests,
+        "evmCacheHits": evm_cache_hits,
+        "evmLocalHits": gw_evm_local_hits,
+        "evmLocalHitRatePct": evm_local_hit_rate_pct,
+        "evmShardId": evm_shard_id,
+        "evmChainsOwned": evm_chains_owned,
+        "evmOwnedChains": evm_owned_chains,
+        "evmChainsSynced": evm_chains_synced,
+        "evmE8CompressionRatio": evm_e8_ratio,
+        "evmArchiveBytes": evm_archive_bytes,
+        "evmArchiveRawBytes": evm_archive_raw_bytes,
+        "evmHealedBytes": evm_healed_bytes,
+        "evmBytecodesCached": evm_bytecodes_cached,
+        "evmDevp2pBondedPeers": evm_devp2p_peers,
+        "evmChains": evm_chains_detail,
         "totalCreditsSpent": total_credits_spent,
         "totalCreditsRemaining": total_credits_remaining,
         "x402UsdcMicroSettled": m.x402_usdc_micro_settled.load(Ordering::Relaxed),

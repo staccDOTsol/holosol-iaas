@@ -109,6 +109,7 @@ pub struct GwMetrics {
     pub total_plane4_sendtx: AtomicU64,
     pub total_evm_requests: AtomicU64,
     pub total_evm_cache_hits: AtomicU64,
+    pub total_evm_local_hits: AtomicU64,
     pub total_credits_spent: AtomicU64,
     pub x402_usdc_micro_settled: AtomicU64,
     pub x402_sol_lamports_settled: AtomicU64,
@@ -203,6 +204,10 @@ pub struct AppState {
     pub response_cache: Cache<String, CachedRpcBody>,
     /// Configured multi-chain EVM upstreams (`chain -> rpc_url`)
     pub evm_upstreams: BTreeMap<String, String>,
+    /// EVM chain slugs owned locally by this shard's `holo-evm-archive`
+    pub evm_local_chains: HashSet<String>,
+    /// Cached latest JSON snapshot from local `holo-evm-archive` `/stats`
+    pub evm_archive_stats: Mutex<Option<Value>>,
     /// Short-TTL & finalized-TTL cache for multi-chain EVM JSON-RPC responses
     pub evm_response_cache: Cache<String, CachedRpcBody>,
     pub metrics: GwMetrics,
@@ -301,6 +306,12 @@ impl AppState {
             .time_to_live(Duration::from_secs(65))
             .build();
         let evm_upstreams = cfg.parsed_evm_upstreams();
+        let evm_local_chains: HashSet<String> = cfg
+            .evm_local_chains
+            .iter()
+            .map(|s| holo_common::evm::normalize_evm_chain_slug(s))
+            .filter(|s| !s.is_empty())
+            .collect();
         let now_unix = chrono::Utc::now().timestamp();
         let metrics = GwMetrics::default();
         metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
@@ -327,6 +338,8 @@ impl AppState {
             rr_counter: AtomicUsize::new(0),
             response_cache,
             evm_upstreams,
+            evm_local_chains,
+            evm_archive_stats: Mutex::new(None),
             evm_response_cache,
             metrics,
             stream_hub,
@@ -1339,13 +1352,57 @@ impl AppState {
         }
     }
 
+    /// Polls local `holo-evm-archive` `/stats` so `GET /metrics` exposes live E8 shard telemetry.
+    pub async fn probe_evm_archive_stats_once(&self) {
+        let Some(ref base) = self.cfg.evm_archive_url else {
+            return;
+        };
+        let url = format!("{}/stats", base.trim_end_matches('/'));
+        if let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+            && let Ok(mut guard) = self.evm_archive_stats.lock()
+        {
+            *guard = Some(val);
+        }
+    }
+
+    pub fn evm_archive_stats_snapshot(&self) -> Option<Value> {
+        self.evm_archive_stats
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns whether `chain` is supported either locally on this shard's `holo-evm-archive`
+    /// or via configured `HOLO_EVM_UPSTREAMS`.
+    pub fn supports_evm_chain(&self, chain: &str) -> bool {
+        self.evm_local_chains.contains(chain) || self.evm_upstreams.contains_key(chain)
+    }
+
+    pub fn supported_evm_chains(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = self.evm_upstreams.keys().cloned().collect();
+        for c in &self.evm_local_chains {
+            set.insert(c.clone());
+        }
+        set.into_iter().collect()
+    }
+
     /// Background task: probes every Plane 1 leaf every 2s for `getHealth` + `getSlot` & drains lagging nodes (> max_slot_lag).
-    /// Also periodically flushes metrics + tenant snapshot every 30s so counters survive restarts.
+    /// Also polls local `holo-evm-archive` stats every 4s and flushes metrics + tenant snapshot every 30s.
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
             let mut ticks: u64 = 0;
             loop {
                 self.probe_leaves_once().await;
+                if ticks.is_multiple_of(2) {
+                    self.probe_evm_archive_stats_once().await;
+                }
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(15) {
                     self.save_snapshot();

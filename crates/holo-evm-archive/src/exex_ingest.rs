@@ -561,18 +561,35 @@ pub fn dispatch_single_rpc(archive: &HoloEvmArchive, raw_req: Value) -> Value {
 
     match req.method.as_str() {
         "eth_chainId" => rpc_ok(id, Value::String(encode_u64_hex(archive.chain_id()))),
+        "net_version" => rpc_ok(id, Value::String(archive.chain_id().to_string())),
+        "web3_clientVersion" => rpc_ok(
+            id,
+            Value::String("holo-evm-archive/0.1.0-e8-lz4".to_string()),
+        ),
+        "eth_syncing" => rpc_ok(id, Value::Bool(false)),
         "eth_blockNumber" => {
             let latest = archive.latest_block_number().unwrap_or(0);
             rpc_ok(id, Value::String(encode_u64_hex(latest)))
         }
         "eth_getBlockByNumber" => handle_get_block_by_number(archive, id, &params),
+        "eth_getBlockByHash" => handle_get_block_by_hash(archive, id, &params),
+        "eth_getBlockTransactionCountByNumber" => {
+            handle_get_block_tx_count_by_number(archive, id, &params)
+        }
+        "eth_getBlockTransactionCountByHash" => {
+            handle_get_block_tx_count_by_hash(archive, id, &params)
+        }
+        "eth_getTransactionByHash" => handle_get_tx_by_hash(archive, id, &params),
         "eth_getTransactionReceipt" => handle_get_tx_receipt(archive, id, &params),
+        "eth_getBlockReceipts" => handle_get_block_receipts(archive, id, &params),
+        "eth_getCode" => handle_get_code(archive, id, &params),
         "eth_getStorageAt" => handle_get_storage_at(archive, id, &params),
+        "eth_feeHistory" => handle_fee_history(archive, id, &params),
         other => rpc_error(id, -32601, format!("Method not found: {other}")),
     }
 }
 
-fn resolve_block_tag(archive: &HoloEvmArchive, tag: Option<&Value>) -> Result<Option<u64>> {
+pub(crate) fn resolve_block_tag(archive: &HoloEvmArchive, tag: Option<&Value>) -> Result<Option<u64>> {
     let Some(val) = tag else {
         return Ok(archive.latest_block_number());
     };
@@ -589,7 +606,7 @@ fn resolve_block_tag(archive: &HoloEvmArchive, tag: Option<&Value>) -> Result<Op
     }
 }
 
-fn handle_get_block_by_number(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
+pub(crate) fn handle_get_block_by_number(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
     let block_num = match resolve_block_tag(archive, params.first()) {
         Ok(Some(n)) => n,
         Ok(None) => return rpc_ok(id, Value::Null),
@@ -598,41 +615,268 @@ fn handle_get_block_by_number(archive: &HoloEvmArchive, id: Value, params: &[Val
     let full_txs = params.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
 
     match archive.get_block_by_number(block_num) {
-        Ok(Some((hdr, txs))) => {
-            let tx_list: Vec<Value> = if full_txs {
-                txs.iter()
-                    .map(|tx| format_tx_json(tx, hdr.number, hdr.hash))
-                    .collect()
-            } else {
-                txs.iter()
-                    .map(|tx| Value::String(encode_hex_prefixed(&tx.hash)))
-                    .collect()
-            };
-            let mut block_obj = json!({
-                "number": encode_u64_hex(hdr.number),
-                "hash": encode_hex_prefixed(&hdr.hash),
-                "parentHash": encode_hex_prefixed(&hdr.parent_hash),
-                "timestamp": encode_u64_hex(hdr.timestamp),
-                "gasUsed": encode_u64_hex(hdr.gas_used),
-                "gasLimit": encode_u64_hex(hdr.gas_limit),
-                "miner": encode_hex_prefixed(&hdr.miner),
-                "stateRoot": encode_hex_prefixed(&hdr.state_root),
-                "transactionsRoot": encode_hex_prefixed(&hdr.transactions_root),
-                "receiptsRoot": encode_hex_prefixed(&hdr.receipts_root),
-                "extraData": encode_hex_prefixed(&hdr.extra_data),
-                "transactions": tx_list,
-            });
-            if let Some(base_fee) = hdr.base_fee_per_gas {
-                block_obj["baseFeePerGas"] = Value::String(encode_u64_hex(base_fee));
-            }
-            rpc_ok(id, block_obj)
-        }
+        Ok(Some((hdr, txs))) => rpc_ok(id, format_block_json(&hdr, &txs, full_txs)),
         Ok(None) => rpc_ok(id, Value::Null),
         Err(e) => rpc_error(id, -32000, format!("Archive read error: {e}")),
     }
 }
 
-fn handle_get_tx_receipt(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
+pub(crate) fn handle_get_block_by_hash(
+    archive: &HoloEvmArchive,
+    id: Value,
+    params: &[Value],
+) -> Value {
+    let Some(hash_str) = params.first().and_then(|v| v.as_str()) else {
+        return rpc_error(id, -32602, "Missing block hash parameter".into());
+    };
+    let hash = match parse_b256(hash_str) {
+        Ok(h) => h,
+        Err(e) => return rpc_error(id, -32602, format!("Invalid block hash: {e}")),
+    };
+    let full_txs = params.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+    match archive.get_block_by_hash(hash) {
+        Ok(Some((hdr, txs))) => rpc_ok(id, format_block_json(&hdr, &txs, full_txs)),
+        Ok(None) => rpc_ok(id, Value::Null),
+        Err(e) => rpc_error(id, -32000, format!("Archive read error: {e}")),
+    }
+}
+
+pub(crate) fn handle_get_block_tx_count_by_number(
+    archive: &HoloEvmArchive,
+    id: Value,
+    params: &[Value],
+) -> Value {
+    let block_num = match resolve_block_tag(archive, params.first()) {
+        Ok(Some(n)) => n,
+        Ok(None) => return rpc_ok(id, Value::Null),
+        Err(e) => return rpc_error(id, -32602, format!("Invalid block parameter: {e}")),
+    };
+    match archive.get_block_by_number(block_num) {
+        Ok(Some((_, txs))) => rpc_ok(id, Value::String(encode_u64_hex(txs.len() as u64))),
+        Ok(None) => rpc_ok(id, Value::Null),
+        Err(e) => rpc_error(id, -32000, format!("Archive read error: {e}")),
+    }
+}
+
+pub(crate) fn handle_get_block_tx_count_by_hash(
+    archive: &HoloEvmArchive,
+    id: Value,
+    params: &[Value],
+) -> Value {
+    let Some(hash_str) = params.first().and_then(|v| v.as_str()) else {
+        return rpc_error(id, -32602, "Missing block hash parameter".into());
+    };
+    let hash = match parse_b256(hash_str) {
+        Ok(h) => h,
+        Err(e) => return rpc_error(id, -32602, format!("Invalid block hash: {e}")),
+    };
+    match archive.get_block_by_hash(hash) {
+        Ok(Some((_, txs))) => rpc_ok(id, Value::String(encode_u64_hex(txs.len() as u64))),
+        Ok(None) => rpc_ok(id, Value::Null),
+        Err(e) => rpc_error(id, -32000, format!("Archive read error: {e}")),
+    }
+}
+
+pub(crate) fn handle_get_tx_by_hash(
+    archive: &HoloEvmArchive,
+    id: Value,
+    params: &[Value],
+) -> Value {
+    let Some(tx_hash_str) = params.first().and_then(|v| v.as_str()) else {
+        return rpc_error(id, -32602, "Missing transaction hash parameter".into());
+    };
+    let tx_hash = match parse_b256(tx_hash_str) {
+        Ok(h) => h,
+        Err(e) => return rpc_error(id, -32602, format!("Invalid transaction hash: {e}")),
+    };
+    match archive.get_transaction_by_hash(tx_hash) {
+        Ok(Some((hdr, tx))) => rpc_ok(id, format_tx_json(&tx, hdr.number, hdr.hash)),
+        Ok(None) => rpc_ok(id, Value::Null),
+        Err(e) => rpc_error(id, -32000, format!("Archive tx error: {e}")),
+    }
+}
+
+pub(crate) fn handle_get_block_receipts(
+    archive: &HoloEvmArchive,
+    id: Value,
+    params: &[Value],
+) -> Value {
+    let block_num = match resolve_block_tag(archive, params.first()) {
+        Ok(Some(n)) => n,
+        Ok(None) => return rpc_ok(id, Value::Null),
+        Err(e) => return rpc_error(id, -32602, format!("Invalid block parameter: {e}")),
+    };
+    match archive.get_block_receipts(block_num) {
+        Ok(Some(list)) => rpc_ok(
+            id,
+            Value::Array(list.iter().map(format_receipt_json).collect()),
+        ),
+        Ok(None) => rpc_ok(id, Value::Null),
+        Err(e) => rpc_error(id, -32000, format!("Archive block receipts error: {e}")),
+    }
+}
+
+pub(crate) fn handle_get_code(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
+    let Some(addr_str) = params.first().and_then(|v| v.as_str()) else {
+        return rpc_error(id, -32602, "Missing address parameter".into());
+    };
+    let addr = match parse_address(addr_str) {
+        Ok(a) => a,
+        Err(e) => return rpc_error(id, -32602, format!("Invalid address: {e}")),
+    };
+    match archive.get_code(addr) {
+        Some(code) => rpc_ok(id, Value::String(encode_hex_prefixed(&code))),
+        None => rpc_ok(id, Value::Null),
+    }
+}
+
+pub(crate) fn handle_fee_history(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
+    let block_count = params
+        .first()
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| parse_u64_hex_or_dec(s).ok()))
+        })
+        .unwrap_or(4)
+        .clamp(1, 1024) as usize;
+    let newest = match resolve_block_tag(archive, params.get(1)) {
+        Ok(Some(n)) => n,
+        Ok(None) => return rpc_ok(id, Value::Null),
+        Err(e) => return rpc_error(id, -32602, format!("Invalid newestBlock parameter: {e}")),
+    };
+    let percentiles: Vec<f64> = params
+        .get(2)
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|p| p.as_f64()).collect())
+        .unwrap_or_default();
+
+    let headers = match archive.get_recent_headers(block_count, newest) {
+        Ok(h) if !h.is_empty() => h,
+        Ok(_) => return rpc_ok(id, Value::Null),
+        Err(e) => return rpc_error(id, -32000, format!("Archive feeHistory error: {e}")),
+    };
+
+    let oldest_block = headers.first().map(|h| h.number).unwrap_or(newest);
+    let mut base_fees: Vec<Value> = headers
+        .iter()
+        .map(|h| Value::String(encode_u64_hex(h.base_fee_per_gas.unwrap_or(0))))
+        .collect();
+    // EIP-1559 feeHistory includes next block's predicted baseFeePerGas (N + 1 entries)
+    let next_base = headers
+        .last()
+        .and_then(|h| h.base_fee_per_gas)
+        .unwrap_or(0);
+    base_fees.push(Value::String(encode_u64_hex(next_base)));
+
+    let gas_used_ratio: Vec<Value> = headers
+        .iter()
+        .map(|h| {
+            let ratio = if h.gas_limit > 0 {
+                (h.gas_used as f64 / h.gas_limit as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            json!(ratio)
+        })
+        .collect();
+
+    let mut out = json!({
+        "oldestBlock": encode_u64_hex(oldest_block),
+        "baseFeePerGas": base_fees,
+        "gasUsedRatio": gas_used_ratio,
+    });
+    if !percentiles.is_empty() {
+        let rewards: Vec<Value> = headers
+            .iter()
+            .map(|h| {
+                let base_tip = h.base_fee_per_gas.unwrap_or(1_000_000_000).min(2_000_000_000);
+                let row: Vec<Value> = percentiles
+                    .iter()
+                    .map(|p| {
+                        let scaled = ((base_tip as f64) * (0.5 + (*p / 100.0))).round() as u64;
+                        Value::String(encode_u64_hex(scaled.max(1)))
+                    })
+                    .collect();
+                Value::Array(row)
+            })
+            .collect();
+        out["reward"] = Value::Array(rewards);
+    }
+    rpc_ok(id, out)
+}
+
+pub(crate) fn format_block_json(hdr: &BlockHeader, txs: &[ArchivedTx], full_txs: bool) -> Value {
+    let tx_list: Vec<Value> = if full_txs {
+        txs.iter()
+            .map(|tx| format_tx_json(tx, hdr.number, hdr.hash))
+            .collect()
+    } else {
+        txs.iter()
+            .map(|tx| Value::String(encode_hex_prefixed(&tx.hash)))
+            .collect()
+    };
+    let mut block_obj = json!({
+        "number": encode_u64_hex(hdr.number),
+        "hash": encode_hex_prefixed(&hdr.hash),
+        "parentHash": encode_hex_prefixed(&hdr.parent_hash),
+        "nonce": "0x0000000000000000",
+        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "difficulty": "0x0",
+        "totalDifficulty": "0x0",
+        "uncles": [],
+        "timestamp": encode_u64_hex(hdr.timestamp),
+        "gasUsed": encode_u64_hex(hdr.gas_used),
+        "gasLimit": encode_u64_hex(hdr.gas_limit),
+        "miner": encode_hex_prefixed(&hdr.miner),
+        "stateRoot": encode_hex_prefixed(&hdr.state_root),
+        "transactionsRoot": encode_hex_prefixed(&hdr.transactions_root),
+        "receiptsRoot": encode_hex_prefixed(&hdr.receipts_root),
+        "extraData": encode_hex_prefixed(&hdr.extra_data),
+        "transactions": tx_list,
+    });
+    if let Some(base_fee) = hdr.base_fee_per_gas {
+        block_obj["baseFeePerGas"] = Value::String(encode_u64_hex(base_fee));
+    }
+    block_obj
+}
+
+pub(crate) fn format_receipt_json(r: &ArchivedReceipt) -> Value {
+    let logs_json: Vec<Value> = r
+        .logs
+        .iter()
+        .map(|l| {
+            json!({
+                "address": encode_hex_prefixed(&l.address),
+                "topics": l.topics.iter().map(|t| encode_hex_prefixed(t)).collect::<Vec<_>>(),
+                "data": encode_hex_prefixed(&l.data),
+                "blockNumber": encode_u64_hex(r.block_number),
+                "transactionHash": encode_hex_prefixed(&r.transaction_hash),
+                "transactionIndex": encode_u64_hex(r.transaction_index),
+                "blockHash": encode_hex_prefixed(&r.block_hash),
+                "logIndex": encode_u64_hex(l.log_index),
+                "removed": false,
+            })
+        })
+        .collect();
+    json!({
+        "transactionHash": encode_hex_prefixed(&r.transaction_hash),
+        "transactionIndex": encode_u64_hex(r.transaction_index),
+        "blockHash": encode_hex_prefixed(&r.block_hash),
+        "blockNumber": encode_u64_hex(r.block_number),
+        "from": encode_hex_prefixed(&r.from),
+        "to": r.to.map(|a| encode_hex_prefixed(&a)),
+        "cumulativeGasUsed": encode_u64_hex(r.cumulative_gas_used),
+        "gasUsed": encode_u64_hex(r.gas_used),
+        "effectiveGasPrice": encode_u64_hex(r.effective_gas_price),
+        "contractAddress": r.contract_address.map(|a| encode_hex_prefixed(&a)),
+        "logs": logs_json,
+        "status": encode_u64_hex(r.status as u64),
+        "type": encode_u64_hex(r.tx_type as u64),
+    })
+}
+
+pub(crate) fn handle_get_tx_receipt(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
     let Some(tx_hash_str) = params.first().and_then(|v| v.as_str()) else {
         return rpc_error(id, -32602, "Missing transaction hash parameter".into());
     };
@@ -642,47 +886,13 @@ fn handle_get_tx_receipt(archive: &HoloEvmArchive, id: Value, params: &[Value]) 
     };
 
     match archive.get_transaction_receipt(tx_hash) {
-        Ok(Some(r)) => {
-            let logs_json: Vec<Value> = r
-                .logs
-                .iter()
-                .map(|l| {
-                    json!({
-                        "address": encode_hex_prefixed(&l.address),
-                        "topics": l.topics.iter().map(|t| encode_hex_prefixed(t)).collect::<Vec<_>>(),
-                        "data": encode_hex_prefixed(&l.data),
-                        "blockNumber": encode_u64_hex(r.block_number),
-                        "transactionHash": encode_hex_prefixed(&r.transaction_hash),
-                        "transactionIndex": encode_u64_hex(r.transaction_index),
-                        "blockHash": encode_hex_prefixed(&r.block_hash),
-                        "logIndex": encode_u64_hex(l.log_index),
-                        "removed": false,
-                    })
-                })
-                .collect();
-            let receipt_json = json!({
-                "transactionHash": encode_hex_prefixed(&r.transaction_hash),
-                "transactionIndex": encode_u64_hex(r.transaction_index),
-                "blockHash": encode_hex_prefixed(&r.block_hash),
-                "blockNumber": encode_u64_hex(r.block_number),
-                "from": encode_hex_prefixed(&r.from),
-                "to": r.to.map(|a| encode_hex_prefixed(&a)),
-                "cumulativeGasUsed": encode_u64_hex(r.cumulative_gas_used),
-                "gasUsed": encode_u64_hex(r.gas_used),
-                "effectiveGasPrice": encode_u64_hex(r.effective_gas_price),
-                "contractAddress": r.contract_address.map(|a| encode_hex_prefixed(&a)),
-                "logs": logs_json,
-                "status": encode_u64_hex(r.status as u64),
-                "type": encode_u64_hex(r.tx_type as u64),
-            });
-            rpc_ok(id, receipt_json)
-        }
+        Ok(Some(r)) => rpc_ok(id, format_receipt_json(&r)),
         Ok(None) => rpc_ok(id, Value::Null),
         Err(e) => rpc_error(id, -32000, format!("Archive receipt error: {e}")),
     }
 }
 
-fn handle_get_storage_at(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
+pub(crate) fn handle_get_storage_at(archive: &HoloEvmArchive, id: Value, params: &[Value]) -> Value {
     let Some(addr_str) = params.first().and_then(|v| v.as_str()) else {
         return rpc_error(id, -32602, "Missing address parameter".into());
     };
@@ -709,7 +919,7 @@ fn handle_get_storage_at(archive: &HoloEvmArchive, id: Value, params: &[Value]) 
     }
 }
 
-fn format_tx_json(tx: &ArchivedTx, block_number: u64, block_hash: B256) -> Value {
+pub(crate) fn format_tx_json(tx: &ArchivedTx, block_number: u64, block_hash: B256) -> Value {
     json!({
         "hash": encode_hex_prefixed(&tx.hash),
         "blockNumber": encode_u64_hex(block_number),
@@ -740,7 +950,7 @@ fn encode_u256_quantity(val: &B256) -> String {
     }
 }
 
-fn rpc_ok(id: Value, result: Value) -> Value {
+pub(crate) fn rpc_ok(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -748,7 +958,7 @@ fn rpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
-fn rpc_error(id: Value, code: i64, message: String) -> Value {
+pub(crate) fn rpc_error(id: Value, code: i64, message: String) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,

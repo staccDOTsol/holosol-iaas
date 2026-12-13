@@ -3,7 +3,7 @@ use crate::{
         build_rpc_payment_required, outcome_to_payment_response, resolve_siwx_header,
         verify_and_settle,
     },
-    http_rpc::{RpcQuery, extract_api_key, extract_payment_header},
+    http_rpc::{RpcQuery, extract_api_key, extract_payment_header, is_fleet_authorized},
     state::{AppState, CachedRpcBody},
 };
 use axum::{
@@ -17,7 +17,8 @@ use futures_util::future::join_all;
 use holo_common::{
     evm::{
         classify_evm_method, evm_admission_floor_credits, evm_cache_ttl_ms,
-        is_cacheable_evm_response, known_evm_chain_id, supports_evm_archive_fallback,
+        is_cacheable_evm_response, known_evm_chain_id, normalize_evm_chain_slug,
+        supports_evm_archive_fallback,
     },
     rpc::{
         JsonRpcPayload, JsonRpcRequest, MAX_JSONRPC_BATCH, dynamic_execution_credits,
@@ -53,9 +54,9 @@ pub async fn handle_evm_rpc_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let chain = chain_raw.trim().to_ascii_lowercase();
-    if !state.evm_upstreams.contains_key(&chain) {
-        let supported: Vec<&String> = state.evm_upstreams.keys().collect();
+    let chain = normalize_evm_chain_slug(&chain_raw);
+    if !state.supports_evm_chain(&chain) {
+        let supported = state.supported_evm_chains();
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -124,6 +125,35 @@ pub async fn handle_evm_rpc_post(
 
     let admission_floor = evm_admission_floor_credits(&payload);
     let methods_summary = payload.summary_methods();
+
+    // Fast path: internal fleet token bypasses x402 billing while serving local-E8-first sharded EVM RPC
+    if is_fleet_authorized(&state, &headers, &query) {
+        let fallback_upstream = state.pick_evm_upstream(&chain, None);
+        let t0 = Instant::now();
+        let routed =
+            dispatch_evm_payload(&state, &chain, fallback_upstream.as_deref(), &payload).await;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let resp_bytes = routed.body.len();
+        let mut resp = Response::new(axum::body::Body::from(routed.body));
+        *resp.status_mut() = StatusCode::OK;
+        let hdrs = resp.headers_mut();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        hdrs.insert("x-holosol-caller", HeaderValue::from_static("stacc-fleet"));
+        if let Ok(v) = HeaderValue::from_str(&chain) {
+            hdrs.insert("x-holosol-chain", v);
+        }
+        hdrs.insert(
+            "x-holosol-plane",
+            HeaderValue::from_static(routed.plane_label),
+        );
+        if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
+            hdrs.insert("x-holosol-exec-us", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&resp_bytes.to_string()) {
+            hdrs.insert("x-holosol-resp-bytes", v);
+        }
+        return resp;
+    }
 
     // Step 1: Identify caller via API key, Bearer token, or `SIGN-IN-WITH-X`
     let mut active_key = extract_api_key(&headers, &query);
@@ -236,21 +266,24 @@ pub async fn handle_evm_rpc_post(
         }
     }
 
-    let Some(upstream_url) = state.pick_evm_upstream(&chain, active_key.as_deref()) else {
+    let upstream_url = state.pick_evm_upstream(&chain, active_key.as_deref());
+    if upstream_url.is_none()
+        && !(state.cfg.evm_archive_url.is_some() && state.evm_local_chains.contains(&chain))
+    {
         return (
             StatusCode::NOT_FOUND,
             Json(jsonrpc_error(
                 payload.first_id(),
                 -32601,
-                format!("No upstream configured for EVM chain '{chain}'"),
+                format!("No local archive or upstream configured for EVM chain '{chain}'"),
             )),
         )
             .into_response();
-    };
+    }
 
-    // Step 4: Execute EVM RPC call(s) with short-TTL / finalized `moka` cache & measure real work
+    // Step 4: Execute EVM RPC call(s) with local `holo-evm-archive` FIRST + short-TTL/finalized `moka` cache
     let t0 = Instant::now();
-    let routed = dispatch_evm_payload(&state, &chain, &upstream_url, &payload).await;
+    let routed = dispatch_evm_payload(&state, &chain, upstream_url.as_deref(), &payload).await;
     let elapsed_us = t0.elapsed().as_micros() as u64;
     let resp_bytes = routed.body.len();
 
@@ -313,20 +346,63 @@ pub async fn handle_evm_rpc_post(
     resp
 }
 
-/// `GET /evm/{chain}/health` — probes the configured EVM chain upstream via `eth_blockNumber`.
+/// `GET /evm/{chain}/health` — probes local `holo-evm-archive` FIRST for owned shard chains,
+/// falling back to the configured EVM upstream via `eth_blockNumber`.
 pub async fn handle_evm_health(
     State(state): State<Arc<AppState>>,
     Path(chain_raw): Path<String>,
 ) -> Response {
-    let chain = chain_raw.trim().to_ascii_lowercase();
-    let Some(upstream_url) = state.evm_upstreams.get(&chain) else {
-        let supported: Vec<&String> = state.evm_upstreams.keys().collect();
+    let chain = normalize_evm_chain_slug(&chain_raw);
+    if !state.supports_evm_chain(&chain) {
+        let supported = state.supported_evm_chains();
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "status": "unknown_chain",
                 "chain": chain,
                 "supportedChains": supported,
+            })),
+        )
+            .into_response();
+    }
+
+    // Prefer local sovereign `holo-evm-archive` health for chains owned by this shard!
+    if state.evm_local_chains.contains(&chain)
+        && let Some(ref archive_base) = state.cfg.evm_archive_url
+    {
+        let health_url = format!("{}/evm/{chain}/health", archive_base.trim_end_matches('/'));
+        let t0 = Instant::now();
+        if let Ok(r) = state
+            .http
+            .get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            let is_ok = r.status().is_success();
+            if let Ok(mut v) = r.json::<Value>().await {
+                let rtt_ms = t0.elapsed().as_millis() as u64;
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("rttMs".into(), json!(rtt_ms));
+                }
+                let status = if is_ok {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                return (status, Json(v)).into_response();
+            }
+        }
+    }
+
+    let Some(upstream_url) = state.evm_upstreams.get(&chain) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "degraded",
+                "chain": chain,
+                "chainId": known_evm_chain_id(&chain),
+                "error": "local holo-evm-archive unavailable and no fallback upstream",
             })),
         )
             .into_response();
@@ -339,13 +415,17 @@ pub async fn handle_evm_health(
         "params": []
     });
     let t0 = Instant::now();
-    let res = state
+    let mut req_builder = state
         .http
         .post(upstream_url)
         .timeout(Duration::from_secs(5))
-        .json(&probe_body)
-        .send()
-        .await;
+        .json(&probe_body);
+    if upstream_url.contains(".holosol.xyz")
+        && let Some(ref tok) = state.cfg.fleet_token
+    {
+        req_builder = req_builder.header("x-holosol-fleet-token", tok.trim());
+    }
+    let res = req_builder.send().await;
     let rtt_ms = t0.elapsed().as_millis() as u64;
     let chain_id = known_evm_chain_id(&chain);
 
@@ -460,7 +540,7 @@ fn build_evm_402_response(
 async fn dispatch_evm_payload(
     state: &Arc<AppState>,
     chain: &str,
-    upstream_url: &str,
+    upstream_url: Option<&str>,
     payload: &JsonRpcPayload,
 ) -> EvmRoutedResult {
     match payload {
@@ -491,7 +571,7 @@ async fn dispatch_evm_payload(
 async fn dispatch_evm_single(
     state: &Arc<AppState>,
     chain: &str,
-    upstream_url: &str,
+    upstream_url: Option<&str>,
     req: &JsonRpcRequest,
 ) -> EvmRoutedResult {
     // 1. Short-TTL & finalized response cache keyed by `evm:{chain}:{method}:{params}`
@@ -505,6 +585,10 @@ async fn dispatch_evm_single(
                 .metrics
                 .total_evm_cache_hits
                 .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .total_evm_local_hits
+                .fetch_add(1, Ordering::Relaxed);
             if let Ok(mut v) = serde_json::from_slice::<Value>(&hit.body) {
                 v["id"] = req.id.clone();
                 if let Ok(patched) = serde_json::to_vec(&v) {
@@ -517,7 +601,7 @@ async fn dispatch_evm_single(
             }
         }
 
-        let res = execute_evm_upstream(state, upstream_url, req).await;
+        let res = execute_evm_routed(state, chain, upstream_url, req).await;
         if is_cacheable_evm_response(&req.method, &res.body) {
             state
                 .evm_response_cache
@@ -533,20 +617,63 @@ async fn dispatch_evm_single(
         return res;
     }
 
-    // 2. Uncacheable methods (`eth_sendRawTransaction`, `eth_getLogs`, `debug_trace*`, mutable reads): direct forward
-    execute_evm_upstream(state, upstream_url, req).await
+    // 2. Uncacheable methods (`eth_sendRawTransaction`, `eth_getLogs`, `debug_trace*`, mutable reads): local-archive-first or forward
+    execute_evm_routed(state, chain, upstream_url, req).await
 }
 
-async fn execute_evm_upstream(
+async fn execute_evm_routed(
     state: &Arc<AppState>,
-    upstream_url: &str,
+    chain: &str,
+    upstream_url: Option<&str>,
     req: &JsonRpcRequest,
 ) -> EvmRoutedResult {
+    // Primary sovereign path: local `holo-evm-archive` on this shard (zero upstream RPC calls on hot path!)
+    if state.evm_local_chains.contains(chain)
+        && let Some(ref archive_base) = state.cfg.evm_archive_url
+    {
+        let local_url = format!("{}/evm/{chain}", archive_base.trim_end_matches('/'));
+        if let Some((body, is_local_e8)) = post_local_archive_rpc(state, &local_url, req).await
+            && !is_transport_error_body(&body)
+        {
+            if is_local_e8 {
+                state
+                    .metrics
+                    .total_evm_local_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return EvmRoutedResult {
+                body,
+                plane_label: if is_local_e8 {
+                    "evm-e8-local"
+                } else {
+                    "evm-e8-hedged"
+                },
+                cache_hit: false,
+            };
+        }
+    }
+
+    let Some(url) = upstream_url else {
+        return EvmRoutedResult {
+            body: Bytes::from(
+                serde_json::to_vec(&jsonrpc_error(
+                    req.id.clone(),
+                    -32603,
+                    format!("local holo-evm-archive unavailable for '{chain}'"),
+                ))
+                .unwrap(),
+            ),
+            plane_label: classify_evm_method(&req.method).label(),
+            cache_hit: false,
+        };
+    };
+
     let plane = classify_evm_method(&req.method);
-    let primary_body = post_evm_json_rpc(state, upstream_url, req).await;
+    let primary_body = post_evm_json_rpc(state, url, req).await;
 
     // Optional archival fallback to Holosol E8 EVM archive (`holo-evm-archive`) when configured
     if let Some(ref archive_url) = state.cfg.evm_archive_url
+        && !state.evm_local_chains.contains(chain)
         && supports_evm_archive_fallback(&req.method)
         && should_fallback_evm_archive(&primary_body)
     {
@@ -565,6 +692,45 @@ async fn execute_evm_upstream(
         plane_label: plane.label(),
         cache_hit: false,
     }
+}
+
+fn is_transport_error_body(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return true;
+    };
+    v.get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(|c| c.as_i64())
+        == Some(-32603)
+}
+
+async fn post_local_archive_rpc(
+    state: &Arc<AppState>,
+    url: &str,
+    req: &JsonRpcRequest,
+) -> Option<(Bytes, bool)> {
+    let resp = state
+        .http
+        .post(url)
+        .timeout(Duration::from_secs(6))
+        .json(req)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let is_local_e8 = resp
+        .headers()
+        .get("x-holo-archive-source")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s == "local-e8")
+        .unwrap_or(false);
+    let body = resp.bytes().await.ok()?;
+    if body.is_empty() {
+        return None;
+    }
+    Some((body, is_local_e8))
 }
 
 fn should_fallback_evm_archive(body: &[u8]) -> bool {
@@ -587,7 +753,13 @@ fn should_fallback_evm_archive(body: &[u8]) -> bool {
 }
 
 async fn post_evm_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcRequest) -> Bytes {
-    match state.http.post(url).json(req).send().await {
+    let mut rb = state.http.post(url).json(req);
+    if url.contains(".holosol.xyz")
+        && let Some(ref tok) = state.cfg.fleet_token
+    {
+        rb = rb.header("x-holosol-fleet-token", tok.trim());
+    }
+    match rb.send().await {
         Ok(resp) => match resp.bytes().await {
             Ok(b) if !b.is_empty() => b,
             Ok(_) => Bytes::from(
@@ -1186,6 +1358,113 @@ mod tests {
             .unwrap();
         assert_eq!(follow_resp.status(), StatusCode::OK);
         assert_eq!(follow_resp.headers().get("x-holosol-plane").unwrap(), "evm-cache");
+
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn evm_local_archive_first_and_fleet_bypass_work() {
+        let local_hits = Arc::new(AtomicU64::new(0));
+        let local_hits_c = local_hits.clone();
+        let archive_app = Router::new()
+            .route(
+                "/evm/{chain}",
+                post(move |Path(_chain): Path<String>, Json(req): Json<JsonRpcRequest>| {
+                    let hits = local_hits_c.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let res = match req.method.as_str() {
+                            "eth_blockNumber" => json!("0x1963a80"),
+                            "eth_chainId" => json!("0x1"),
+                            _ => Value::Null,
+                        };
+                        let mut resp = Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": res
+                        }))
+                        .into_response();
+                        resp.headers_mut().insert(
+                            "x-holo-archive-source",
+                            HeaderValue::from_static("local-e8"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/evm/{chain}/health",
+                get(|Path(chain): Path<String>| async move {
+                    Json(json!({
+                        "status": "ok",
+                        "source": "holo-evm-archive",
+                        "chain": chain,
+                        "chainId": 1,
+                        "blockNumber": 26622592,
+                        "blockNumberHex": "0x1963a80"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, archive_app).await;
+        });
+
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.evm_upstreams = "".into();
+        cfg.evm_archive_url = Some(format!("http://{addr}"));
+        cfg.evm_local_chains = vec!["ethereum".into()];
+        cfg.fleet_token = Some("test-fleet-tok".into());
+        cfg.dev_offline_settle = true;
+        cfg.state_path = format!(
+            "/tmp/holo-gw-evm-local-test-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/evm/{chain}", post(handle_evm_rpc_post))
+            .route("/evm/{chain}/health", get(handle_evm_health))
+            .with_state(state.clone());
+
+        // Fleet token bypass hits local holo-evm-archive directly with ZERO external upstream!
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/evm/ethereum")
+                    .header("x-holosol-fleet-token", "test-fleet-tok")
+                    .body(axum::body::Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("x-holosol-caller").unwrap(), "stacc-fleet");
+        assert_eq!(r.headers().get("x-holosol-plane").unwrap(), "evm-e8-local");
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+
+        // Local health endpoint reports holo-evm-archive source!
+        let h = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/evm/ethereum/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::OK);
+        let h_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(h.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(h_json["source"], "holo-evm-archive");
+        assert_eq!(h_json["blockNumber"], 26622592);
 
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }

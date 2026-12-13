@@ -216,13 +216,35 @@ pub fn parse_evm_upstreams(spec: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// Returns the well-known EIP-155 chain ID for built-in EVM chain slugs.
-pub fn known_evm_chain_id(chain: &str) -> Option<u64> {
+/// Normalizes EVM chain slug aliases (`4663` -> `robinhood`, `bsc` -> `bnb`, etc.).
+pub fn normalize_evm_chain_slug(chain: &str) -> String {
     match chain.trim().to_ascii_lowercase().as_str() {
+        "4663" => "robinhood".to_string(),
+        "bsc" => "bnb".to_string(),
+        "eth" => "ethereum".to_string(),
+        "arb" => "arbitrum".to_string(),
+        "op" => "optimism".to_string(),
+        "avax" => "avalanche".to_string(),
+        "matic" => "polygon".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns the well-known EIP-155 chain ID for all 13 built-in EVM chain slugs (+ aliases).
+pub fn known_evm_chain_id(chain: &str) -> Option<u64> {
+    match normalize_evm_chain_slug(chain).as_str() {
         "ethereum" => Some(1),
+        "optimism" => Some(10),
+        "bnb" => Some(56),
+        "polygon" => Some(137),
+        "monad" => Some(143),
+        "xlayer" => Some(196),
+        "hyperevm" => Some(999),
+        "sei" => Some(1329),
+        "robinhood" => Some(4663),
         "base" => Some(8453),
         "arbitrum" => Some(42161),
-        "hyperevm" => Some(999),
+        "avalanche" => Some(43114),
         "elysium" => Some(99901),
         _ => None,
     }
