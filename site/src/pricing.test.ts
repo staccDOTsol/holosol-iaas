@@ -37,6 +37,7 @@ import {
   executeAutoSplitGetBlocks,
   handleRpcPost,
   hydrateTelemetryFromKv,
+  ingestUpstreamFunnelDelta,
   persistTelemetryToKv,
   probeTreasuryOnchainSettlements,
   recordFunnelDropoff,
@@ -1533,6 +1534,25 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       const pngBytes = new Uint8Array(await rPng.arrayBuffer());
       expect(pngBytes.byteLength).toBeGreaterThan(5000);
       expect(Array.from(pngBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+      // #381: Rolling 15m external funnel survives lt-1 log truncate AND pmf.external.challenges402PerHr === funnel.external.challenged402PerHr
+      const rtTrunc = createEdgeRuntime();
+      const t0 = Date.now();
+      const s1 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 50, challenged_402: 140, no_retry_after_402: 30 }, t0);
+      expect(s1.challenged_402).toBe(140);
+      // Simulate lt-1 log truncate dropping upstream counter 140 -> 1
+      const s2 = ingestUpstreamFunnelDelta(rtTrunc, { discovered: 2, challenged_402: 1, no_retry_after_402: 1 }, t0 + 10_000);
+      expect(s2.challenged_402).toBe(141);
+      expect(s2.discovered).toBe(52);
+
+      // Verify PMF card & Funnel Strip rate invariant on /api/fleet-stats
+      const rFsInv = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats?fresh=1"), TEST_ENV);
+      const jFsInv = (await rFsInv.json()) as {
+        pmf: { external: { challenges402PerHr: number } };
+        funnel: { external: { challenged402PerHr: number }; ratesPerHr: { challenged402PerHr: number } };
+      };
+      expect(jFsInv.pmf.external.challenges402PerHr).toBe(jFsInv.funnel.ratesPerHr.challenged402PerHr);
+      expect(jFsInv.pmf.external.challenges402PerHr).toBe(jFsInv.funnel.external.challenged402PerHr);
     } finally {
       globalThis.fetch = origFetch;
     }

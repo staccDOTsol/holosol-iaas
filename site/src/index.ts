@@ -48,6 +48,7 @@ import {
   getMethodFeesSnapshot,
   handleRpcPost,
   hydrateTelemetryFromKv,
+  ingestUpstreamFunnelDelta,
   persistTelemetryToKv,
   probeHeliusEdgeHealth,
   probeTreasuryOnchainSettlements,
@@ -1100,18 +1101,32 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     1,
     Math.round(liveBurnUsdPerHr / (pricing.liveUsdPerCredit * DEFAULT_PRICING_CONFIG.avgCreditsPerReq))
   );
-  // Rolling time-weighted window (clamped 15m..60m) so every headline rate is sustained /hr, never arbitrary since-boot totals
-  const observedElapsedHrs =
-    earliestStartedAtUnix > 0 && nowUnix > earliestStartedAtUnix
-      ? (nowUnix - earliestStartedAtUnix) / 3600
-      : 0.25;
-  const rollingWindowHrs = Math.max(0.25, Math.min(1.0, observedElapsedHrs));
-  const rollingWindowMinutes = Math.round(rollingWindowHrs * 60);
+  // Single unified monotonic 15m rolling window for BOTH PMF External and Funnel Strip (resilient to lt-1 log truncates!)
+  const rollingWindowMinutes = 15;
+  const rollingWindowHrs = rollingWindowMinutes / 60;
+  const unifiedUpstreamInput: UpstreamExternalFunnel = {
+    ...mergedUpstreamFunnel,
+    challenged_402: Math.max(mergedUpstreamFunnel.challenged_402 ?? 0, upstreamExtChallenges),
+    settled_200: Math.max(mergedUpstreamFunnel.settled_200 ?? 0, upstreamExtPaid),
+  };
+  const rollingUpstream15m = ingestUpstreamFunnelDelta(runtime, unifiedUpstreamInput, nowMs);
+  const rollingFunnelUpstream: UpstreamExternalFunnel = {
+    ...unifiedUpstreamInput,
+    ...rollingUpstream15m,
+  };
+  const baseFunnel = buildFunnelSnapshot(runtime, rollingFunnelUpstream);
+  const unifiedExtChallenges402 = baseFunnel.external.challenged_402;
+  const unifiedExtPaidCalls = Math.max(extPaidCalls, baseFunnel.external.settled_200);
+  const unifiedExtReqs = Math.max(extReqs, unifiedExtChallenges402 + unifiedExtPaidCalls);
+  const unifiedExtConvPct =
+    unifiedExtChallenges402 > 0
+      ? Number(((unifiedExtPaidCalls / unifiedExtChallenges402) * 100).toFixed(2))
+      : 0;
 
-  const extReqsPerHr = Number((extReqs / rollingWindowHrs).toFixed(1));
-  const extChallenges402PerHr = Number((extChallenges402 / rollingWindowHrs).toFixed(1));
+  const extReqsPerHr = Number((unifiedExtReqs / rollingWindowHrs).toFixed(1));
+  const extChallenges402PerHr = Number((unifiedExtChallenges402 / rollingWindowHrs).toFixed(1));
   const extChallenges402Rps = Number((extChallenges402PerHr / 3600).toFixed(3));
-  const extPaidCallsPerHr = Number((extPaidCalls / rollingWindowHrs).toFixed(1));
+  const extPaidCallsPerHr = Number((unifiedExtPaidCalls / rollingWindowHrs).toFixed(1));
   const extProjected24hUsd = Number((extRevUsdPerHr * 24).toFixed(4));
   const extActiveCallersPerHr = runtime.metrics.external.uniqueCallerHashes.size + upstreamExtUniqueCallers;
 
@@ -1137,17 +1152,20 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     incumbentFormula: `Fly perf-8x 16GB ($${FTL_FLY_PERF_8X_USD_MO}/mo) + Helius Biz Stream ($${FTL_HELIUS_BIZ_STREAM_USD_MO}/mo) + ${ftlRaw.mibPerHr.toFixed(1)} MiB/hr * 730 / 1024 * $${FTL_EGRESS_USD_PER_GB}/GB ($${egressOverageUsdPerMo.toFixed(2)}/mo) = $${incumbentUsdPerMo}/mo`,
   };
 
-  const baseFunnel = buildFunnelSnapshot(runtime, mergedUpstreamFunnel);
   const funnel = {
     ...baseFunnel,
+    external: {
+      ...baseFunnel.external,
+      challenged402PerHr: extChallenges402PerHr,
+    },
     ratesPerHr: {
       windowMinutes: rollingWindowMinutes,
       discoveredPerHr: Number((baseFunnel.external.discovered / rollingWindowHrs).toFixed(1)),
-      challenged402PerHr: Number((baseFunnel.external.challenged_402 / rollingWindowHrs).toFixed(1)),
+      challenged402PerHr: extChallenges402PerHr,
       attemptedPaymentPerHr: Number((baseFunnel.external.attempted_payment / rollingWindowHrs).toFixed(1)),
       verifyFailedPerHr: Number((baseFunnel.external.verify_failed / rollingWindowHrs).toFixed(1)),
       settleFailedPerHr: Number((baseFunnel.external.settle_failed / rollingWindowHrs).toFixed(1)),
-      settled200PerHr: Number((baseFunnel.external.settled_200 / rollingWindowHrs).toFixed(1)),
+      settled200PerHr: extPaidCallsPerHr,
     },
   };
 
@@ -1166,19 +1184,19 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       cherryCreditEur: Number(cherryCreditEur.toFixed(2)),
       cherryRunwayDays,
       pmfCoveragePct: extCoveragePct,
-      conv402ToPaidPct: extConvPct,
+      conv402ToPaidPct: unifiedExtConvPct,
       activeBreakEvenRps,
       liveRps,
       maxSlot,
       external: {
-        reqs: extReqs,
+        reqs: unifiedExtReqs,
         reqsPerHr: extReqsPerHr,
-        challenges402: extChallenges402,
+        challenges402: unifiedExtChallenges402,
         challenges402PerHr: extChallenges402PerHr,
         challenges402Rps: extChallenges402Rps,
-        paidCalls: extPaidCalls,
+        paidCalls: unifiedExtPaidCalls,
         paidCallsPerHr: extPaidCallsPerHr,
-        convPct: extConvPct,
+        convPct: unifiedExtConvPct,
         uniqueCallers: extActiveCallersPerHr,
         activeCallersPerHr: extActiveCallersPerHr,
         revUsdPerHr: Number(extRevUsdPerHr.toFixed(6)),
@@ -2397,6 +2415,7 @@ async function routeRequest(
   if (url.pathname === "/api/fleet-stats") {
     const allowCache = url.searchParams.get("fresh") !== "1";
     const stats = await computeFleetStats(env, allowCache);
+    schedulePersist(false);
     return new Response(JSON.stringify(stats, null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
@@ -2586,6 +2605,7 @@ export default {
     const task = (async () => {
       await refreshFacilitatorSupported(runtime.facilitators, env);
       await computeFleetStats(env, false);
+      await persistTelemetryToKv(env, runtime, true);
     })();
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(task);

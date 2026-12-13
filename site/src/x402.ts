@@ -431,6 +431,7 @@ export interface UpstreamExternalFunnel {
 export interface FunnelStageSummary {
   discovered: number;
   challenged_402: number;
+  challenged402PerHr?: number;
   attempted_payment: number;
   verify_failed: number;
   settle_failed: number;
@@ -440,6 +441,20 @@ export interface FunnelStageSummary {
   pct402ToAttempt: number;
   pctAttemptTo200: number;
   pct402To200: number;
+}
+
+export interface FunnelCountersVector {
+  discovered: number;
+  challenged_402: number;
+  attempted_payment: number;
+  verify_failed: number;
+  settle_failed: number;
+  settled_200: number;
+  no_retry_after_402: number;
+}
+
+export interface RollingFunnelMinuteBucket extends FunnelCountersVector {
+  minute: number;
 }
 
 export interface FunnelSnapshot {
@@ -465,6 +480,8 @@ export interface EdgeRuntime {
     external: FunnelBucketState;
     stacc: FunnelBucketState;
     recentAttempts: FunnelAttemptRecord[];
+    rollingExtBuckets: RollingFunnelMinuteBucket[];
+    lastUpstreamRaw: FunnelCountersVector | null;
   };
 }
 
@@ -530,6 +547,8 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       external: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
       recentAttempts: [],
+      rollingExtBuckets: [],
+      lastUpstreamRaw: null,
     },
   };
 }
@@ -786,6 +805,110 @@ const TELEMETRY_KV_KEY = "telemetry:v1";
 const TELEMETRY_KV_HYDRATE_TTL_MS = 30_000;
 const TREASURY_ONCHAIN_TTL_MS = 60_000;
 
+export function ingestUpstreamFunnelDelta(
+  runtime: EdgeRuntime,
+  raw: UpstreamExternalFunnel,
+  nowMs = Date.now()
+): FunnelCountersVector {
+  const cur: FunnelCountersVector = {
+    discovered: Math.max(0, Number(raw.discovered ?? 0) || 0),
+    challenged_402: Math.max(0, Number(raw.challenged_402 ?? raw.challenged402 ?? 0) || 0),
+    attempted_payment: Math.max(0, Number(raw.attempted_payment ?? raw.attemptedPayment ?? 0) || 0),
+    verify_failed: Math.max(0, Number(raw.verify_failed ?? raw.verifyFailed ?? 0) || 0),
+    settle_failed: Math.max(0, Number(raw.settle_failed ?? raw.settleFailed ?? 0) || 0),
+    settled_200: Math.max(0, Number(raw.settled_200 ?? raw.settled200 ?? 0) || 0),
+    no_retry_after_402: Math.max(0, Number(raw.no_retry_after_402 ?? raw.noRetryAfter402 ?? 0) || 0),
+  };
+
+  const nowMin = Math.floor(nowMs / 60_000);
+  const cutoff60 = nowMin - 59;
+  runtime.funnel.rollingExtBuckets = runtime.funnel.rollingExtBuckets.filter((b) => b.minute >= cutoff60);
+
+  const prev = runtime.funnel.lastUpstreamRaw;
+  const sumExisting15 = sumRollingFunnelWindow(runtime, 15, nowMs);
+  const keys: Array<keyof FunnelCountersVector> = [
+    "discovered",
+    "challenged_402",
+    "attempted_payment",
+    "verify_failed",
+    "settle_failed",
+    "settled_200",
+    "no_retry_after_402",
+  ];
+
+  const delta: FunnelCountersVector = {
+    discovered: 0,
+    challenged_402: 0,
+    attempted_payment: 0,
+    verify_failed: 0,
+    settle_failed: 0,
+    settled_200: 0,
+    no_retry_after_402: 0,
+  };
+  let anyDelta = false;
+  for (const k of keys) {
+    if (prev) {
+      // If upstream counter dropped (log truncate / restart), reset baseline cleanly without wiping rolling window
+      delta[k] = cur[k] < prev[k] ? cur[k] : Math.max(0, cur[k] - prev[k]);
+    } else {
+      // Cold isolate: avoid double-counting if KV already hydrated rolling buckets
+      delta[k] = Math.max(0, cur[k] - sumExisting15[k]);
+    }
+    if (delta[k] > 0) anyDelta = true;
+  }
+
+  runtime.funnel.lastUpstreamRaw = cur;
+  if (anyDelta) {
+    let bucket = runtime.funnel.rollingExtBuckets.find((b) => b.minute === nowMin);
+    if (!bucket) {
+      bucket = {
+        minute: nowMin,
+        discovered: 0,
+        challenged_402: 0,
+        attempted_payment: 0,
+        verify_failed: 0,
+        settle_failed: 0,
+        settled_200: 0,
+        no_retry_after_402: 0,
+      };
+      runtime.funnel.rollingExtBuckets.push(bucket);
+    }
+    for (const k of keys) {
+      bucket[k] += delta[k];
+    }
+  }
+
+  return sumRollingFunnelWindow(runtime, 15, nowMs);
+}
+
+export function sumRollingFunnelWindow(
+  runtime: EdgeRuntime,
+  windowMinutes = 15,
+  nowMs = Date.now()
+): FunnelCountersVector {
+  const cutoff = Math.floor(nowMs / 60_000) - Math.max(1, windowMinutes) + 1;
+  const out: FunnelCountersVector = {
+    discovered: 0,
+    challenged_402: 0,
+    attempted_payment: 0,
+    verify_failed: 0,
+    settle_failed: 0,
+    settled_200: 0,
+    no_retry_after_402: 0,
+  };
+  for (const b of runtime.funnel.rollingExtBuckets) {
+    if (b.minute < cutoff) continue;
+    out.discovered += b.discovered;
+    out.challenged_402 += b.challenged_402;
+    out.attempted_payment += b.attempted_payment;
+    out.verify_failed += b.verify_failed;
+    out.settle_failed += b.settle_failed;
+    out.settled_200 += b.settled_200;
+    out.no_retry_after_402 += b.no_retry_after_402;
+  }
+  return out;
+}
+
 interface PersistedTelemetryBlob {
   updatedAtMs: number;
   staccPaidCalls: number;
@@ -794,6 +917,8 @@ interface PersistedTelemetryBlob {
   extSettledUsd: number;
   extDropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
+  rollingExtBuckets?: RollingFunnelMinuteBucket[];
+  lastUpstreamRaw?: FunnelCountersVector | null;
 }
 
 /**
@@ -840,6 +965,32 @@ export async function hydrateTelemetryFromKv(
     if (Array.isArray(blob.recentAttempts) && runtime.funnel.recentAttempts.length === 0) {
       runtime.funnel.recentAttempts.push(...blob.recentAttempts.slice(0, 20));
     }
+    if (Array.isArray(blob.rollingExtBuckets)) {
+      const cutoff60 = Math.floor(nowMs / 60_000) - 59;
+      const byMin = new Map<number, RollingFunnelMinuteBucket>();
+      for (const b of runtime.funnel.rollingExtBuckets) {
+        if (b.minute >= cutoff60) byMin.set(b.minute, { ...b });
+      }
+      for (const b of blob.rollingExtBuckets) {
+        if (!b || !Number.isFinite(b.minute) || b.minute < cutoff60) continue;
+        const cur = byMin.get(b.minute);
+        if (!cur) {
+          byMin.set(b.minute, { ...b });
+        } else {
+          cur.discovered = Math.max(cur.discovered, Number(b.discovered) || 0);
+          cur.challenged_402 = Math.max(cur.challenged_402, Number(b.challenged_402) || 0);
+          cur.attempted_payment = Math.max(cur.attempted_payment, Number(b.attempted_payment) || 0);
+          cur.verify_failed = Math.max(cur.verify_failed, Number(b.verify_failed) || 0);
+          cur.settle_failed = Math.max(cur.settle_failed, Number(b.settle_failed) || 0);
+          cur.settled_200 = Math.max(cur.settled_200, Number(b.settled_200) || 0);
+          cur.no_retry_after_402 = Math.max(cur.no_retry_after_402, Number(b.no_retry_after_402) || 0);
+        }
+      }
+      runtime.funnel.rollingExtBuckets = Array.from(byMin.values()).sort((a, b) => a.minute - b.minute);
+    }
+    if (!runtime.funnel.lastUpstreamRaw && blob.lastUpstreamRaw && typeof blob.lastUpstreamRaw === "object") {
+      runtime.funnel.lastUpstreamRaw = { ...blob.lastUpstreamRaw };
+    }
   } catch {
     // Non-fatal: isolate continues with in-memory + on-chain floor
   }
@@ -867,6 +1018,28 @@ export async function persistTelemetryToKv(
       const cur = mergedDropoffs.get(k);
       if (!cur || d.count >= cur.count) mergedDropoffs.set(k, { ...d });
     }
+    const cutoff60 = Math.floor(nowMs / 60_000) - 59;
+    const mergedByMin = new Map<number, RollingFunnelMinuteBucket>();
+    if (Array.isArray(prev.rollingExtBuckets)) {
+      for (const b of prev.rollingExtBuckets) {
+        if (b && Number.isFinite(b.minute) && b.minute >= cutoff60) mergedByMin.set(b.minute, { ...b });
+      }
+    }
+    for (const b of runtime.funnel.rollingExtBuckets) {
+      if (b.minute < cutoff60) continue;
+      const cur = mergedByMin.get(b.minute);
+      if (!cur) {
+        mergedByMin.set(b.minute, { ...b });
+      } else {
+        cur.discovered = Math.max(cur.discovered, b.discovered);
+        cur.challenged_402 = Math.max(cur.challenged_402, b.challenged_402);
+        cur.attempted_payment = Math.max(cur.attempted_payment, b.attempted_payment);
+        cur.verify_failed = Math.max(cur.verify_failed, b.verify_failed);
+        cur.settle_failed = Math.max(cur.settle_failed, b.settle_failed);
+        cur.settled_200 = Math.max(cur.settled_200, b.settled_200);
+        cur.no_retry_after_402 = Math.max(cur.no_retry_after_402, b.no_retry_after_402);
+      }
+    }
     const blob: PersistedTelemetryBlob = {
       updatedAtMs: nowMs,
       staccPaidCalls: Math.max(Number(prev.staccPaidCalls ?? 0), runtime.metrics.stacc.paidCalls),
@@ -877,6 +1050,8 @@ export async function persistTelemetryToKv(
         .sort((a, b) => b.count - a.count)
         .slice(0, 32),
       recentAttempts: runtime.funnel.recentAttempts.slice(0, 20),
+      rollingExtBuckets: Array.from(mergedByMin.values()).sort((a, b) => a.minute - b.minute),
+      lastUpstreamRaw: runtime.funnel.lastUpstreamRaw ?? prev.lastUpstreamRaw ?? null,
     };
     await env.HOLOSOL_TELEMETRY_KV.put(TELEMETRY_KV_KEY, JSON.stringify(blob), {
       expirationTtl: 604_800,
