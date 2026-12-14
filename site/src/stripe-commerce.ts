@@ -1425,23 +1425,51 @@ export async function handleMppPackRequest(
   const clientIp = getStripeClientIp(request);
   const openKey = MPP_OPEN_KV_PREFIX + sha256HexSync(`${clientIp}|${pack.id}`).slice(0, 24);
 
-  // P0 #1255: Reuse open unexpired intent per (ip, pack) with 0 new Stripe API calls!
+  // P0 #1255/#1268: Strongly-consistent Stripe source-of-truth check BEFORE reusing ANY cached open intent!
+  // Cloudflare KV deletes are eventually consistent (~60s), so NEVER reuse a cached deposit address
+  // without confirming live via Stripe GET /v1/payment_intents/:id that status === "requires_action" && amount_received === 0.
+  let justPaidPriorIntent = false;
   const openCached = await loadOpenMppIntent(env, openKey);
   if (openCached && openCached.expiresAtMs > nowMs + 30_000) {
-    return new Response(openCached.bodyText, {
-      status: 402,
-      headers: {
-        ...baseHeaders,
-        "www-authenticate": openCached.wwwAuth,
-        [HEADER_PAYMENT_REQUIRED]: openCached.encodedPr,
-        "x-mpp-intent-reused": "1",
-      },
-    });
+    const alreadySettled = await loadSettledStripePi(env, openCached.paymentIntentId);
+    if (alreadySettled) {
+      justPaidPriorIntent = true;
+      await clearOpenMppIntent(env, openKey);
+    } else {
+      const piLive = await stripeApiRequest(
+        env,
+        "GET",
+        `/v1/payment_intents/${encodeURIComponent(openCached.paymentIntentId)}`,
+        undefined,
+        STRIPE_CRYPTO_PREVIEW_VERSION
+      );
+      const liveStatus = String(piLive.data.status ?? "");
+      const liveAmtReceived = Number(piLive.data.amount_received ?? 0);
+      if (piLive.ok && liveStatus === "requires_action" && Number.isFinite(liveAmtReceived) && liveAmtReceived === 0) {
+        return new Response(openCached.bodyText, {
+          status: 402,
+          headers: {
+            ...baseHeaders,
+            "www-authenticate": openCached.wwwAuth,
+            [HEADER_PAYMENT_REQUIRED]: openCached.encodedPr,
+            "x-mpp-intent-reused": "1",
+          },
+        });
+      }
+      if (
+        piLive.ok &&
+        (liveStatus === "succeeded" || liveStatus === "processing" || (Number.isFinite(liveAmtReceived) && liveAmtReceived > 0))
+      ) {
+        justPaidPriorIntent = true;
+      }
+      await clearOpenMppIntent(env, openKey);
+    }
   }
 
-  // P0 #1255/#1256: Per-IP (3 / 15m) + anonymous global (30 / 5m) rate limits on fresh PI creation.
-  // Callers presenting a valid existing Holosol session key bypass anonymous rate limits cleanly.
-  const hasSession = await hasValidHolosolSession(request, body, env, runtime);
+  // P0 #1255/#1256/#1268: Per-IP (3 / 15m) + anonymous global (30 / 5m) rate limits on fresh PI creation.
+  // Callers presenting a valid existing Holosol session key OR whose prior intent was just verified paid
+  // bypass anonymous rate limits cleanly (eliminating any KV-delete propagation lag on consecutive payments!).
+  const hasSession = justPaidPriorIntent || (await hasValidHolosolSession(request, body, env, runtime));
   if (!hasSession) {
     const ipRl = await checkAndConsumeRateLimit(
       env,

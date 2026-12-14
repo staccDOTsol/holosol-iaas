@@ -5044,6 +5044,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     const createdCheckoutBodies: string[] = [];
     let outboundVerifyCalls = 0;
     const settledSet = new Set<string>();
+    const processingSet = new Set<string>();
 
     const piAmounts = new Map<string, number>();
 
@@ -5089,10 +5090,11 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       if (getMatch && (!init?.method || init.method === "GET")) {
         const piId = getMatch[1];
         const isPaid = settledSet.has(piId);
+        const isProc = processingSet.has(piId);
         const amtCents = piAmounts.get(piId) ?? 1;
         return Response.json({
           id: piId,
-          status: isPaid ? "succeeded" : "requires_action",
+          status: isPaid ? "succeeded" : isProc ? "processing" : "requires_action",
           amount: amtCents,
           amount_received: isPaid ? amtCents : 0,
           currency: "usd",
@@ -5182,8 +5184,43 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(rFresh2.status).toBe(402);
       expect(rFresh2.headers.get("x-mpp-intent-reused")).toBeNull();
-      expect(((await rFresh2.json()) as { paymentIntentId: string }).paymentIntentId).toBe("pi_flood_2");
+      const jFresh2 = (await rFresh2.json()) as { paymentIntentId: string; deposits: Array<{ address: string }> };
+      expect(jFresh2.paymentIntentId).toBe("pi_flood_2");
       expect(createdPis.length).toBe(2);
+
+      // 2b. P0 #1268: Simulate Cloudflare KV eventual-consistency delete lag (~60s)!
+      // Keep stale mpp_open_v2 entry in KV for pi_flood_2 while Stripe LIVE reports status="processing",
+      // then again with status="succeeded": MUST refuse reuse and create BRAND-NEW PIs with distinct deposit addresses!
+      processingSet.add("pi_flood_2");
+      const rStaleProc = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.10" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rStaleProc.status).toBe(402);
+      expect(rStaleProc.headers.get("x-mpp-intent-reused")).toBeNull();
+      const jStaleProc = (await rStaleProc.json()) as { paymentIntentId: string; deposits: Array<{ address: string }> };
+      expect(jStaleProc.paymentIntentId).toBe("pi_flood_3");
+      expect(jStaleProc.deposits[0].address).not.toBe(jFresh2.deposits[0].address);
+
+      // Now simulate pi_flood_3 transitioning to status="succeeded" on Stripe while KV open cache is still stale!
+      settledSet.add("pi_flood_3");
+      const rStaleSucc = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.10" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rStaleSucc.status).toBe(402);
+      expect(rStaleSucc.headers.get("x-mpp-intent-reused")).toBeNull();
+      const jStaleSucc = (await rStaleSucc.json()) as { paymentIntentId: string; deposits: Array<{ address: string }> };
+      expect(jStaleSucc.paymentIntentId).toBe("pi_flood_4");
+      expect(jStaleSucc.deposits[0].address).not.toBe(jStaleProc.deposits[0].address);
 
       // 3. Per-IP MPP rate limit (3 / 15m): 3 packs from same IP succeed, 4th distinct pack returns 429 + Retry-After!
       let lastRlWww = "";
