@@ -1479,7 +1479,7 @@ export function buildDynamicWaresPayload(
     activeGameState: pickCompactObj(g.activeGameState, 3),
     equilibrium: pickCompactObj(g.equilibrium, 2),
     x402Endpoint: g.endpoint,
-    verifyCurl: g.verifyCurl.slice(0, 100),
+    verifyCurl: g.verifyCurl.slice(0, 72),
   }));
 
   const parlay = selectTwoSlotParlay(activeGames, contextHint, nowMs, jitter);
@@ -1566,6 +1566,15 @@ export function buildDynamicWaresPayload(
   }
   while (JSON.stringify(payload).length > 3500 && payload.activeGames.length > 1) {
     payload.activeGames.pop();
+  }
+  while (JSON.stringify(payload).length > 3520 && payload.combos.length > 0) {
+    payload.combos.pop();
+  }
+  if (JSON.stringify(payload).length > 3540 && payload.parlay.relevant) {
+    payload.parlay.relevant.verifyCurl = payload.parlay.relevant.verifyCurl.slice(0, 48);
+  }
+  if (JSON.stringify(payload).length > 3540 && payload.parlay.spotlight) {
+    payload.parlay.spotlight.verifyCurl = payload.parlay.spotlight.verifyCurl.slice(0, 48);
   }
   return payload;
 }

@@ -801,7 +801,7 @@ const X402_SDK_UA_RE =
 const AUDITOR_UA_RE =
   /audit|radar|paycheck|lumiere|x402scan|scanner|spec.?check|genesis-buyer-intent/i;
 const CRAWLER_UA_RE =
-  /bot|crawler|spider|observatory|bazaar|liveness|mcpbeat|elevenlabs|monitor|uptime/i;
+  /bot|crawler|spider|observatory|observer|bazaar|liveness|mcpbeat|elevenlabs|monitor|uptime/i;
 const GENERIC_RUNTIME_UA_RE =
   /^(node|undici|python-requests|python-urllib|go-http-client|axios|got|okhttp|deno|bun|fetch)(\/|$)/i;
 
