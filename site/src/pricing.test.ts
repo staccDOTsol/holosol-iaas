@@ -3984,6 +3984,51 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rCombos = await worker.fetch(new Request("https://holosol.xyz/api/x402/combos"), envFull);
       expect(rCombos.status).toBe(200);
       expect(seenUrls.some((s) => s.url === "https://holosol-combos.jarettrsdunn.workers.dev/api/x402/combos")).toBe(true);
+
+      // 10. #1070 PayAI primary on Base eip155:8453 everywhere + server-built resource & extensions.bazaar on /verify & /settle + PNG iconUrl
+      for (let i = 0; i < 6; i++) {
+        const rWk1070 = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), envFull);
+        const wk1070 = (await rWk1070.json()) as {
+          accepts: Array<{ network: string; extra?: { facilitator?: string } }>;
+        };
+        const baseAcc = wk1070.accepts.find((a) => a.network === "eip155:8453");
+        expect(baseAcc?.extra?.facilitator).toBe("https://facilitator.payai.network");
+        expect(
+          wk1070.accepts.some(
+            (a) => a.network.startsWith("eip155:") && String(a.extra?.facilitator ?? "").includes("kobaru")
+          )
+        ).toBe(false);
+      }
+      const rRpc1070 = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envFull
+      );
+      expect(rRpc1070.status).toBe(402);
+      const pr1070 = JSON.parse(atob(rRpc1070.headers.get("payment-required") ?? "")) as {
+        resource: { url: string; description: string; iconUrl?: string };
+        accepts: Array<{ network: string; extra?: { facilitator?: string } }>;
+        extensions: { bazaar?: { info?: { input?: unknown } } };
+      };
+      expect(pr1070.resource.description.length).toBeLessThanOrEqual(500);
+      expect(pr1070.resource.iconUrl).toBe("https://holosol.xyz/hx402-logo.png");
+      expect(pr1070.accepts.find((a) => a.network === "eip155:8453")?.extra?.facilitator).toBe("https://facilitator.payai.network");
+      expect(pr1070.extensions.bazaar?.info?.input).toBeTruthy();
+
+      const payaiNode = createFacilitatorPool().nodes.find((n) => n.name === "PayAI")!;
+      const verifyEnv = buildFacilitatorVerifyBody(
+        payaiNode,
+        { x402Version: 2, resource: { url: "https://spoofed.example/" }, extensions: { bazaar: { spoof: true } }, payload: {} },
+        { scheme: "exact", network: "eip155:8453", amount: "100", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1" },
+        { resource: { url: "https://holosol.xyz/rpc", description: "Holosol RPC", mimeType: "application/json", iconUrl: "https://holosol.xyz/hx402-logo.png" }, bazaar: { info: { input: { type: "http", method: "POST" } } } }
+      ) as { paymentPayload: { resource: { url: string; iconUrl: string }; extensions: { bazaar: { info?: { input?: { method?: string } }; spoof?: boolean } } } };
+      expect(verifyEnv.paymentPayload.resource.url).toBe("https://holosol.xyz/rpc");
+      expect(verifyEnv.paymentPayload.resource.iconUrl).toBe("https://holosol.xyz/hx402-logo.png");
+      expect(verifyEnv.paymentPayload.extensions.bazaar.info?.input?.method).toBe("POST");
+      expect(verifyEnv.paymentPayload.extensions.bazaar.spoof).toBeUndefined();
     } finally {
       globalThis.fetch = origFetch;
     }

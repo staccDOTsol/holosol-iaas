@@ -109,6 +109,7 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
     description:
       "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with real-time dynamic break-even pricing, per-method congestion scaling, caller volume tiers, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.",
     url: "https://holosol.xyz",
+    iconUrl: "https://holosol.xyz/hx402-logo.png",
     version: "2.0.0",
     provider: {
       organization: "Holosol",

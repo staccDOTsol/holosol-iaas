@@ -410,7 +410,9 @@ export async function refreshFacilitatorSupported(
         const data = (await resp.json()) as { kinds?: SupportedKind[] };
         if (Array.isArray(data.kinds)) {
           const v2Kinds = data.kinds.filter((k) => k && k.x402Version === 2);
-          node.kinds = v2Kinds;
+          if (v2Kinds.length > 0) {
+            node.kinds = v2Kinds;
+          }
           const solKind = v2Kinds.find(
             (k) =>
               k.network === SOLANA_MAINNET_CAIP2 &&
@@ -575,8 +577,25 @@ export function buildMultiChainAccepts(opts: {
       }
       return true;
     });
+    // #1070: Pin catalog-indexed facilitators first on Base & EVM (PayAI primary on eip155:8453; never Kobaru on Base/EVM)
+    const exactMatch = (f: FacilitatorNodeState) =>
+      f.kinds.some((k) => k.network === chain.network && k.scheme === "exact");
+    const allPoolBasePayai =
+      chain.network === "eip155:8453"
+        ? opts.pool.nodes.find((f) => f.name === "PayAI" && exactMatch(f))
+        : undefined;
     const backingFac =
-      chainFacs.find((f) => f.kinds.some((k) => k.network === chain.network && k.scheme === "exact")) ??
+      (chain.network === "eip155:8453"
+        ? chainFacs.find((f) => f.name === "PayAI" && exactMatch(f)) ??
+          allPoolBasePayai ??
+          chainFacs.find((f) => f.name === "Coinbase-CDP" && exactMatch(f)) ??
+          chainFacs.find((f) => f.name === "Ultravioleta" && exactMatch(f))
+        : chainFacs.find((f) => f.name === "PayAI" && exactMatch(f)) ??
+          chainFacs.find((f) => f.name === "Ultravioleta" && exactMatch(f)) ??
+          opts.pool.nodes.find((f) => f.name === "PayAI" && exactMatch(f)) ??
+          opts.pool.nodes.find((f) => f.name === "Ultravioleta" && exactMatch(f))) ??
+      chainFacs.find((f) => f.name !== "Kobaru" && exactMatch(f)) ??
+      chainFacs.find((f) => exactMatch(f)) ??
       chainFacs.find((f) => f.kinds.length === 0 && !f.url.includes("mogami"));
     if (!backingFac) continue;
     const amount = usdcMicroToChainAmount(opts.usdcMicroAmount, chain.decimals);
@@ -846,33 +865,67 @@ export function findFacilitatorByHint(
  * routes FIRST to that matching node (for Solana feePayer-signed txs, strictly to that node).
  * Returns a `settle()` closure to call `POST /settle` after RPC execution succeeds.
  */
+export interface FacilitatorDiscoveryContext {
+  resource: {
+    url: string;
+    description: string;
+    mimeType: string;
+    iconUrl?: string;
+  };
+  bazaar: Record<string, unknown>;
+}
+
 /**
  * Formats the /verify & /settle request envelope per facilitator implementation:
+ * - Always injects server-built `resource` (description <= 500 chars, PNG iconUrl) and
+ *   server-built `extensions.bazaar` onto `paymentPayload` so PayAI discovery, x402scan,
+ *   AgentCash, and CDP Bazaar index every settled resource cleanly (never trusting client copy).
  * - Ultravioleta (`x402-rs`) strictly requires v2 top-level `{ x402Version: 2, paymentPayload, resource, accepted }`
  *   with NO `paymentRequirements` key.
- * - Standard x402 v2 facilitators (PayAI, Kobaru, Dexter, Mogami, CDP) take `{ x402Version: 2, paymentPayload, paymentRequirements }`.
+ * - Standard x402 v2 facilitators (PayAI, Kobaru, Dexter, CDP) take `{ x402Version: 2, paymentPayload, paymentRequirements }`.
  */
 export function buildFacilitatorVerifyBody(
   node: FacilitatorNodeState,
   paymentPayload: Record<string, unknown>,
-  paymentRequirements: Record<string, unknown>
+  paymentRequirements: Record<string, unknown>,
+  discoveryCtx?: FacilitatorDiscoveryContext
 ): Record<string, unknown> {
+  const rawRes =
+    paymentPayload.resource && typeof paymentPayload.resource === "object"
+      ? (paymentPayload.resource as Record<string, unknown>)
+      : {};
+  const serverRes = discoveryCtx?.resource;
+  const rawDesc =
+    (typeof serverRes?.description === "string" && serverRes.description) ||
+    (typeof rawRes.description === "string" && rawRes.description) ||
+    "Holosol x402 v2 SuperRPC";
+  const rawIcon =
+    (typeof serverRes?.iconUrl === "string" && serverRes.iconUrl) ||
+    (typeof rawRes.iconUrl === "string" && rawRes.iconUrl) ||
+    "https://holosol.xyz/hx402-logo.png";
+  const safeIcon = /\.svg(\?|$)/i.test(rawIcon) ? "https://holosol.xyz/hx402-logo.png" : rawIcon;
+  const canonicalResource = {
+    url:
+      (typeof serverRes?.url === "string" && serverRes.url) ||
+      (typeof rawRes.url === "string" && rawRes.url) ||
+      "https://holosol.xyz/rpc",
+    description: rawDesc.length > 500 ? `${rawDesc.slice(0, 497)}...` : rawDesc,
+    mimeType:
+      (typeof serverRes?.mimeType === "string" && serverRes.mimeType) ||
+      (typeof rawRes.mimeType === "string" && rawRes.mimeType) ||
+      "application/json",
+    iconUrl: safeIcon,
+  };
+  const clientExt =
+    paymentPayload.extensions && typeof paymentPayload.extensions === "object"
+      ? (paymentPayload.extensions as Record<string, unknown>)
+      : {};
+  const canonicalExtensions = discoveryCtx?.bazaar
+    ? { ...clientExt, bazaar: discoveryCtx.bazaar }
+    : clientExt;
+  const hasExt = Object.keys(canonicalExtensions).length > 0;
+
   if (node.name === "Ultravioleta") {
-    const rawRes =
-      paymentPayload.resource && typeof paymentPayload.resource === "object"
-        ? (paymentPayload.resource as Record<string, unknown>)
-        : {};
-    const resource = {
-      url: typeof rawRes.url === "string" && rawRes.url ? rawRes.url : "https://holosol.xyz/rpc",
-      description:
-        typeof rawRes.description === "string" && rawRes.description
-          ? rawRes.description
-          : "Holosol x402 v2 RPC",
-      mimeType:
-        typeof rawRes.mimeType === "string" && rawRes.mimeType
-          ? rawRes.mimeType
-          : "application/json",
-    };
     const accepted = {
       scheme: String(paymentRequirements.scheme ?? "exact"),
       network: String(paymentRequirements.network ?? SOLANA_MAINNET_CAIP2),
@@ -889,16 +942,22 @@ export function buildFacilitatorVerifyBody(
       paymentPayload: {
         ...paymentPayload,
         x402Version: 2,
-        resource,
+        resource: canonicalResource,
         accepted,
+        ...(hasExt ? { extensions: canonicalExtensions } : {}),
       },
-      resource,
+      resource: canonicalResource,
       accepted,
     };
   }
   return {
     x402Version: 2,
-    paymentPayload,
+    paymentPayload: {
+      ...paymentPayload,
+      x402Version: 2,
+      resource: canonicalResource,
+      ...(hasExt ? { extensions: canonicalExtensions } : {}),
+    },
     paymentRequirements,
   };
 }
@@ -908,7 +967,8 @@ export async function verifyWithFacilitatorPool(
   env: FacilitatorEnv,
   paymentPayload: Record<string, unknown>,
   paymentRequirements: Record<string, unknown>,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  discoveryCtx?: FacilitatorDiscoveryContext
 ): Promise<FacilitatorVerifyResult | FacilitatorVerifyFailure> {
   syncPoolWithEnv(pool, env);
   const network = String(paymentRequirements.network ?? "");
@@ -970,7 +1030,7 @@ export async function verifyWithFacilitatorPool(
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 4500);
     try {
-      const verifyBody = buildFacilitatorVerifyBody(node, paymentPayload, paymentRequirements);
+      const verifyBody = buildFacilitatorVerifyBody(node, paymentPayload, paymentRequirements, discoveryCtx);
       const resp = await fetch(`${node.url}/verify`, {
         method: "POST",
         signal: ac.signal,

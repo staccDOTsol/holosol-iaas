@@ -3706,6 +3706,9 @@ export function buildPaymentRequired(
 
   const isEvm = Boolean(affinityChainSlug) || resourceUrl.includes("/evm/");
 
+  const rawDesc = `Solana/EVM JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr x ${quote.methodUsageMult}x usage x ${quote.callerTierMult}x tier = $${quote.feePerCallUsd.toFixed(6)})`;
+  const clampedDesc = rawDesc.length > 500 ? `${rawDesc.slice(0, 497)}...` : rawDesc;
+
   return {
     x402Version: X402_VERSION,
     ...(errorMsg ? { error: errorMsg } : {}),
@@ -3713,8 +3716,9 @@ export function buildPaymentRequired(
       url: resourceUrl,
       serviceName: "Holosol x402 SuperRPC",
       tags: ["solana", "evm", "rpc", "uncapped", "x402"],
-      description: `Solana/EVM JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr x ${quote.methodUsageMult}x usage x ${quote.callerTierMult}x tier = $${quote.feePerCallUsd.toFixed(6)})`,
+      description: clampedDesc,
       mimeType: "application/json",
+      iconUrl: "https://holosol.xyz/hx402-logo.png",
     },
     accepts,
     extensions: {
@@ -3979,6 +3983,7 @@ export function build402Response(
     description: pr.resource.description.length > 64 ? `${pr.resource.description.slice(0, 61)}...` : pr.resource.description,
     mimeType: pr.resource.mimeType,
     serviceName: pr.resource.serviceName,
+    iconUrl: "https://holosol.xyz/hx402-logo.png",
   };
   const headerPr = {
     x402Version: pr.x402Version,
@@ -5715,12 +5720,23 @@ export async function handleRpcPost(
             : {}),
         },
       };
+      const isEvmDiscovery = Boolean(affinityChainSlug) || resourceUrl.includes("/evm/");
+      const rpcDiscoveryCtx = {
+        resource: {
+          url: resourceUrl,
+          description: `Solana/EVM JSON-RPC (${methodsSummary}; ${quote.totalCredits} cr @ $${pricing.liveUsdPerCredit.toFixed(6)}/cr)`.slice(0, 500),
+          mimeType: "application/json",
+          iconUrl: "https://holosol.xyz/hx402-logo.png",
+        },
+        bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, methodsSummary, isEvmDiscovery, "POST"),
+      };
       const vRes = await verifyWithFacilitatorPool(
         runtime.facilitators,
         env,
         payPayload as unknown as Record<string, unknown>,
         effectiveRequirements as unknown as Record<string, unknown>,
-        nowMs
+        nowMs,
+        rpcDiscoveryCtx
       );
       if (!vRes.ok) {
         const fState = runtime.funnel[classification.bucket];
@@ -6491,7 +6507,8 @@ export async function handleArenaAllocatePost(
       env,
       payPayload as unknown as Record<string, unknown>,
       matched as unknown as Record<string, unknown>,
-      nowMs
+      nowMs,
+      { resource: pr.resource, bazaar: pr.extensions.bazaar }
     );
     if (!vRes.ok) {
       return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", 0, vRes.error, undefined, classification.bucket);
@@ -6830,7 +6847,8 @@ export async function handleBridgeQuotePost(
       env,
       payPayload as unknown as Record<string, unknown>,
       matched as unknown as Record<string, unknown>,
-      nowMs
+      nowMs,
+      { resource: pr.resource, bazaar: pr.extensions.bazaar }
     );
     if (!vRes.ok) {
       return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", 0, vRes.error, bridgeContext, classification.bucket);
@@ -7440,12 +7458,22 @@ export async function handleSnapshotEdgeRequest(
     if (acceptedAmount < BigInt(matched.amount)) {
       return failSnap402("accepted amount below live dynamic snapshot requirement");
     }
+    const snapDiscoveryCtx = {
+      resource: {
+        url: resourceUrl,
+        description: `Holosol 10G Solana Compact Snapshot (${snapMethodLabel}; ${snapCredits} cr)`.slice(0, 500),
+        mimeType: "application/octet-stream",
+        iconUrl: "https://holosol.xyz/hx402-logo.png",
+      },
+      bazaar: buildBazaarExtension(runtime.facilitators, resourceUrl, snapMethodLabel, false, "GET"),
+    };
     const vRes = await verifyWithFacilitatorPool(
       runtime.facilitators,
       env,
       payPayload as unknown as Record<string, unknown>,
       { ...matched, amount: acceptedAmount.toString() } as unknown as Record<string, unknown>,
-      nowMs
+      nowMs,
+      snapDiscoveryCtx
     );
     if (!vRes.ok) {
       return failSnap402(vRes.error);
