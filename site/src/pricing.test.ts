@@ -2688,7 +2688,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       // Closed program 62c8kgj1 MUST be forced to playableNow: false
       expect(arena.playableGames.some((g) => g.gameId === "torosol:legacy-closed")).toBe(false);
       expect(arena.readOnlyOrPausedGames.some((g) => g.gameId === "torosol:legacy-closed" && g.playableNow === false)).toBe(true);
-      expect(arena.combos.length).toBe(4);
+      expect(arena.combos.length).toBe(5);
       expect(arena.baseAssets.some((b) => b.symbol === "toroSOL")).toBe(true);
       expect(arena.yzMatrix.length).toBeGreaterThan(0);
 
@@ -4311,7 +4311,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(latest.path).toBe("/rpc");
       expect(latest.method).toBe("POST getSlot");
       expect(latest.ua).toContain("external-x402-client");
-      expect(latest.callerKind).toBe("buyer");
+      expect(latest.callerKind).toBe("unknown");
       expect(latest.status).toBe(402);
       expect(latest.hasPaymentHeader).toBe(false);
       expect(latest.firstAcceptScheme).toBe("exact");
@@ -4319,12 +4319,29 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(latest.firstAcceptAmount).toBeTruthy();
       expect(jFunnel.funnel.recentExternalX402.some((r) => /whatsapp|^curl\/|^wget\/|^httpie\//i.test(r.ua))).toBe(false);
 
-      // #1162: auditor vs buyer separation + collision-free per-event extx402:* KV list persistence
-      expect(classifyExternalX402CallerKind("x402ClientAudit/1.0")).toBe("auditor");
-      expect(classifyExternalX402CallerKind("GENESIS-Buyer-Intent-Radar/1.0")).toBe("auditor");
-      expect(classifyExternalX402CallerKind("lumiere-paycheck/1.0")).toBe("auditor");
-      expect(classifyExternalX402CallerKind("x402scan-bot/1.0")).toBe("auditor");
-      expect(classifyExternalX402CallerKind("my-real-solana-bot/2.1")).toBe("buyer");
+      // #1162 + #1176 + #1180: strict callerKind (buyer ONLY when hasPaymentHeader && status===200; attempted on failed payment; auditor/crawler/unknown on unpaid)
+      expect(classifyExternalX402CallerKind("x402ClientAudit/1.0", false, 402)).toBe("auditor");
+      expect(classifyExternalX402CallerKind("GENESIS-Buyer-Intent-Radar/1.0", false, 402)).toBe("auditor");
+      expect(classifyExternalX402CallerKind("lumiere-paycheck/1.0", false, 402)).toBe("auditor");
+      expect(classifyExternalX402CallerKind("x402scan-bot/1.0", false, 402)).toBe("auditor");
+      expect(classifyExternalX402CallerKind("x402ClientAudit/1.0", true, 402)).toBe("auditor");
+      expect(classifyExternalX402CallerKind("mcpbeat/1.0", false, 200)).toBe("crawler");
+      expect(classifyExternalX402CallerKind("ElevenlabsCrawler/1.0", false, 402)).toBe("crawler");
+      expect(classifyExternalX402CallerKind("PayAI-Bazaar/1.0", false, 402)).toBe("crawler");
+      expect(classifyExternalX402CallerKind("RoninForgeObservatory/1.0", false, 402)).toBe("crawler");
+      expect(classifyExternalX402CallerKind("node", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("undici", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("python-requests/2.32.3", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("Go-http-client/1.1", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("axios/1.7.7", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("bun/1.3.0", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("Mozilla/5.0 (X11; Linux x86_64)", false, 402)).toBe("unknown");
+      expect(classifyExternalX402CallerKind("node", true, 402)).toBe("attempted");
+      expect(classifyExternalX402CallerKind("my-real-solana-client/2.1", true, 402)).toBe("attempted");
+      expect(classifyExternalX402CallerKind("node", true, 200)).toBe("buyer");
+      expect(classifyExternalX402CallerKind("curl/8.7.1", true, 200)).toBe("buyer");
+      expect(classifyExternalX402CallerKind("my-real-solana-client/2.1", true, 200)).toBe("buyer");
+      expect(classifyExternalTrafficKind("/rpc", "curl/8.7.1", true)).toBe("x402");
 
       const kvMap = new Map<string, { value: string; metadata?: unknown }>();
       const listKv = {
@@ -4416,6 +4433,77 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jWkOrder.symbol).toBe("HX402");
       expect(jWkOrder.image).toBe("https://holosol.xyz/hx402-logo.png");
       expect(jWkOrder.external_url).toBe("https://holosol.xyz");
+
+      // #1176 + #1180: node/crawler probes stay out of externalX402 buyer counts & reclassify cleanly on KV hydrate
+      const funBeforeUnknown = (await (await worker.fetch(new Request("https://holosol.xyz/api/funnel?fresh=1"), envListKv)).json()) as {
+        funnel: { externalX402: { challenged_402: number }; externalX402Unknown: { challenged_402: number } };
+      };
+      for (const probeUa of ["node", "mcpbeat/1.0", "ElevenlabsCrawler/1.0", "PayAI-Bazaar/1.0", "RoninForgeObservatory/1.0"]) {
+        const rP = await worker.fetch(
+          new Request("https://holosol.xyz/rpc", {
+            method: "GET",
+            headers: { "user-agent": probeUa, "cf-connecting-ip": "198.51.100.88" },
+          }),
+          envListKv
+        );
+        expect(rP.status).toBe(402);
+      }
+      const funAfterUnknown = (await (await worker.fetch(new Request("https://holosol.xyz/api/funnel?fresh=1"), envListKv)).json()) as {
+        funnel: {
+          externalX402: { challenged_402: number };
+          externalX402Unknown: { challenged_402: number };
+          recentExternalX402: Array<{ ua: string; callerKind: string; hasPaymentHeader: boolean }>;
+        };
+      };
+      expect(funAfterUnknown.funnel.externalX402.challenged_402).toBe(funBeforeUnknown.funnel.externalX402.challenged_402);
+      expect(funAfterUnknown.funnel.externalX402Unknown.challenged_402).toBeGreaterThanOrEqual(
+        funBeforeUnknown.funnel.externalX402Unknown.challenged_402 + 5
+      );
+      expect(funAfterUnknown.funnel.recentExternalX402.find((r) => r.ua === "node")?.callerKind).toBe("unknown");
+      expect(funAfterUnknown.funnel.recentExternalX402.find((r) => r.ua.includes("mcpbeat"))?.callerKind).toBe("crawler");
+      expect(funAfterUnknown.funnel.recentExternalX402.find((r) => r.ua.includes("ElevenlabsCrawler"))?.callerKind).toBe("crawler");
+      expect(funAfterUnknown.funnel.recentExternalX402.find((r) => r.ua.includes("PayAI-Bazaar"))?.callerKind).toBe("crawler");
+      expect(funAfterUnknown.funnel.recentExternalX402.find((r) => r.ua.includes("RoninForgeObservatory"))?.callerKind).toBe("crawler");
+      // Cold KV hydrate reclassifies stale saved callerKind:"buyer" with hasPaymentHeader:false -> "unknown"
+      const reclassRt = createEdgeRuntime();
+      await hydrateRecentExternalX402FromKv(envListKv, reclassRt);
+      expect(reclassRt.funnel.recentExternalX402.find((r) => r.ua === "buyer-agent/1.0")?.callerKind).toBe("unknown");
+
+      // #1176: GET /api/x402/t22/* stays free public metadata verifier (never 402 / paid / trial)
+      const rT22Root = await worker.fetch(new Request("https://holosol.xyz/api/x402/t22"), TEST_ENV);
+      expect(rT22Root.status).toBe(200);
+      expect(rT22Root.headers.get("cache-control")).toBe("public, max-age=30");
+      const rT22 = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D"),
+        TEST_ENV
+      );
+      expect(rT22.status).not.toBe(402);
+      expect(rT22.headers.get("cache-control")).toBe("public, max-age=15");
+      expect(rT22.headers.get("payment-required")).toBeNull();
+      expect(rT22.headers.get("x-holosol-trial-remaining")).toBeNull();
+
+      // #1178: wares.json <= 3.5 KiB & llms.txt expose /wrap, 62sN5ruW, Fwd8W2RJ, SP12tWFx, ETZVHjJs, xSOL/xTORO/xUSDC/tUSDC
+      const rWaresWrap = await worker.fetch(new Request("https://holosol.xyz/api/x402/wares.json"), TEST_ENV);
+      expect(rWaresWrap.status).toBe(200);
+      const waresWrapTxt = await rWaresWrap.text();
+      expect(waresWrapTxt.length).toBeLessThanOrEqual(3584);
+      expect(waresWrapTxt).toContain("https://torosol.fun/wrap");
+      expect(waresWrapTxt).toContain("62sN5ruW");
+      expect(waresWrapTxt).toContain("Fwd8W2RJ");
+      expect(waresWrapTxt).toContain("SP12tWFx");
+      expect(waresWrapTxt).toContain("ETZVHjJs");
+      expect(waresWrapTxt).toContain("xSOL");
+      expect(waresWrapTxt).toContain("xTORO");
+      expect(waresWrapTxt).toContain("xUSDC");
+      expect(waresWrapTxt).toContain("tUSDC");
+      expect(waresWrapTxt).toContain("https://torosol.fun/api/x402/wrap/trade");
+      expect(waresWrapTxt).toContain("https://torosol.fun/api/x402/wrap/launch");
+      const rLlmsWrap = await worker.fetch(new Request("https://holosol.xyz/llms.txt"), TEST_ENV);
+      expect(rLlmsWrap.status).toBe(200);
+      const llmsWrapTxt = await rLlmsWrap.text();
+      expect(llmsWrapTxt).toContain("https://torosol.fun/wrap");
+      expect(llmsWrapTxt).toContain("62sN5ruW");
+      expect(llmsWrapTxt).toContain("ETZVHjJs");
     } finally {
       globalThis.fetch = origFetch;
     }

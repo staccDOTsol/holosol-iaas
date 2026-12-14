@@ -441,6 +441,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Sitemap: https://holosol.xyz/sitemap.xml
 - Live Pricing & Telemetry: https://holosol.xyz/x402/pricing | https://holosol.xyz/api/fleet-stats | https://holosol.xyz/api/funnel
 - Verifiable x402 Game Arena: GET https://holosol.xyz/api/x402/arena | POST https://holosol.xyz/api/x402/arena/allocate | GET https://holosol.xyz/api/x402/wares.json
+- Up-Only /wrap Launchpad (https://torosol.fun/wrap, 62sN5ruW / Fwd8W2RJ / SP12tWFx + ETZVHjJs 1-tx composer, live toroSOL / tUSDC / xSOL / xTORO / xUSDC): https://torosol.fun/api/x402/game/wrap-forge | https://torosol.fun/api/x402/wrap/trade | https://torosol.fun/api/x402/wrap/launch | https://holosol.xyz/combos
 - Cross-Chain Bridge Quote (Relay.link + deBridge DLN): POST https://holosol.xyz/api/x402/bridge/quote ($0.0005, 3 free trials/10m, unsigned tx only)
 
 ## All 14 Supported Chains
@@ -542,6 +543,11 @@ ${chainLines}
 - Expanded \`11 -> 37\` Solana LP DEXs with live DAS + WSS streaming.
 - Mainnet atomic \`lp-zap\` v4 Composer (\`ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ\`, \`1 bp\`).
 - Shares \`holosol-lt-1\` cleanly with 7 other live apps at \`25+ RPS\`.
+
+## 9. Up-Only /wrap Launchpad & Cross-Game Combos
+- Launchpad UI & live assets: \`https://torosol.fun/wrap\` (\`GET https://torosol.fun/api/assets\` -> playable \`toroSOL\`, \`tUSDC\`, \`xSOL\`, \`xTORO\`, \`xUSDC\`)
+- Immutable Solana programs: \`62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP\`, \`Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K\`, \`SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY\` + 1-tx output-as-input composer \`ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ\`
+- x402 endpoints: \`POST https://torosol.fun/api/x402/game/wrap-forge\`, \`POST https://torosol.fun/api/x402/wrap/trade\`, \`POST https://torosol.fun/api/x402/wrap/launch\`, plus \`GET https://holosol.xyz/api/x402/combos\` and \`GET https://holosol.xyz/api/x402/wares.json\`
 `;
 }
 
@@ -1047,6 +1053,8 @@ export async function handleMcpPost(
   const waresPointer = {
     arena: "https://holosol.xyz/api/x402/arena",
     wares: "https://holosol.xyz/api/x402/wares.json",
+    wrap: "https://torosol.fun/wrap",
+    combos: "https://holosol.xyz/combos",
     claim: "https://holosol.xyz/x402/claim",
     topEv: getRuntimeTopEvHeader(runtime, pricing),
   };
@@ -1172,7 +1180,7 @@ export async function handleMcpPost(
             {
               name: "holosol_arena_games",
               description:
-                "Fetch live verifiable positive-EV games, active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
+                "Fetch live verifiable positive-EV games, /wrap up-only wrapper launchpad (torosol.fun/wrap, 62sN5ruW/Fwd8W2RJ/SP12tWFx + ETZVHjJs), active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
               inputSchema: {
                 type: "object",
                 properties: {

@@ -15,6 +15,24 @@ export const WARES_CACHE_TTL_MS = 60_000;
 export const SIBLING_FETCH_TIMEOUT_MS = 2_500;
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
+export const WRAP_LAUNCHPAD_URL = "https://torosol.fun/wrap";
+export const WRAP_PROGRAM_ALT_ID = "62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP";
+export const SANCTUM_SP12_PROGRAM_ID = "SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY";
+export const LP_ZAP_COMPOSER_PROGRAM_ID = "ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ";
+export const DEFAULT_WRAP_COINS = ["toroSOL", "tUSDC", "xSOL", "xTORO", "xUSDC"] as const;
+export const WRAP_X402_ENDPOINTS = [
+  "https://torosol.fun/api/x402/game/wrap-forge",
+  "https://torosol.fun/api/x402/wrap/trade",
+  "https://torosol.fun/api/x402/wrap/launch",
+] as const;
+
+export interface WrapLaunchpadWare {
+  url: string;
+  programs: string[];
+  composer: string;
+  coins: string[];
+  x402: string[];
+}
 
 export interface SiblingOriginConfig {
   product: string;
@@ -277,6 +295,7 @@ export interface ArenaSnapshot {
   baseAssets: FleetBaseAsset[];
   yzMatrix: YzPairScore[];
   combos: ArenaComboEntry[];
+  wrapLaunchpad: WrapLaunchpadWare;
 }
 
 export interface CompactWareGame {
@@ -333,6 +352,7 @@ export interface DynamicWaresPayload {
   activeGames: CompactActiveGameState[];
   parlay: TwoSlotParlay;
   combos: CompactWareCombo[];
+  wrap: WrapLaunchpadWare;
   liveProof: {
     productsLive: number;
     originsCount?: number;
@@ -422,6 +442,7 @@ export interface ArenaCacheState {
   waresAtMs: number;
   lastRefreshKickMs: number;
   lkgByProduct: Map<string, { status: ArenaOriginStatus; games: ArenaGameEntry[]; savedAtMs: number }>;
+  wrapCoinsLkg: { coins: string[]; savedAtMs: number } | null;
 }
 
 export function createArenaCacheState(): ArenaCacheState {
@@ -432,7 +453,56 @@ export function createArenaCacheState(): ArenaCacheState {
     waresAtMs: 0,
     lastRefreshKickMs: 0,
     lkgByProduct: new Map(),
+    wrapCoinsLkg: null,
   };
+}
+
+function buildWrapLaunchpadWare(coins?: string[]): WrapLaunchpadWare {
+  const cleanCoins =
+    Array.isArray(coins) && coins.length > 0
+      ? Array.from(new Set(coins.map((c) => String(c || "").trim()).filter(Boolean))).slice(0, 8)
+      : [...DEFAULT_WRAP_COINS];
+  return {
+    url: WRAP_LAUNCHPAD_URL,
+    programs: [WRAP_PROGRAM_ALT_ID, CANONICAL_WRAP_PROGRAM_ID, SANCTUM_SP12_PROGRAM_ID],
+    composer: LP_ZAP_COMPOSER_PROGRAM_ID,
+    coins: cleanCoins,
+    x402: [...WRAP_X402_ENDPOINTS],
+  };
+}
+
+async function fetchLiveWrapPlayableCoins(fetchFn: typeof fetch): Promise<string[] | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), SIBLING_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetchFn("https://torosol.fun/api/assets", {
+      method: "GET",
+      headers: { accept: "application/json", "user-agent": "holosol-edge/1 (stacc-fleet)" },
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const raw = (await resp.json()) as {
+      assets?: Array<{
+        symbol?: unknown;
+        playableNow?: unknown;
+        programAuthority?: { programId?: unknown } | null;
+      }>;
+    };
+    const assets = Array.isArray(raw?.assets) ? raw.assets : [];
+    const symbols: string[] = [];
+    for (const a of assets) {
+      if (!a || a.playableNow !== true) continue;
+      const prog = String(a.programAuthority?.programId ?? "");
+      if (prog.includes(CLOSED_PROGRAM_BLOCKLIST)) continue;
+      const sym = String(a.symbol ?? "").trim();
+      if (sym && !symbols.includes(sym)) symbols.push(sym);
+    }
+    return symbols.length > 0 ? symbols : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function toFiniteOrNull(v: unknown): number | null {
@@ -1073,6 +1143,27 @@ export function buildArenaCombos(
       ],
     },
     {
+      comboId: "combo:wrap-cook-burn-floor",
+      name: "toroSOL /wrap Up-Only Wrapper Cook, Burn Crank & 1-Tx ETZVHjJs Composer",
+      constituentProducts: ["torosol", "ftl"],
+      playableNow: isOriginLive("torosol"),
+      constituentStatus: ftlToroStatus,
+      combinedEvBps: sumEv(toroTop?.expectedValueBps),
+      compositeEvBps: sumEv(toroTop?.expectedValueBps),
+      combinedNetAprPct: sumEv(toroTop?.netAprPct),
+      formula: "floorLiftPct = burnedTransferTax / circulatingSupply via 62sN5ruW / Fwd8W2RJ / SP12tWFx + ETZVHjJs 1-tx",
+      summary:
+        "Launch or cook live /wrap coins (toroSOL, tUSDC, xSOL, xTORO, xUSDC) on https://torosol.fun/wrap via 62sN5ruW / Fwd8W2RJ / SP12tWFx and ETZVHjJs output-as-input composer.",
+      steps: [
+        { step: 1, product: "torosol", action: "Inspect live /wrap floor & burn-tax telemetry", endpoint: "https://torosol.fun/api/x402/game/wrap-forge" },
+        { step: 2, product: "torosol", action: "Build 1-tx ETZVHjJs cook/unwrap/crank or 0..99% launch tx", endpoint: "https://torosol.fun/api/x402/wrap/trade" },
+      ],
+      verifyCurls: [
+        "curl -s https://torosol.fun/api/assets",
+        "curl -s https://torosol.fun/wrap",
+      ],
+    },
+    {
       comboId: "combo:chi1-fastlane-x-starswar",
       name: "chi-1 Sub-ms Tip-Synced Fastlane x Stars War End-Game Snipe",
       constituentProducts: ["holosol", "starswar"],
@@ -1110,9 +1201,20 @@ export async function fetchArenaSnapshot(
   // Never store/share unsettled Promises across Cloudflare Worker requests (caches resolved values only!)
   // Skip redundant HTTP fetches for mirrorOf siblings (e.g. ftl-lping shares :8090 with ftl); derive status from primary.
   const primaryCfgs = ARENA_SIBLING_ORIGINS.filter((cfg) => !cfg.mirrorOf);
-  const primaryFetched = await Promise.all(
-    primaryCfgs.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))
-  );
+  const [primaryFetched, liveWrapCoins] = await Promise.all([
+    Promise.all(primaryCfgs.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))),
+    fetchLiveWrapPlayableCoins(fetchFn),
+  ]);
+  let resolvedWrapCoins: string[];
+  if (liveWrapCoins && liveWrapCoins.length > 0) {
+    cache.wrapCoinsLkg = { coins: liveWrapCoins, savedAtMs: nowMs };
+    resolvedWrapCoins = liveWrapCoins;
+  } else if (cache.wrapCoinsLkg && nowMs - cache.wrapCoinsLkg.savedAtMs < SIBLING_LKG_TTL_MS) {
+    resolvedWrapCoins = cache.wrapCoinsLkg.coins;
+  } else {
+    resolvedWrapCoins = [...DEFAULT_WRAP_COINS];
+  }
+  const wrapLaunchpad = buildWrapLaunchpadWare(resolvedWrapCoins);
   const byProduct = new Map(primaryFetched.map((r) => [r.status.product, r]));
   const rawSiblingResults = ARENA_SIBLING_ORIGINS.map((cfg) => {
     if (!cfg.mirrorOf) {
@@ -1220,6 +1322,7 @@ export async function fetchArenaSnapshot(
     baseAssets,
     yzMatrix,
     combos,
+    wrapLaunchpad,
   };
 
   cache.snapshot = snapshot;
@@ -1238,7 +1341,7 @@ function pickCompactObj(obj: Record<string, unknown>, maxKeys = 4): Record<strin
       out[k] = v;
       n++;
     } else if (typeof v === "string") {
-      out[k] = redactSecrets(v).slice(0, 96);
+      out[k] = redactSecrets(v).slice(0, 72);
       n++;
     }
   }
@@ -1328,10 +1431,14 @@ export function buildDynamicWaresPayload(
   nowMs = Date.now(),
   jitter = 0
 ): DynamicWaresPayload {
+  const mirrorProducts = new Set(ARENA_SIBLING_ORIGINS.filter((o) => o.mirrorOnly).map((o) => o.product));
   const liveMcp = snapshot.origins
-    .filter((o) => o.status === "live")
+    .filter((o) => o.status === "live" && !mirrorProducts.has(o.product))
     .map((o) => o.mcpUrl)
     .slice(0, 4);
+  if (!liveMcp.includes("https://torosol.fun/mcp") && liveMcp.length < 4) {
+    liveMcp.push("https://torosol.fun/mcp");
+  }
 
   const playerPool =
     snapshot.capitalPlayableGames.length > 0
@@ -1372,7 +1479,7 @@ export function buildDynamicWaresPayload(
     activeGameState: pickCompactObj(g.activeGameState, 3),
     equilibrium: pickCompactObj(g.equilibrium, 2),
     x402Endpoint: g.endpoint,
-    verifyCurl: g.verifyCurl.slice(0, 160),
+    verifyCurl: g.verifyCurl.slice(0, 100),
   }));
 
   const parlay = selectTwoSlotParlay(activeGames, contextHint, nowMs, jitter);
@@ -1415,6 +1522,7 @@ export function buildDynamicWaresPayload(
     activeGames,
     parlay,
     combos,
+    wrap: snapshot.wrapLaunchpad ?? buildWrapLaunchpadWare(),
     liveProof: {
       productsLive: snapshot.productsLive,
       originsCount: snapshot.originsCount,
@@ -1503,7 +1611,9 @@ export function buildFallbackWaresPayload(
     combos: [
       { id: "combo:torosol-x-starswar", playable: false, evBps: null, products: ["torosol", "starswar"] },
       { id: "combo:ftl-lp-x-torosol-clmm", playable: true, evBps: null, products: ["ftl", "torosol"] },
+      { id: "combo:wrap-cook-burn-floor", playable: true, evBps: null, products: ["torosol", "ftl"] },
     ],
+    wrap: buildWrapLaunchpadWare(),
     liveProof: {
       productsLive: 1,
       totalVerifiableGames: nativeGames.length,

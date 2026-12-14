@@ -800,11 +800,29 @@ const X402_SDK_UA_RE =
   /x402|agentcash|coinbase|payai|mcp|a2a|lumiere|fiderail|holosol-proxy|holosol-seed/i;
 const AUDITOR_UA_RE =
   /audit|radar|paycheck|lumiere|x402scan|scanner|spec.?check|genesis-buyer-intent/i;
+const CRAWLER_UA_RE =
+  /bot|crawler|spider|observatory|bazaar|liveness|mcpbeat|elevenlabs|monitor|uptime/i;
+const GENERIC_RUNTIME_UA_RE =
+  /^(node|undici|python-requests|python-urllib|go-http-client|axios|got|okhttp|deno|bun|fetch)(\/|$)/i;
 
-export type ExternalX402CallerKind = "auditor" | "buyer";
+export type ExternalX402CallerKind = "buyer" | "attempted" | "auditor" | "crawler" | "unknown";
 
-export function classifyExternalX402CallerKind(ua: string): ExternalX402CallerKind {
-  return AUDITOR_UA_RE.test(String(ua || "").trim()) ? "auditor" : "buyer";
+export function classifyExternalX402CallerKind(
+  ua: string,
+  hasPaymentHeader = false,
+  status = 0
+): ExternalX402CallerKind {
+  const cleanUa = String(ua || "").trim();
+  if (hasPaymentHeader && status === 200) return "buyer";
+  if (hasPaymentHeader) {
+    return AUDITOR_UA_RE.test(cleanUa) ? "auditor" : "attempted";
+  }
+  if (AUDITOR_UA_RE.test(cleanUa)) return "auditor";
+  if (CRAWLER_UA_RE.test(cleanUa)) return "crawler";
+  if (!cleanUa || cleanUa.toLowerCase() === "unknown" || GENERIC_RUNTIME_UA_RE.test(cleanUa)) {
+    return "unknown";
+  }
+  return "unknown";
 }
 
 export function classifyExternalTrafficKind(
@@ -814,11 +832,37 @@ export function classifyExternalTrafficKind(
 ): ExternalTrafficKind {
   const cleanPath = String(path || "").trim();
   const cleanUa = String(ua || "").trim();
+  if (hasPaymentOrSdkHeader) return "x402";
   if (SCRAPER_UA_RE.test(cleanUa)) return "scraper";
   if (SCRAPER_PATH_RE.test(cleanPath)) return "scraper";
-  if (hasPaymentOrSdkHeader || X402_SDK_UA_RE.test(cleanUa)) return "x402";
+  if (X402_SDK_UA_RE.test(cleanUa)) return "x402";
   if (X402_PATH_RE.test(cleanPath)) return "x402";
   return "scraper";
+}
+
+function selectExternalFunnelSubBucket(
+  runtime: EdgeRuntime,
+  path: string,
+  ua: string,
+  hasPaymentHeader: boolean,
+  hasSdkOrSessionHeader = false,
+  settled = false
+): FunnelBucketState {
+  if (settled) return runtime.funnel.externalX402;
+  const kind = classifyExternalTrafficKind(path, ua, hasPaymentHeader || hasSdkOrSessionHeader);
+  if (kind !== "x402") return runtime.funnel.externalScrapers;
+  const cleanUa = String(ua || "").trim();
+  if (AUDITOR_UA_RE.test(cleanUa)) return runtime.funnel.externalX402Auditors;
+  if (
+    !hasPaymentHeader &&
+    (CRAWLER_UA_RE.test(cleanUa) ||
+      !cleanUa ||
+      cleanUa.toLowerCase() === "unknown" ||
+      GENERIC_RUNTIME_UA_RE.test(cleanUa))
+  ) {
+    return runtime.funnel.externalX402Unknown;
+  }
+  return runtime.funnel.externalX402;
 }
 
 export interface ExternalX402RequestRecord {
@@ -838,6 +882,7 @@ export interface FunnelSnapshot {
   external: FunnelStageSummary;
   externalX402: FunnelStageSummary;
   externalX402Auditors: FunnelStageSummary;
+  externalX402Unknown: FunnelStageSummary;
   externalScrapers: FunnelStageSummary;
   x402SharePct: number;
   scraperSharePct: number;
@@ -888,6 +933,7 @@ export interface EdgeRuntime {
     external: FunnelBucketState;
     externalX402: FunnelBucketState;
     externalX402Auditors: FunnelBucketState;
+    externalX402Unknown: FunnelBucketState;
     externalScrapers: FunnelBucketState;
     stacc: FunnelBucketState;
     recentAttempts: FunnelAttemptRecord[];
@@ -978,6 +1024,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       external: createFunnelBucketState(),
       externalX402: createFunnelBucketState(),
       externalX402Auditors: createFunnelBucketState(),
+      externalX402Unknown: createFunnelBucketState(),
       externalScrapers: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
       recentAttempts: [],
@@ -1126,19 +1173,13 @@ export function recordFunnelDiscovery(
   const c = getOrCreateCallerStage(state, cls.callerHash, method, ua, nowMs);
   c.discovered = true;
   if (cls.bucket === "external") {
-    const hasPayOrSdk = Boolean(
-      request.headers.get("payment-signature") ||
-        request.headers.get("x-payment") ||
-        request.headers.get("sign-in-with-x") ||
-        request.headers.get("x-holosol-session")
+    const hasPayHdr = Boolean(
+      request.headers.get("payment-signature") || request.headers.get("x-payment")
     );
-    const kind = classifyExternalTrafficKind(path, ua, hasPayOrSdk);
-    const sub =
-      kind === "x402"
-        ? classifyExternalX402CallerKind(ua) === "auditor"
-          ? runtime.funnel.externalX402Auditors
-          : runtime.funnel.externalX402
-        : runtime.funnel.externalScrapers;
+    const hasSdkOrSession = Boolean(
+      request.headers.get("sign-in-with-x") || request.headers.get("x-holosol-session")
+    );
+    const sub = selectExternalFunnelSubBucket(runtime, path, ua, hasPayHdr, hasSdkOrSession, false);
     sub.discovered += 1;
     const sc = getOrCreateCallerStage(sub, cls.callerHash, method, ua, nowMs);
     sc.discovered = true;
@@ -1156,18 +1197,17 @@ function normalizeExtX402Record(raw: unknown): ExternalX402RequestRecord | null 
   const r = raw as Record<string, unknown>;
   if (typeof r.ts !== "string" || typeof r.path !== "string" || typeof r.method !== "string") return null;
   const ua = typeof r.ua === "string" ? r.ua : "unknown";
-  const callerKind: ExternalX402CallerKind =
-    r.callerKind === "auditor" || r.callerKind === "buyer"
-      ? r.callerKind
-      : classifyExternalX402CallerKind(ua);
+  const status = Number.isFinite(Number(r.status)) ? Number(r.status) : 0;
+  const hasPaymentHeader = Boolean(r.hasPaymentHeader);
+  const callerKind = classifyExternalX402CallerKind(ua, hasPaymentHeader, status);
   return {
     ts: r.ts,
     path: r.path,
     method: r.method,
     ua,
     callerKind,
-    status: Number.isFinite(Number(r.status)) ? Number(r.status) : 0,
-    hasPaymentHeader: Boolean(r.hasPaymentHeader),
+    status,
+    hasPaymentHeader,
     firstAcceptScheme: typeof r.firstAcceptScheme === "string" ? r.firstAcceptScheme : null,
     firstAcceptNetwork: typeof r.firstAcceptNetwork === "string" ? r.firstAcceptNetwork : null,
     firstAcceptAmount: typeof r.firstAcceptAmount === "string" ? r.firstAcceptAmount : null,
@@ -1268,12 +1308,12 @@ export function recordExternalX402Request(
   }
   const ua = sanitizeUa(request.headers.get("user-agent"));
   const hasPaymentHeader = Boolean(
-    request.headers.get(HEADER_PAYMENT_SIGNATURE) ||
-      request.headers.get("x-payment") ||
-      request.headers.get("sign-in-with-x") ||
-      request.headers.get("x-holosol-session")
+    request.headers.get(HEADER_PAYMENT_SIGNATURE) || request.headers.get("x-payment")
   );
-  if (classifyExternalTrafficKind(safePath, ua, hasPaymentHeader) !== "x402") return null;
+  const hasSdkOrSession =
+    hasPaymentHeader ||
+    Boolean(request.headers.get("sign-in-with-x") || request.headers.get("x-holosol-session"));
+  if (classifyExternalTrafficKind(safePath, ua, hasSdkOrSession) !== "x402") return null;
 
   let firstAcceptScheme: string | null = null;
   let firstAcceptNetwork: string | null = null;
@@ -1293,7 +1333,7 @@ export function recordExternalX402Request(
   }
 
   const rpcTag = responseRpcMethodMap.get(response);
-  const callerKind = classifyExternalX402CallerKind(ua);
+  const callerKind = classifyExternalX402CallerKind(ua, hasPaymentHeader, response.status);
   const rec: ExternalX402RequestRecord = {
     ts: new Date(nowMs).toISOString(),
     path: safePath,
@@ -1437,11 +1477,21 @@ export function buildFunnelSnapshot(
   }
   let uaScraperHits = 0;
   let uaAuditorHits = 0;
+  let uaUnknownHits = 0;
   let uaTotalHits = 0;
   for (const [uKey, cnt] of Object.entries(topUasClean)) {
     uaTotalHits += cnt;
-    if (SCRAPER_UA_RE.test(uKey)) uaScraperHits += cnt;
-    else if (AUDITOR_UA_RE.test(uKey)) uaAuditorHits += cnt;
+    const cleanU = uKey.trim();
+    if (SCRAPER_UA_RE.test(cleanU)) uaScraperHits += cnt;
+    else if (AUDITOR_UA_RE.test(cleanU)) uaAuditorHits += cnt;
+    else if (
+      CRAWLER_UA_RE.test(cleanU) ||
+      !cleanU ||
+      cleanU.toLowerCase() === "unknown" ||
+      GENERIC_RUNTIME_UA_RE.test(cleanU)
+    ) {
+      uaUnknownHits += cnt;
+    }
   }
   const pathTotalHits = pathScraperHits + pathX402Hits;
   const upScraperRatio =
@@ -1454,7 +1504,9 @@ export function buildFunnelSnapshot(
   const upNonScraperFrac = 1 - upScraperFrac;
   const upAuditorFrac =
     uaTotalHits > 0 ? Math.min(upNonScraperFrac, uaAuditorHits / uaTotalHits) : 0;
-  const upX402Frac = Math.max(0, upNonScraperFrac - upAuditorFrac);
+  const upUnknownFrac =
+    uaTotalHits > 0 ? Math.min(Math.max(0, upNonScraperFrac - upAuditorFrac), uaUnknownHits / uaTotalHits) : 0;
+  const upX402Frac = Math.max(0, upNonScraperFrac - upAuditorFrac - upUnknownFrac);
 
   const scaleUpstream = (frac: number): UpstreamExternalFunnel | null => {
     if (!upstreamExt) return null;
@@ -1472,6 +1524,7 @@ export function buildFunnelSnapshot(
   };
   const extX402Res = summarize(runtime.funnel.externalX402, scaleUpstream(upX402Frac));
   const extAuditorsRes = summarize(runtime.funnel.externalX402Auditors, scaleUpstream(upAuditorFrac));
+  const extUnknownRes = summarize(runtime.funnel.externalX402Unknown, scaleUpstream(upUnknownFrac));
   const extScraperRes = summarize(runtime.funnel.externalScrapers, scaleUpstream(upScraperFrac));
   const combined402 = extX402Res.summary.challenged_402 + extScraperRes.summary.challenged_402;
   const combinedDisc = extX402Res.summary.discovered + extScraperRes.summary.discovered;
@@ -1534,6 +1587,7 @@ export function buildFunnelSnapshot(
     external: extRes.summary,
     externalX402: extX402Res.summary,
     externalX402Auditors: extAuditorsRes.summary,
+    externalX402Unknown: extUnknownRes.summary,
     externalScrapers: extScraperRes.summary,
     x402SharePct,
     scraperSharePct,
@@ -4491,13 +4545,10 @@ export function buildGetRpc402Response(params: {
         return "/rpc";
       }
     })();
-    const extKind = classifyExternalTrafficKind(safePath, ua, false);
-    const sub =
-      extKind === "x402"
-        ? classifyExternalX402CallerKind(ua) === "auditor"
-          ? runtime.funnel.externalX402Auditors
-          : runtime.funnel.externalX402
-        : runtime.funnel.externalScrapers;
+    const hasPayHdr = Boolean(
+      request.headers.get(HEADER_PAYMENT_SIGNATURE) || request.headers.get("x-payment")
+    );
+    const sub = selectExternalFunnelSubBucket(runtime, safePath, ua, hasPayHdr, false, false);
     sub.challenged402 += 1;
     getOrCreateCallerStage(sub, cls.callerHash, sampleMethod, ua, nowMs).challenged402 = true;
   }
@@ -5983,13 +6034,14 @@ export async function handleRpcPost(
   const hasExternalPaymentAttempt =
     !authorizedByInternalKey &&
     Boolean(sigHdr || sessionHeaderToken || plainUrlToken || activeSession);
-  const extKind = classifyExternalTrafficKind(safePath, reqUa, Boolean(sigHdr || sessionHeaderToken || plainUrlToken));
-  const extSubBucket =
-    extKind === "x402"
-      ? classifyExternalX402CallerKind(reqUa) === "auditor"
-        ? runtime.funnel.externalX402Auditors
-        : runtime.funnel.externalX402
-      : runtime.funnel.externalScrapers;
+  const extSubBucket = selectExternalFunnelSubBucket(
+    runtime,
+    safePath,
+    reqUa,
+    Boolean(sigHdr),
+    Boolean(sessionHeaderToken || plainUrlToken),
+    false
+  );
 
   if (hasExternalPaymentAttempt) {
     const fState = runtime.funnel[classification.bucket];
@@ -6928,8 +6980,9 @@ export async function handleRpcPost(
       cs.attemptedPayment = true;
       cs.settledCount += 1;
       if (classification.bucket === "external") {
-        extSubBucket.settled200 += 1;
-        const sc = getOrCreateCallerStage(extSubBucket, classification.callerHash, methodsSummary, reqUa, finishMs);
+        const settledBucket = runtime.funnel.externalX402;
+        settledBucket.settled200 += 1;
+        const sc = getOrCreateCallerStage(settledBucket, classification.callerHash, methodsSummary, reqUa, finishMs);
         sc.attemptedPayment = true;
         sc.settledCount += 1;
       }
