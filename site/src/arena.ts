@@ -150,6 +150,58 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     mcpUrl: "https://wave0-games.jarettrsdunn.workers.dev/mcp",
     chains: ["hyperevm", "ethereum", "base", "bnb", "robinhood", "solana"],
   },
+  {
+    product: "gameception",
+    name: "Gameception 25-Game Cross-Arena Meta-Allocator",
+    origin: "https://gameception.games",
+    gamesUrl: "https://gameception.games/api/x402/games",
+    mcpUrl: "https://gameception.games/mcp",
+    chains: ["solana", "base", "elysium"],
+  },
+  {
+    product: "staccstake",
+    name: "StaccStake toroSOL/stacSOL NAV & Carry",
+    origin: "https://staccstake.fun",
+    gamesUrl: "https://staccstake.fun/api/x402/games",
+    mcpUrl: "https://staccstake.fun/mcp",
+    chains: ["solana"],
+  },
+  {
+    product: "tikpump",
+    name: "TikPump 9:16 Launch Feed & Velocity Derivatives",
+    origin: "https://tikpump.video",
+    probePath: "/.well-known/x402.json",
+    gamesUrl: "https://tikpump.video/.well-known/x402.json",
+    mcpUrl: "https://tikpump.video/mcp",
+    chains: ["solana", "base"],
+  },
+  {
+    product: "wakinggames",
+    name: "Waking Games Zoo Mendelian Hatchery & Duel Arena",
+    origin: "https://wakinggames.games",
+    probePath: "/.well-known/x402.json",
+    gamesUrl: "https://wakinggames.games/.well-known/x402.json",
+    mcpUrl: "https://wakinggames.games/mcp",
+    chains: ["solana", "base"],
+  },
+  {
+    product: "dcssquared",
+    name: "Dunn Creative Services Lean 4 & GPU Audit Studio",
+    origin: "https://dcssquared.com",
+    probePath: "/.well-known/x402.json",
+    gamesUrl: "https://dcssquared.com/.well-known/x402.json",
+    mcpUrl: "https://dcssquared.com/mcp",
+    chains: ["solana", "base"],
+  },
+  {
+    product: "marchbreak",
+    name: "March Break Forensic Evidence Archive",
+    origin: "https://marchbreak.fun",
+    probePath: "/.well-known/x402.json",
+    gamesUrl: "https://marchbreak.fun/.well-known/x402.json",
+    mcpUrl: "https://marchbreak.fun/mcp",
+    chains: ["solana", "base"],
+  },
 ];
 
 export type ArenaPlayClass = "capital_game" | "infra_savings";
@@ -751,6 +803,7 @@ async function fetchSingleOriginGamesUrl(
       headers: {
         accept: "application/json",
         "user-agent": "holosol-arena/1.0 (stacc-fleet)",
+        "x-holosol-probe": "1",
       },
     });
     const rttMs = Date.now() - started;
@@ -934,7 +987,7 @@ export function resolveFleetBaseAssets(
   const assets: FleetBaseAsset[] = [
     {
       symbol: "toroSOL",
-      mint: "SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY",
+      mint: "Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt",
       chain: "solana",
       nativeProduct: "torosol",
       floorAprPct: toroApr,
@@ -944,7 +997,7 @@ export function resolveFleetBaseAssets(
     },
     {
       symbol: "NOFLOWERS",
-      mint: "0xF761f24d99Df4717DE6ba8d5543b39440a619866",
+      mint: "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b",
       chain: "elysium",
       nativeProduct: "noflowers",
       floorAprPct: nfApr,
@@ -1542,39 +1595,52 @@ export function buildDynamicWaresPayload(
     topEvHeader,
   };
 
-  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561/#743) while preserving >= 2 diverse activeGames when possible
+  // Enforce strict <= 3.5 KiB ceiling for wares.json (#554/#561/#743/#1384) while ALWAYS preserving activeGames >= 2, topLiveGames >= 2, and combos >= 2
+  if (JSON.stringify(payload).length > 3440 && payload.mcp.length > 4) {
+    payload.mcp = payload.mcp.slice(0, 4);
+  }
+  while (JSON.stringify(payload).length > 3440 && payload.activeGames.length > 2) {
+    payload.activeGames.pop();
+  }
   while (JSON.stringify(payload).length > 3440 && payload.topLiveGames.length > 2) {
     payload.topLiveGames.pop();
   }
   while (JSON.stringify(payload).length > 3440 && payload.combos.length > 2) {
     payload.combos.pop();
   }
-  while (JSON.stringify(payload).length > 3440 && payload.activeGames.length > 3) {
-    payload.activeGames.pop();
+  if (JSON.stringify(payload).length > 3440) {
+    for (const g of payload.topLiveGames) {
+      g.verify = g.verify.slice(0, 36);
+    }
+    for (const a of payload.activeGames) {
+      a.verifyCurl = a.verifyCurl.slice(0, 40);
+      a.activeGameState = pickCompactObj(a.activeGameState, 1);
+      a.equilibrium = pickCompactObj(a.equilibrium, 1);
+    }
+    if (payload.parlay.relevant) {
+      payload.parlay.relevant.verifyCurl = payload.parlay.relevant.verifyCurl.slice(0, 40);
+    }
+    if (payload.parlay.spotlight) {
+      payload.parlay.spotlight.verifyCurl = payload.parlay.spotlight.verifyCurl.slice(0, 40);
+    }
   }
-  while (JSON.stringify(payload).length > 3440 && payload.topLiveGames.length > 1) {
+  if (JSON.stringify(payload).length > 3440 && payload.mcp.length > 2) {
+    payload.mcp = payload.mcp.slice(0, 2);
+  }
+  if (JSON.stringify(payload).length > 3440) {
+    for (const a of payload.activeGames) {
+      a.activeGameState = {};
+      a.equilibrium = {};
+    }
+  }
+  if (JSON.stringify(payload).length > 3500 && payload.wrap.x402.length > 1) {
+    payload.wrap = { ...payload.wrap, x402: payload.wrap.x402.slice(0, 1) };
+  }
+  while (JSON.stringify(payload).length > 3540 && payload.topLiveGames.length > 1) {
     payload.topLiveGames.pop();
   }
-  while (JSON.stringify(payload).length > 3440 && payload.activeGames.length > 2) {
-    payload.activeGames.pop();
-  }
-  while (JSON.stringify(payload).length > 3440 && payload.combos.length > 1) {
+  while (JSON.stringify(payload).length > 3540 && payload.combos.length > 1) {
     payload.combos.pop();
-  }
-  while (JSON.stringify(payload).length > 3440 && payload.topLiveGames.length > 0) {
-    payload.topLiveGames.pop();
-  }
-  while (JSON.stringify(payload).length > 3500 && payload.activeGames.length > 1) {
-    payload.activeGames.pop();
-  }
-  while (JSON.stringify(payload).length > 3520 && payload.combos.length > 0) {
-    payload.combos.pop();
-  }
-  if (JSON.stringify(payload).length > 3540 && payload.parlay.relevant) {
-    payload.parlay.relevant.verifyCurl = payload.parlay.relevant.verifyCurl.slice(0, 48);
-  }
-  if (JSON.stringify(payload).length > 3540 && payload.parlay.spotlight) {
-    payload.parlay.spotlight.verifyCurl = payload.parlay.spotlight.verifyCurl.slice(0, 48);
   }
   return payload;
 }

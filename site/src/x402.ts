@@ -11,6 +11,7 @@ import {
 import { buildOpenRpcDocument } from "./protocols-2026";
 import {
   build402FreeTrialOffer,
+  getTrialClientIpHash,
   recordTrialConversionIfApplicable,
   type FreeTrial402Offer,
 } from "./trial-keys";
@@ -1068,7 +1069,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     liveFeedback: {
       slot: 0,
       toroSolNavSol: null,
-      originsCount: 13,
+      originsCount: 19,
       originsLive: 1,
       live402PerHr: 0,
       updatedAt: new Date(nowMs).toISOString(),
@@ -2164,6 +2165,14 @@ function getColoEdgeCache(): Cache | null {
   } catch {
     return null;
   }
+}
+
+export function isFreeTrialSession(sess: SessionLedgerEntry | null | undefined): boolean {
+  return Boolean(
+    sess &&
+      (sess.isTrial === true ||
+        (sess.isTrial !== false && sess.token.startsWith("hs_trial_")))
+  );
 }
 
 export async function loadSessionByToken(
@@ -6607,7 +6616,7 @@ export async function handleRpcPost(
 
     if (eligibleForTrial) {
       const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
-      const trialMemKey = classification.callerHash;
+      const trialMemKey = getTrialClientIpHash(request);
       const trialKvKey = `${TRIAL_KV_PREFIX}${trialMemKey}:${windowId}`;
       const trialCacheReq = new Request(`https://holosol.xyz/__edge_trial/${trialMemKey}/${windowId}`);
       const edgeCache = getColoEdgeCache();
@@ -6720,11 +6729,7 @@ export async function handleRpcPost(
     recordMethodUsage(runtime, r.method, { callWeight: 1 }, nowMs);
   }
 
-  const isTrialSession = Boolean(
-    activeSession &&
-      (activeSession.isTrial === true ||
-        (activeSession.isTrial !== false && activeSession.token.startsWith("hs_trial_")))
-  );
+  const isTrialSession = isFreeTrialSession(activeSession);
 
   // Pre-upstream synchronous credit reservation prevents concurrent TOCTOU amplification on low-credit sessions
   let reservedSessionCredits = 0;
@@ -7423,7 +7428,7 @@ export async function handleArenaAllocatePost(
 
     if (eligibleForTrial) {
       const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
-      const trialMemKey = classification.callerHash;
+      const trialMemKey = getTrialClientIpHash(request);
       const trialKvKey = `${TRIAL_KV_PREFIX}${trialMemKey}:${windowId}`;
       const trialCacheReq = new Request(`https://holosol.xyz/__edge_trial/${trialMemKey}/${windowId}`);
       const edgeCache = getColoEdgeCache();
@@ -7515,6 +7520,7 @@ export async function handleArenaAllocatePost(
 
   const plan = await computePlan(input);
 
+  const isArenaTrialSession = isFreeTrialSession(activeSession);
   let settledPaymentResp: Record<string, unknown> | null = null;
   if (pendingFacilitatorSettle) {
     const settleRes = await pendingFacilitatorSettle();
@@ -7545,6 +7551,12 @@ export async function handleArenaAllocatePost(
       creditsCharged: quote.totalCredits,
       feePerCallUsd: quote.feePerCallUsd,
     };
+  } else if (activeSession && isArenaTrialSession) {
+    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
+    await saveSessionToKv(env, activeSession);
+    const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
+    if (waitUntil) waitUntil(trP);
+    else await trP;
   } else if (activeSession) {
     activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
     await saveSessionToKv(env, activeSession);
@@ -7563,13 +7575,21 @@ export async function handleArenaAllocatePost(
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Credits-Remaining",
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Credits-Remaining",
     ...(settledPaymentResp ? { [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(settledPaymentResp) } : {}),
     "cache-control": "no-store",
     "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
     "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
     "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
-    "x-holosol-plane": isDevTrial ? "dev-trial" : activeSession ? "session" : facilitatedUrl ? "x402" : "internal",
+    "x-holosol-plane": isDevTrial
+      ? "dev-trial"
+      : isArenaTrialSession
+        ? "free-trial"
+        : activeSession
+          ? "session"
+          : facilitatedUrl
+            ? "x402"
+            : "internal",
   };
   if (isDevTrial) {
     headers["x-holosol-trial-remaining"] = String(trialRemaining);
@@ -7577,6 +7597,10 @@ export async function handleArenaAllocatePost(
   }
   if (activeSession) {
     headers["x-holosol-credits-remaining"] = String(activeSession.credits);
+    if (isArenaTrialSession) {
+      headers["x-holosol-trial-credits-remaining"] = String(activeSession.credits);
+      headers["x-holosol-upgrade-url"] = "https://holosol.xyz/pricing";
+    }
   }
 
   return new Response(
@@ -7763,9 +7787,10 @@ export async function handleBridgeQuotePost(
 
     if (eligibleForTrial) {
       const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
-      const trialMemKey = `bridge:${classification.callerHash}`;
-      const trialKvKey = `${BRIDGE_TRIAL_KV_PREFIX}${classification.callerHash}:${windowId}`;
-      const trialCacheReq = new Request(`https://holosol.xyz/__edge_bridge_trial/${classification.callerHash}/${windowId}`);
+      const normalizedHash = getTrialClientIpHash(request);
+      const trialMemKey = `bridge:${normalizedHash}`;
+      const trialKvKey = `${BRIDGE_TRIAL_KV_PREFIX}${normalizedHash}:${windowId}`;
+      const trialCacheReq = new Request(`https://holosol.xyz/__edge_bridge_trial/${normalizedHash}/${windowId}`);
       const edgeCache = getColoEdgeCache();
       let usedCount = 0;
       const memRec = runtime.trialUsage.get(trialMemKey);
@@ -7859,6 +7884,7 @@ export async function handleBridgeQuotePost(
     );
   }
 
+  const isBridgeTrialSession = isFreeTrialSession(activeSession);
   let settledPaymentResp: Record<string, unknown> | null = null;
   if (pendingFacilitatorSettle) {
     const settleRes = await pendingFacilitatorSettle();
@@ -7889,6 +7915,12 @@ export async function handleBridgeQuotePost(
       creditsCharged: quote.totalCredits,
       feePerCallUsd: quote.feePerCallUsd,
     };
+  } else if (activeSession && isBridgeTrialSession) {
+    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
+    await saveSessionToKv(env, activeSession);
+    const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
+    if (waitUntil) waitUntil(trP);
+    else await trP;
   } else if (activeSession) {
     activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
     await saveSessionToKv(env, activeSession);
@@ -7907,13 +7939,21 @@ export async function handleBridgeQuotePost(
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Credits-Remaining",
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Credits-Remaining",
     ...(settledPaymentResp ? { [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(settledPaymentResp) } : {}),
     "cache-control": "no-store",
     "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
     "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
     "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
-    "x-holosol-plane": isDevTrial ? "dev-trial" : activeSession ? "session" : facilitatedUrl ? "x402" : "internal",
+    "x-holosol-plane": isDevTrial
+      ? "dev-trial"
+      : isBridgeTrialSession
+        ? "free-trial"
+        : activeSession
+          ? "session"
+          : facilitatedUrl
+            ? "x402"
+            : "internal",
   };
   if (isDevTrial) {
     headers["x-holosol-trial-remaining"] = String(trialRemaining);
@@ -7921,6 +7961,10 @@ export async function handleBridgeQuotePost(
   }
   if (activeSession) {
     headers["x-holosol-credits-remaining"] = String(activeSession.credits);
+    if (isBridgeTrialSession) {
+      headers["x-holosol-trial-credits-remaining"] = String(activeSession.credits);
+      headers["x-holosol-upgrade-url"] = "https://holosol.xyz/pricing";
+    }
   }
 
   return new Response(
@@ -8104,6 +8148,22 @@ export async function handleSnapshotEdgeRequest(
         check.isIncremental ? "incremental_snapshot" : "full_snapshot",
         0,
         "Session unknown or expired. Top up at https://holosol.xyz/x402/claim or pay per-snapshot via x402 v2",
+        undefined,
+        classifyCaller(request, env).bucket,
+        "GET"
+      );
+    }
+    if (isFreeTrialSession(activeSession)) {
+      return build402Response(
+        env,
+        runtime,
+        pricing,
+        snapQuote,
+        null,
+        resourceUrl,
+        check.isIncremental ? "incremental_snapshot" : "full_snapshot",
+        activeSession.credits,
+        "Free trial keys cover RPC reads only; snapshots require a paid session (https://holosol.xyz/pricing) or x402 payment",
         undefined,
         classifyCaller(request, env).bucket,
         "GET"

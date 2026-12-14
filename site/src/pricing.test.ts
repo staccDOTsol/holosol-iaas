@@ -51,6 +51,7 @@ import {
   probeTreasuryOnchainSettlements,
   recordFunnelDropoff,
   redactSecrets,
+  saveSessionToKv,
   selectEvmReadCandidates,
 } from "./x402";
 import {
@@ -63,7 +64,12 @@ import {
   verifyWithFacilitatorPool,
 } from "./facilitators";
 import { cancelExpiredUnpaidMppIntents, resetMppFloodStateForTest } from "./stripe-commerce";
-import { issueOrReuseTrialKey, normalizeTrialClientIp, resetTrialKeyStateForTest } from "./trial-keys";
+import {
+  build402FreeTrialOffer,
+  issueOrReuseTrialKey,
+  normalizeTrialClientIp,
+  resetTrialKeyStateForTest,
+} from "./trial-keys";
 import {
   HolosolFunnelDO,
   readCumulativeRailFunnel,
@@ -6205,6 +6211,188 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
       resetTrialKeyStateForTest();
       resetMppFloodStateForTest();
+      resetFunnelDoSeedFlagForTest();
+    }
+  });
+
+  test("Codex audit P0/P1: upgraded hs_trial_* never leaks on shared IP/IPv6 /48, snapshots reject trial keys, Arena suppresses PAYMENT-RESPONSE, DO->KV self-heals, X-Holosol-Trial normalizes IPv6 /48", async () => {
+    resetTrialKeyStateForTest();
+    resetFunnelDoSeedFlagForTest();
+    const kvStore = new Map<string, string>();
+    const kvMock = {
+      get: async (k: string) => kvStore.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        kvStore.set(k, v);
+      },
+      delete: async (k: string) => {
+        kvStore.delete(k);
+      },
+    };
+    const doMem = new Map<string, unknown>();
+    const doInstance = new HolosolFunnelDO({
+      storage: {
+        get: async <T,>(k: string) => doMem.get(k) as T | undefined,
+        put: async (k: string, v: unknown) => {
+          doMem.set(k, v);
+        },
+      },
+    });
+    const doNs: DurableObjectNamespaceLike = {
+      idFromName: (name: string) => ({ toString: () => name }),
+      get: () => ({
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          doInstance.fetch(input instanceof Request ? input : new Request(String(input), init)),
+      }),
+    };
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("helius") || u.includes("rpc.holosol.xyz")) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481337999 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const envSec: GatewayEnv = {
+        ...TEST_ENV,
+        HELIUS_RPC_URL: "https://helius.mock.local",
+        HOLOSOL_TELEMETRY_KV: kvMock,
+        FUNNEL_DO: doNs,
+      };
+      const rt = createEdgeRuntime();
+
+      // 1. P0-1: Claim hs_trial_* on IPv6 /48 address A, upgrade in-place to paid (isTrial=false, 200000 cr),
+      //    then confirm address B in the same /48 gets NEITHER token NOR balance on POST /api/trial-key or passive 402!
+      const reqA = new Request("https://holosol.xyz/api/trial-key", {
+        method: "POST",
+        headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "2001:db8:cafe:1111::1" },
+      });
+      const issued = await issueOrReuseTrialKey({ request: reqA, env: envSec, runtime: rt, nowMs: 1_700_000_000_000 });
+      expect(issued.ok).toBe(true);
+      if (!issued.ok) throw new Error("expected ok");
+      const trialTok = issued.trialKey;
+
+      // Simulate in-place upgrade to a $99 paid session keeping the same token string
+      const sessObj = rt.sessions.get(trialTok)!;
+      sessObj.isTrial = false;
+      sessObj.credits = 200_000;
+      delete sessObj.expiresAtMs;
+      await saveSessionToKv(envSec, sessObj);
+
+      const reqB = new Request("https://holosol.xyz/api/trial-key", {
+        method: "POST",
+        headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "2001:db8:cafe:9999::2" },
+      });
+      const leakTry = await issueOrReuseTrialKey({ request: reqB, env: envSec, runtime: rt, nowMs: 1_700_000_005_000 });
+      expect(leakTry.ok).toBe(false);
+      expect(JSON.stringify(leakTry)).not.toContain(trialTok);
+      expect(JSON.stringify(leakTry)).not.toContain("200000");
+
+      const offerB = await build402FreeTrialOffer({ request: reqB, env: envSec, runtime: rt, nowMs: 1_700_000_005_000 });
+      expect(offerB.trialKey).toBeUndefined();
+      expect(offerB.sessionUrl).toBeUndefined();
+      expect(offerB.creditsRemaining).toBeUndefined();
+
+      // 2. P0-2: Free hs_trial_* key is rejected (402) on snapshot route & suppresses PAYMENT-RESPONSE on Arena
+      const reqFresh = new Request("https://holosol.xyz/api/trial-key", {
+        method: "POST",
+        headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.77" },
+      });
+      const rFresh = await worker.fetch(reqFresh, envSec);
+      expect(rFresh.status).toBe(200);
+      const jFresh = (await rFresh.json()) as { trialKey: string };
+      expect(jFresh.trialKey).toMatch(/^hs_trial_/);
+
+      // Snapshot proxy must return 402 for a free trial key (never debit or call recordPaidCredits!)
+      const rSnap = await worker.fetch(
+        new Request(`https://holosol.xyz/s/${jFresh.trialKey}/incremental-snapshot-100-200-abc.tar.zst`, {
+          method: "GET",
+          headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.77" },
+        }),
+        envSec
+      );
+      expect(rSnap.status).toBe(402);
+
+      // Arena allocate with free trial key must NOT emit PAYMENT-RESPONSE and must tag x-holosol-plane: free-trial
+      const rArena = await worker.fetch(
+        new Request("https://holosol.xyz/api/x402/arena/allocate", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": "curl/8.7.1",
+            "cf-connecting-ip": "198.51.100.77",
+            "x-holosol-session": jFresh.trialKey,
+          },
+          body: JSON.stringify({ capitalUsd: 500, riskProfile: "kelly" }),
+        }),
+        envSec
+      );
+      expect(rArena.status).toBe(200);
+      expect(rArena.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
+      expect(rArena.headers.get("x-holosol-plane")).toBe("free-trial");
+
+      // 3. P1-3: DO->KV partial-write self-heal recovers missing KV session within 30s of DO claim
+      const rtHeal = createEdgeRuntime();
+      const reqHeal = new Request("https://holosol.xyz/api/trial-key", {
+        method: "POST",
+        headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.88" },
+      });
+      const firstHeal = await issueOrReuseTrialKey({ request: reqHeal, env: envSec, runtime: rtHeal, nowMs: 1_700_000_010_000 });
+      expect(firstHeal.ok).toBe(true);
+      if (!firstHeal.ok) throw new Error("expected ok");
+      // Simulate failed KV write + fresh isolate memory (clear both session & IP KV records so DO idempotent path executes)
+      kvStore.delete(`session:${firstHeal.trialKey}`);
+      for (const k of Array.from(kvStore.keys())) {
+        if (k.startsWith("trial_key_ip:")) kvStore.delete(k);
+      }
+      resetTrialKeyStateForTest();
+      const rtHeal2 = createEdgeRuntime();
+      const secondHeal = await issueOrReuseTrialKey({ request: reqHeal, env: envSec, runtime: rtHeal2, nowMs: 1_700_000_015_000 });
+      expect(secondHeal.ok).toBe(true);
+      if (!secondHeal.ok) throw new Error("expected ok");
+      expect(secondHeal.idempotent).toBe(true);
+      expect(secondHeal.trialKey).toBe(firstHeal.trialKey);
+      expect(secondHeal.creditsRemaining).toBe(100);
+      expect(kvStore.has(`session:${firstHeal.trialKey}`)).toBe(true);
+
+      // 4. P1-4: X-Holosol-Trial: 1 enforces 5-call limit across distinct /128s inside the same IPv6 /48
+      for (let i = 1; i <= 5; i++) {
+        const r = await worker.fetch(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "user-agent": "curl/8.7.1",
+              "cf-connecting-ip": `2001:db8:beef:${i.toString(16)}::${i}`,
+              "x-holosol-trial": "1",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "getSlot", params: [] }),
+          }),
+          envSec
+        );
+        expect(r.status).toBe(200);
+      }
+      const r6 = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": "curl/8.7.1",
+            "cf-connecting-ip": "2001:db8:beef:ffff::99",
+            "x-holosol-trial": "1",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "getSlot", params: [] }),
+        }),
+        envSec
+      );
+      expect(r6.status).toBe(402);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetTrialKeyStateForTest();
       resetFunnelDoSeedFlagForTest();
     }
   });

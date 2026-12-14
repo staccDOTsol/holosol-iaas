@@ -2,6 +2,7 @@ import {
   buildSessionUrls,
   EdgeRuntime,
   GatewayEnv,
+  isFreeTrialSession,
   loadSessionByToken,
   saveSessionToKv,
   SessionLedgerEntry,
@@ -30,6 +31,7 @@ interface TrialIpRecord {
   createdAtMs: number;
   expiresAtMs: number;
   converted?: boolean;
+  upgradedInPlace?: boolean;
 }
 
 const memTrialByIp = new Map<string, TrialIpRecord>();
@@ -88,12 +90,16 @@ export function normalizeTrialClientIp(rawIp: string): string {
   return ip.slice(0, 80);
 }
 
-function getTrialClientIp(request: Request): string {
+export function getTrialClientIp(request: Request): string {
   const cf = request.headers.get("cf-connecting-ip");
   if (cf && cf.trim()) return normalizeTrialClientIp(cf);
   const xff = request.headers.get("x-forwarded-for");
   if (xff && xff.trim()) return normalizeTrialClientIp(xff.split(",")[0]);
   return "anon";
+}
+
+export function getTrialClientIpHash(request: Request): string {
+  return sha256HexSync(getTrialClientIp(request)).slice(0, 24);
 }
 
 function getTrialClientAsn(request: Request): string {
@@ -268,7 +274,33 @@ export async function issueOrReuseTrialKey(params: {
 
   const existingRec = await loadTrialIpRecord(env, ipHash);
   if (existingRec && existingRec.expiresAtMs > nowMs) {
-    const sess = await loadSessionByToken(env, runtime, existingRec.token);
+    let sess = await loadSessionByToken(env, runtime, existingRec.token);
+    // Fail-closed: NEVER echo back a token that has been upgraded to a paid session (prevents shared-NAT / IPv6 /48 session hijack)
+    if (existingRec.upgradedInPlace || (sess && !isFreeTrialSession(sess))) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterSecs: Math.max(60, Math.ceil((existingRec.expiresAtMs - nowMs) / 1000)),
+        error:
+          "Free trial on this network was already upgraded to a paid key; use your paid session token directly or purchase a new pack at https://holosol.xyz/pricing.",
+      };
+    }
+    // Self-heal a partial KV write race if the claim was minted within the last 30s and KV missed the session
+    if (!sess && nowMs - existingRec.createdAtMs <= 30_000) {
+      sess = {
+        token: existingRec.token,
+        payer: `free-trial:${ipHash.slice(0, 12)}`,
+        credits: TRIAL_KEY_CREDITS,
+        createdAtMs: existingRec.createdAtMs,
+        updatedAtMs: nowMs,
+        rail: "free-trial",
+        sourceChain: "free-trial",
+        isTrial: true,
+        expiresAtMs: existingRec.expiresAtMs,
+      };
+      runtime.sessions.set(existingRec.token, sess);
+      await saveSessionToKv(env, sess);
+    }
     const urls = buildSessionUrls(existingRec.token, "https://holosol.xyz");
     const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
     const evmSessionUrl = isEvm && affinityChainSlug ? urls.evmUrls[affinityChainSlug] : undefined;
@@ -316,12 +348,44 @@ export async function issueOrReuseTrialKey(params: {
       };
     }
     if (doClaim.idempotent) {
+      let sess = await loadSessionByToken(env, runtime, doClaim.token);
+      if (sess && !isFreeTrialSession(sess)) {
+        await saveTrialIpRecord(env, ipHash, {
+          token: doClaim.token,
+          createdAtMs: doClaim.createdAtMs,
+          expiresAtMs: doClaim.expiresAtMs,
+          converted: true,
+          upgradedInPlace: true,
+        });
+        return {
+          ok: false,
+          rateLimited: true,
+          retryAfterSecs: Math.max(60, Math.ceil((doClaim.expiresAtMs - nowMs) / 1000)),
+          error:
+            "Free trial on this network was already upgraded to a paid key; use your paid session token directly or purchase a new pack at https://holosol.xyz/pricing.",
+        };
+      }
+      // Self-heal a partial DO->KV write race if the claim was minted within the last 30s and KV missed the session
+      if (!sess && nowMs - doClaim.createdAtMs <= 30_000 && doClaim.expiresAtMs > nowMs) {
+        sess = {
+          token: doClaim.token,
+          payer: `free-trial:${ipHash.slice(0, 12)}`,
+          credits: TRIAL_KEY_CREDITS,
+          createdAtMs: doClaim.createdAtMs,
+          updatedAtMs: nowMs,
+          rail: "free-trial",
+          sourceChain: "free-trial",
+          isTrial: true,
+          expiresAtMs: doClaim.expiresAtMs,
+        };
+        runtime.sessions.set(doClaim.token, sess);
+        await saveSessionToKv(env, sess);
+      }
       await saveTrialIpRecord(env, ipHash, {
         token: doClaim.token,
         createdAtMs: doClaim.createdAtMs,
         expiresAtMs: doClaim.expiresAtMs,
       });
-      const sess = await loadSessionByToken(env, runtime, doClaim.token);
       const urls = buildSessionUrls(doClaim.token, "https://holosol.xyz");
       const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
       const evmSessionUrl = isEvm && affinityChainSlug ? urls.evmUrls[affinityChainSlug] : undefined;
@@ -335,7 +399,7 @@ export async function issueOrReuseTrialKey(params: {
         ...(evmSessionUrl ? { evmSessionUrl } : {}),
         evmUrls: urls.evmUrls,
         credits: TRIAL_KEY_CREDITS,
-        creditsRemaining: sess ? sess.credits : TRIAL_KEY_CREDITS,
+        creditsRemaining: sess ? sess.credits : 0,
         standardCalls: TRIAL_KEY_STANDARD_CALLS,
         ttlSecs: Math.max(0, Math.ceil((doClaim.expiresAtMs - nowMs) / 1000)),
         expiresAt: new Date(doClaim.expiresAtMs).toISOString(),
@@ -435,11 +499,15 @@ export async function build402FreeTrialOffer(params: {
   }
   const ipHash = sha256HexSync(ip).slice(0, 24);
   const existingRec = await loadTrialIpRecord(env, ipHash);
-  if (!existingRec || existingRec.expiresAtMs <= nowMs) {
+  if (!existingRec || existingRec.expiresAtMs <= nowMs || existingRec.upgradedInPlace) {
     return staticOffer;
   }
   const sess = await loadSessionByToken(env, runtime, existingRec.token);
-  const creditsRemaining = sess ? sess.credits : 0;
+  // Fail-closed: never surface a missing session or an upgraded paid session token on passive 402
+  if (!sess || !isFreeTrialSession(sess)) {
+    return staticOffer;
+  }
+  const creditsRemaining = sess.credits;
   if (creditsRemaining <= 0) {
     return {
       credits: TRIAL_KEY_CREDITS,
@@ -475,22 +543,30 @@ export async function recordTrialConversionIfApplicable(
   runtime: EdgeRuntime,
   opts: { topUpToken?: string; request?: Request }
 ): Promise<boolean> {
-  if (opts.topUpToken && opts.topUpToken.startsWith("hs_trial_")) {
-    await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
-    return true;
-  }
+  const isTrialTopUp = Boolean(opts.topUpToken && opts.topUpToken.startsWith("hs_trial_"));
   if (opts.request) {
     const ip = getTrialClientIp(opts.request);
     if (ip && ip !== "anon") {
       const ipHash = sha256HexSync(ip).slice(0, 24);
       const rec = await loadTrialIpRecord(env, ipHash);
-      if (rec && !rec.converted) {
-        rec.converted = true;
-        await saveTrialIpRecord(env, ipHash, rec);
-        await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
-        return true;
+      if (rec) {
+        const shouldMarkUpgraded = isTrialTopUp && rec.token === opts.topUpToken;
+        if (!rec.converted || (shouldMarkUpgraded && !rec.upgradedInPlace)) {
+          const wasConverted = Boolean(rec.converted);
+          rec.converted = true;
+          if (shouldMarkUpgraded) rec.upgradedInPlace = true;
+          await saveTrialIpRecord(env, ipHash, rec);
+          if (!wasConverted) {
+            await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
+            return true;
+          }
+        }
       }
     }
+  }
+  if (isTrialTopUp) {
+    await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
+    return true;
   }
   return false;
 }
