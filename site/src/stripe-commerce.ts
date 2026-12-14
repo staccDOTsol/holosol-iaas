@@ -342,10 +342,12 @@ function extractFreshStripeDeposits(
       ? (piData.next_action as Record<string, unknown>)
       : null;
   if (!nextAction) return [];
-  const details = (nextAction.crypto_display_details ?? nextAction.deposit_details ?? nextAction) as Record<
-    string,
-    unknown
-  >;
+  const details = (
+    nextAction.crypto_display_details ??
+    nextAction.crypto_collect_deposit_details ??
+    nextAction.deposit_details ??
+    nextAction
+  ) as Record<string, unknown>;
   const rawExp = Number(details.expires_at ?? nextAction.expires_at ?? 0);
   const expiresIso =
     Number.isFinite(rawExp) && rawExp > 1_700_000_000
@@ -356,20 +358,31 @@ function extractFreshStripeDeposits(
   const addrMap =
     details.deposit_addresses && typeof details.deposit_addresses === "object"
       ? (details.deposit_addresses as Record<string, unknown>)
-      : null;
+      : details.networks && typeof details.networks === "object"
+        ? (details.networks as Record<string, unknown>)
+        : null;
 
   const pushChain = (chainKey: string, entry: unknown) => {
     const obj = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null;
-    const addr = typeof entry === "string" ? entry.trim() : typeof obj?.address === "string" ? obj.address.trim() : "";
+    const addr =
+      typeof entry === "string"
+        ? entry.trim()
+        : typeof obj?.address === "string"
+          ? obj.address.trim()
+          : typeof obj?.deposit_address === "string"
+            ? obj.deposit_address.trim()
+            : "";
     if (!addr || addr.length < 20) return;
     const k = chainKey.toLowerCase();
+    const rawAmt = typeof obj?.amount === "string" ? obj.amount : typeof obj?.amount === "number" ? String(obj.amount) : "";
+    const parsedAmt = rawAmt && /^\d+$/.test(rawAmt) && Number(rawAmt) >= 10_000 ? rawAmt : minAtomic;
     if (k.includes("solana")) {
       out.push({
         method: "solana",
         network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
         address: addr,
         currency: USDC_MAINNET_MINT,
-        amountAtomic: typeof obj?.amount === "string" && Number(obj.amount) >= 10_000 ? obj.amount : minAtomic,
+        amountAtomic: parsedAmt,
         expiresIso,
       });
     } else if (k.includes("tempo")) {
@@ -378,7 +391,7 @@ function extractFreshStripeDeposits(
         network: "eip155:4217",
         address: addr,
         currency: TEMPO_USDCE_ADDRESS,
-        amountAtomic: typeof obj?.amount === "string" && Number(obj.amount) >= 10_000 ? obj.amount : minAtomic,
+        amountAtomic: parsedAmt,
         expiresIso,
       });
     } else if (k.includes("base")) {
@@ -387,14 +400,18 @@ function extractFreshStripeDeposits(
         network: "eip155:8453",
         address: addr,
         currency: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        amountAtomic: typeof obj?.amount === "string" && Number(obj.amount) >= 10_000 ? obj.amount : minAtomic,
+        amountAtomic: parsedAmt,
         expiresIso,
       });
     }
   };
 
-  if (addrMap) {
+  if (addrMap && !Array.isArray(addrMap)) {
     for (const [k, v] of Object.entries(addrMap)) pushChain(k, v);
+  } else if (Array.isArray(details.deposit_addresses)) {
+    for (const item of details.deposit_addresses as Array<Record<string, unknown>>) {
+      if (item && typeof item === "object") pushChain(String(item.network ?? item.chain ?? ""), item);
+    }
   }
   if (out.length === 0 && typeof details.address === "string" && details.address.trim().length >= 20) {
     const net = String(details.network ?? "solana").toLowerCase();
@@ -987,6 +1004,9 @@ export async function handleMppPackRequest(
       "payment_method_types[0]": "crypto",
       "payment_method_data[type]": "crypto",
       "payment_method_options[crypto][mode]": "deposit",
+      "payment_method_options[crypto][deposit_options][networks][0]": "solana",
+      "payment_method_options[crypto][deposit_options][networks][1]": "tempo",
+      "payment_method_options[crypto][deposit_options][networks][2]": "base",
       "metadata[mpp_pack_id]": pack.id,
       "metadata[credits]": String(pack.credits),
     },
@@ -1044,7 +1064,11 @@ export async function handleMppPackRequest(
       });
     }
     if (deposits.length === 0) {
-      stripeDepositError = "Stripe PaymentIntent created without next_action deposit addresses (fail-closed: zero static fallback)";
+      const naKeys =
+        depositPiRes.data.next_action && typeof depositPiRes.data.next_action === "object"
+          ? Object.keys(depositPiRes.data.next_action as Record<string, unknown>).join(",")
+          : "none";
+      stripeDepositError = `Stripe PaymentIntent created without next_action deposit addresses (keys=${naKeys}, fail-closed)`;
     }
   } else {
     stripeDepositError = safeStripeErrMsg(
