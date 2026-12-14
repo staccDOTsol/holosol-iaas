@@ -64,6 +64,13 @@ import {
 } from "./facilitators";
 import { cancelExpiredUnpaidMppIntents, resetMppFloodStateForTest } from "./stripe-commerce";
 import { issueOrReuseTrialKey, resetTrialKeyStateForTest } from "./trial-keys";
+import {
+  HolosolFunnelDO,
+  readCumulativeRailFunnel,
+  recordRailFunnelDelta,
+  resetFunnelDoSeedFlagForTest,
+  type DurableObjectNamespaceLike,
+} from "./funnel-do";
 import worker from "./index";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -5757,6 +5764,307 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     } finally {
       globalThis.fetch = origFetch;
       resetTrialKeyStateForTest();
+    }
+  });
+
+  test("#1324 Cumulative multi-rail funnel (HolosolFunnelDO monotonic across isolates, MPP/Stripe/MCP/A2A/trial handlers, status-0 separation)", async () => {
+    resetTrialKeyStateForTest();
+    resetMppFloodStateForTest();
+    resetFunnelDoSeedFlagForTest();
+
+    // 1. Real HolosolFunnelDO with in-memory KV storage proving linearizable multi-isolate monotonicity
+    const doStore = new Map<string, unknown>();
+    const doInstance = new HolosolFunnelDO({
+      storage: {
+        async get<T = unknown>(k: string) {
+          return doStore.get(k) as T | undefined;
+        },
+        async put(k: string, v: unknown) {
+          doStore.set(k, v);
+        },
+      },
+    });
+    const mockDoNs: DurableObjectNamespaceLike = {
+      idFromName: (name: string) => name,
+      get: () => ({
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          doInstance.fetch(input instanceof Request ? input : new Request(String(input), init)),
+      }),
+    };
+
+    const kvStore = new Map<string, string>();
+    // Seed pre-DO legacy telemetry:v1 counts (5 trial calls) to verify zero drop on DO boot!
+    kvStore.set(
+      "telemetry:v1",
+      JSON.stringify({
+        updatedAtMs: Date.now(),
+        trialKeysIssued: 3,
+        trialCallsServed: 5,
+        trialConvertedToPaid: 1,
+      })
+    );
+    const kv = {
+      async get(key: string) {
+        return kvStore.get(key) ?? null;
+      },
+      async put(key: string, value: string) {
+        kvStore.set(key, value);
+      },
+      async delete(key: string) {
+        kvStore.delete(key);
+      },
+    };
+    const envDo: GatewayEnv = {
+      ...TEST_ENV,
+      STRIPE_SECRET_KEY: "sk_test_funnel_do_mock",
+      MPP_SECRET_KEY: "mpp_secret_funnel_do_mock",
+      HOLOSOL_TELEMETRY_KV: kv,
+      FUNNEL_DO: mockDoNs,
+    };
+
+    // Simulate two independent isolates writing concurrently/sequentially
+    const isoA = createEdgeRuntime();
+    const isoB = createEdgeRuntime();
+    await recordRailFunnelDelta(envDo, isoA, { "trial.trialCallsServed": 2 });
+    await recordRailFunnelDelta(envDo, isoB, { "trial.trialCallsServed": 3 });
+    const snapA = await readCumulativeRailFunnel(envDo, isoA);
+    const snapB = await readCumulativeRailFunnel(envDo, isoB);
+    expect(snapA.storage).toBe("durable-object");
+    expect(snapA.trial.trialKeysIssued).toBe(3);
+    expect(snapA.trial.trialCallsServed).toBe(10); // 5 (legacy KV seed) + 2 (isoA) + 3 (isoB)
+    expect(snapB.trial.trialCallsServed).toBe(10); // NEVER drops across isolates!
+    expect(snapB.trial.trialConvertedToPaid).toBe(1);
+
+    // 2. Wire all live handlers (MPP, Stripe Checkout, MCP, A2A) through worker.fetch against FUNNEL_DO
+    const origFetch = globalThis.fetch;
+    let piCounter = 0;
+    let settledPi = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("api.stripe.com/v1/payment_intents") && method === "POST") {
+        piCounter += 1;
+        return Response.json({
+          id: `pi_funnel_${piCounter}`,
+          status: "requires_action",
+          currency: "usd",
+          amount: 1,
+          amount_received: 0,
+          next_action: {
+            crypto_collect_deposit_details: {
+              deposit_addresses: {
+                base: { address: "0x1111111111111111111111111111111111111111" },
+                tempo: { address: "0x2222222222222222222222222222222222222222" },
+              },
+              expires_at: Math.floor(Date.now() / 1000) + 600,
+            },
+          },
+        });
+      }
+      if (url.includes("api.stripe.com/v1/payment_intents/pi_funnel_1") && method === "GET") {
+        return Response.json(
+          settledPi
+            ? { id: "pi_funnel_1", status: "succeeded", currency: "usd", amount: 1, amount_received: 1 }
+            : { id: "pi_funnel_1", status: "requires_action", currency: "usd", amount: 1, amount_received: 0 }
+        );
+      }
+      if (url.includes("api.stripe.com/v1/checkout/sessions") && method === "POST") {
+        return Response.json({ id: "cs_test_funnel01", url: "https://checkout.stripe.com/c/pay/cs_test_funnel01" });
+      }
+      if (url.includes("api.stripe.com/v1/checkout/sessions/cs_test_funnel01") && method === "GET") {
+        return Response.json({
+          id: "cs_test_funnel01",
+          payment_status: "paid",
+          status: "complete",
+          amount_total: 100,
+          currency: "usd",
+          metadata: { packId: "try" },
+        });
+      }
+      if (url.includes("helius.test") || url.includes("chi1.holosol.xyz") || url.includes("lt1.holosol.xyz")) {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: 481275000 });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    try {
+      const rBeforeF = await worker.fetch(new Request("https://holosol.xyz/api/funnel?fresh=1"), envDo);
+      const jBeforeF = (await rBeforeF.json()) as {
+        mpp: { challengesIssued: number; intentsCreated: number; intentsReused: number; settlementsSucceeded: number; usdSettled: number; creditsMinted: number };
+        stripeCheckout: { sessionsCreated: number; sessionsClaimed: number; usdSettled: number; creditsMinted: number };
+        mcp: { initializeCalls: number; toolsListCalls: number; toolsCallFree: number; toolsCall402: number; toolsCallPaid: number };
+        a2a: { cardFetches: number; sendMessageCalls: number; sendMessage402: number; sendMessagePaid: number };
+      };
+
+      // MPP: create fresh intent -> reuse open intent -> settle -> idempotent replay
+      const rMpp1 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envDo
+      );
+      expect(rMpp1.status).toBe(402);
+      const www1 = rMpp1.headers.get("www-authenticate") ?? "";
+
+      const rMpp2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envDo
+      );
+      expect(rMpp2.status).toBe(402);
+      expect(rMpp2.headers.get("x-mpp-intent-reused")).toBe("1");
+
+      const m = www1.match(/Payment id="([^"]+)", realm="([^"]+)", method="base", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      expect(m).toBeTruthy();
+      const cred = btoa(
+        JSON.stringify({
+          challenge: { id: m![1], realm: m![2], method: "base", intent: m![3], expires: m![4], request: m![5] },
+          payload: { txHash: "0xfunnel_paid" },
+        })
+      ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      settledPi = true;
+      const rMppSettle = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77", authorization: `Payment ${cred}` },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envDo
+      );
+      expect(rMppSettle.status).toBe(200);
+      // Idempotent replay must NOT double-count settlementsSucceeded / usdSettled!
+      const rMppReplay = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.77", authorization: `Payment ${cred}` },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envDo
+      );
+      expect(rMppReplay.status).toBe(200);
+
+      // Stripe Checkout: create -> claim -> idempotent replay
+      const rScCreate = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/checkout", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.78" },
+          body: JSON.stringify({ packId: "try" }),
+        }),
+        envDo
+      );
+      expect(rScCreate.status).toBe(200);
+      const rScClaim1 = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_funnel01"),
+        envDo
+      );
+      expect(rScClaim1.status).toBe(200);
+      const rScClaim2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_funnel01"),
+        envDo
+      );
+      expect(rScClaim2.status).toBe(200);
+
+      // MCP: initialize, tools/list, free tool call, 402 tool call
+      await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
+        }),
+        envDo
+      );
+      await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        }),
+        envDo
+      );
+      await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "holosol_chains", arguments: {} } }),
+        }),
+        envDo
+      );
+      await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-holosol-force-402": "1" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "holosol_rpc_call", arguments: { chain: "solana", method: "getSlot", params: [] } } }),
+        }),
+        envDo
+      );
+
+      // A2A: card fetch + SendMessage
+      const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), envDo);
+      expect(rCard.status).toBe(200);
+      const rA2a = await worker.fetch(
+        new Request("https://holosol.xyz/a2a", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "SendMessage", params: { message: { parts: [{ kind: "text", text: "status" }] } } }),
+        }),
+        envDo
+      );
+      expect(rA2a.status).toBe(200);
+
+      // Verify GET /api/funnel returns ALL 5 cumulative rails with exact counts
+      const rFunnel = await worker.fetch(new Request("https://holosol.xyz/api/funnel?fresh=1"), envDo);
+      expect(rFunnel.status).toBe(200);
+      const jFunnel = (await rFunnel.json()) as {
+        cumulativeStorage: string;
+        trial: { trialKeysIssued: number; trialCallsServed: number; trialConvertedToPaid: number };
+        mpp: { challengesIssued: number; intentsCreated: number; intentsReused: number; settlementsSucceeded: number; usdSettled: number; creditsMinted: number };
+        stripeCheckout: { sessionsCreated: number; sessionsClaimed: number; usdSettled: number; creditsMinted: number };
+        mcp: { initializeCalls: number; toolsListCalls: number; toolsCallFree: number; toolsCall402: number; toolsCallPaid: number };
+        a2a: { cardFetches: number; sendMessageCalls: number; sendMessage402: number; sendMessagePaid: number };
+        funnel: { mpp: unknown; stripeCheckout: unknown; mcp: unknown; a2a: unknown; trial: unknown };
+      };
+      expect(jFunnel.cumulativeStorage).toBe("durable-object");
+      expect(jFunnel.trial.trialCallsServed).toBeGreaterThanOrEqual(10);
+      expect(jFunnel.mpp.challengesIssued - jBeforeF.mpp.challengesIssued).toBe(2);
+      expect(jFunnel.mpp.intentsCreated - jBeforeF.mpp.intentsCreated).toBe(1);
+      expect(jFunnel.mpp.intentsReused - jBeforeF.mpp.intentsReused).toBe(1);
+      expect(jFunnel.mpp.settlementsSucceeded - jBeforeF.mpp.settlementsSucceeded).toBe(1);
+      expect(Number((jFunnel.mpp.usdSettled - jBeforeF.mpp.usdSettled).toFixed(2))).toBe(0.01);
+      expect(jFunnel.mpp.creditsMinted - jBeforeF.mpp.creditsMinted).toBe(200);
+      expect(jFunnel.stripeCheckout.sessionsCreated - jBeforeF.stripeCheckout.sessionsCreated).toBe(1);
+      expect(jFunnel.stripeCheckout.sessionsClaimed - jBeforeF.stripeCheckout.sessionsClaimed).toBe(1);
+      expect(Number((jFunnel.stripeCheckout.usdSettled - jBeforeF.stripeCheckout.usdSettled).toFixed(2))).toBe(1);
+      expect(jFunnel.stripeCheckout.creditsMinted - jBeforeF.stripeCheckout.creditsMinted).toBe(20_000);
+      expect(jFunnel.mcp.initializeCalls - jBeforeF.mcp.initializeCalls).toBe(1);
+      expect(jFunnel.mcp.toolsListCalls - jBeforeF.mcp.toolsListCalls).toBe(1);
+      expect(jFunnel.mcp.toolsCallFree - jBeforeF.mcp.toolsCallFree).toBe(1);
+      expect(jFunnel.mcp.toolsCall402 - jBeforeF.mcp.toolsCall402).toBe(1);
+      expect(jFunnel.a2a.cardFetches - jBeforeF.a2a.cardFetches).toBe(1);
+      expect(jFunnel.a2a.sendMessageCalls - jBeforeF.a2a.sendMessageCalls).toBe(1);
+      expect(jFunnel.funnel.mpp).toEqual(jFunnel.mpp);
+      expect(jFunnel.funnel.stripeCheckout).toEqual(jFunnel.stripeCheckout);
+      expect(jFunnel.funnel.mcp).toEqual(jFunnel.mcp);
+      expect(jFunnel.funnel.a2a).toEqual(jFunnel.a2a);
+
+      // 3. Upstream status 0 separated cleanly into clientAbortedStatus0 (not polluting HTTP topStatuses)
+      const rtStatus = createEdgeRuntime();
+      const snapStatus = buildFunnelSnapshot(rtStatus, {
+        top_statuses: { "0": 208725, "200": 11938, "402": 13529, "502": 21800 },
+      });
+      expect(snapStatus.topStatuses["0"]).toBeUndefined();
+      expect(snapStatus.clientAbortedStatus0).toBe(208725);
+      expect(snapStatus.topStatuses["200"]).toBe(11938);
+      expect(snapStatus.topStatuses["502"]).toBe(21800);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetTrialKeyStateForTest();
+      resetMppFloodStateForTest();
+      resetFunnelDoSeedFlagForTest();
     }
   });
 });

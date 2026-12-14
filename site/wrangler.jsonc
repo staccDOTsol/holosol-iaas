@@ -22,6 +22,20 @@
       "id": "240b3dfb5ef34db394fb5cf257be69f0"
     }
   ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FUNNEL_DO",
+        "class_name": "HolosolFunnelDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["HolosolFunnelDO"]
+    }
+  ],
   "vars": {
     "RPC_ORIGIN": "https://holosol.xyz",
     "BARE_METAL_RPC_ORIGIN": "https://rpc.holosol.xyz",

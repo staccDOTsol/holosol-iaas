@@ -7,6 +7,7 @@ import {
   SessionLedgerEntry,
 } from "./x402";
 import { sha256HexSync } from "./stripe-commerce";
+import { recordRailFunnelDelta } from "./funnel-do";
 
 export const TRIAL_KEY_CREDITS = 100; // $0.005 value = 50 standard Solana/EVM RPC or aichat.fyi calls
 export const TRIAL_KEY_STANDARD_CALLS = 50;
@@ -229,7 +230,7 @@ export async function issueOrReuseTrialKey(params: {
   runtime.sessions.set(token, session);
   await saveSessionToKv(env, session);
   await saveTrialIpRecord(env, ipHash, { token, createdAtMs: nowMs, expiresAtMs });
-  runtime.trialMetrics.trialKeysIssued += 1;
+  await recordRailFunnelDelta(env, runtime, { "trial.trialKeysIssued": 1 });
 
   const urls = buildSessionUrls(token, "https://holosol.xyz");
   const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
@@ -311,7 +312,7 @@ export async function recordTrialConversionIfApplicable(
   opts: { topUpToken?: string; request?: Request }
 ): Promise<boolean> {
   if (opts.topUpToken && opts.topUpToken.startsWith("hs_trial_")) {
-    runtime.trialMetrics.trialConvertedToPaid += 1;
+    await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 });
     return true;
   }
   if (opts.request) {
@@ -322,7 +323,7 @@ export async function recordTrialConversionIfApplicable(
       if (rec && !rec.converted) {
         rec.converted = true;
         await saveTrialIpRecord(env, ipHash, rec);
-        runtime.trialMetrics.trialConvertedToPaid += 1;
+        await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 });
         return true;
       }
     }

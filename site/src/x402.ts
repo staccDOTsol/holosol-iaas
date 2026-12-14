@@ -15,6 +15,12 @@ import {
   type FreeTrial402Offer,
 } from "./trial-keys";
 import {
+  createEmptyRailFunnelCounters,
+  recordRailFunnelDelta,
+  type CumulativeRailFunnelCounters,
+  type DurableObjectNamespaceLike,
+} from "./funnel-do";
+import {
   CallFeeQuote,
   CallerUsageStats,
   DEFAULT_PRICING_CONFIG,
@@ -245,6 +251,7 @@ export interface GatewayEnv extends FacilitatorEnv {
   MPP_SECRET_KEY?: string;
   STRIPE_PROFILE_ID?: string;
   HOLOSOL_TELEMETRY_KV?: TelemetryKvLike;
+  FUNNEL_DO?: DurableObjectNamespaceLike;
 }
 
 export const TREASURY_USDC_ATA = "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK";
@@ -908,12 +915,17 @@ export interface FunnelSnapshot {
   scraperSharePct: number;
   stacc: FunnelStageSummary;
   trial: TrialFunnelMetrics;
+  mpp: CumulativeRailFunnelCounters["mpp"];
+  stripeCheckout: CumulativeRailFunnelCounters["stripeCheckout"];
+  mcp: CumulativeRailFunnelCounters["mcp"];
+  a2a: CumulativeRailFunnelCounters["a2a"];
   dropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
   recentExternalX402: ExternalX402RequestRecord[];
   topPaths: Record<string, number>;
   topUas: Record<string, number>;
   topStatuses: Record<string, number>;
+  clientAbortedStatus0?: number;
 }
 
 export interface BareMetalReadNodeState {
@@ -928,6 +940,7 @@ export interface BareMetalReadNodeState {
 export interface EdgeRuntime {
   metrics: EdgeMetricsState;
   trialMetrics: TrialFunnelMetrics;
+  railFunnel: CumulativeRailFunnelCounters;
   sessions: Map<string, SessionLedgerEntry>;
   trialUsage: Map<string, { windowId: number; count: number }>;
   inflightClaims: Set<string>;
@@ -1021,6 +1034,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       trialCallsServed: 0,
       trialConvertedToPaid: 0,
     },
+    railFunnel: createEmptyRailFunnelCounters(),
     sessions: new Map(),
     trialUsage: new Map(),
     inflightClaims: new Set(),
@@ -1610,6 +1624,14 @@ export function buildFunnelSnapshot(
     return out;
   };
 
+  const rawTopStatuses = redactCountMap(upstreamExt?.top_statuses ?? upstreamExt?.topStatuses);
+  const clientAbortedStatus0 = rawTopStatuses["0"] ?? 0;
+  const httpTopStatuses: Record<string, number> = {};
+  for (const [code, cnt] of Object.entries(rawTopStatuses)) {
+    if (code === "0") continue;
+    httpTopStatuses[code] = cnt;
+  }
+
   return {
     external: extRes.summary,
     externalX402: extX402Res.summary,
@@ -1620,16 +1642,21 @@ export function buildFunnelSnapshot(
     scraperSharePct,
     stacc: staccRes.summary,
     trial: {
-      trialKeysIssued: runtime.trialMetrics.trialKeysIssued,
-      trialCallsServed: runtime.trialMetrics.trialCallsServed,
-      trialConvertedToPaid: runtime.trialMetrics.trialConvertedToPaid,
+      trialKeysIssued: Math.max(runtime.trialMetrics.trialKeysIssued, runtime.railFunnel.trial.trialKeysIssued),
+      trialCallsServed: Math.max(runtime.trialMetrics.trialCallsServed, runtime.railFunnel.trial.trialCallsServed),
+      trialConvertedToPaid: Math.max(runtime.trialMetrics.trialConvertedToPaid, runtime.railFunnel.trial.trialConvertedToPaid),
     },
+    mpp: { ...runtime.railFunnel.mpp },
+    stripeCheckout: { ...runtime.railFunnel.stripeCheckout },
+    mcp: { ...runtime.railFunnel.mcp },
+    a2a: { ...runtime.railFunnel.a2a },
     dropoffs,
     recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
     recentExternalX402: runtime.funnel.recentExternalX402.slice(0, 25),
     topPaths: topPathsClean,
     topUas: topUasClean,
-    topStatuses: redactCountMap(upstreamExt?.top_statuses ?? upstreamExt?.topStatuses),
+    topStatuses: httpTopStatuses,
+    ...(clientAbortedStatus0 > 0 ? { clientAbortedStatus0 } : {}),
   };
 }
 
@@ -7139,7 +7166,7 @@ export async function handleRpcPost(
       await saveSessionToKv(env, activeSession);
     }
     creditsRemaining = activeSession.credits;
-    runtime.trialMetrics.trialCallsServed += 1;
+    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 });
   } else if (activeSession) {
     // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
     if (reservedSessionCredits === 0) {
@@ -7168,7 +7195,7 @@ export async function handleRpcPost(
       });
     }
   } else if (isDevTrial) {
-    runtime.trialMetrics.trialCallsServed += 1;
+    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 });
     recordFunnelDiscovery(runtime, request, env, safePath, `trial:${methodsSummary}`, finishMs);
   }
 

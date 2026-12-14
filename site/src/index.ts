@@ -49,6 +49,8 @@ import {
   STRIPE_PREPAID_PACKS,
 } from "./stripe-commerce";
 import { handleTrialKeyRequest, renderPrivacyHtml } from "./trial-keys";
+import { HolosolFunnelDO, readCumulativeRailFunnel, recordRailFunnelDelta } from "./funnel-do";
+export { HolosolFunnelDO };
 import {
   buildAgentSkillsIndex,
   buildAiCatalog,
@@ -809,6 +811,13 @@ interface FleetStatsPayload {
       settleFailedPerHr: number;
       settled200PerHr: number;
     };
+    upstreamStatusAudit?: {
+      source: string;
+      byNode: Record<string, Record<string, number>>;
+      liveDeltas: Record<string, number>;
+      status0Note: string;
+      status502Note: string;
+    };
   };
   treasuryOnchain: TreasuryOnchainSnapshot;
   ftlProof: FtlProofSnapshot;
@@ -867,6 +876,8 @@ interface FleetStatsPayload {
   nodes: FleetNodeView[];
   standbyNodes: FleetNodeView[];
 }
+
+let baselineUpstreamStatusMap: Record<string, number> | null = null;
 
 async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStatsPayload> {
   const nowMs = Date.now();
@@ -1031,6 +1042,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   };
   const upstreamFleetAppCounts = new Map<string, number>();
   const upstreamFleetTape: ActivityEvent[] = [];
+  const upstreamStatusesByNode: Record<string, Record<string, number>> = {};
 
   const extraNodes: FleetNodeView[] = activeProbes.map(({ cfg, healthRes, metricsRes }) => {
     const h = healthRes.data;
@@ -1107,7 +1119,18 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       };
       mergeMap(mergedUpstreamFunnel.top_paths!, ef.top_paths ?? ef.topPaths);
       mergeMap(mergedUpstreamFunnel.top_uas!, ef.top_uas ?? ef.topUas);
-      mergeMap(mergedUpstreamFunnel.top_statuses!, ef.top_statuses ?? ef.topStatuses);
+      const nodeStatuses = ef.top_statuses ?? ef.topStatuses;
+      mergeMap(mergedUpstreamFunnel.top_statuses!, nodeStatuses);
+      if (nodeStatuses && typeof nodeStatuses === "object") {
+        const cleanNodeMap: Record<string, number> = {};
+        for (const [k, v] of Object.entries(nodeStatuses)) {
+          const cnt = asNum(v);
+          if (cnt > 0) cleanNodeMap[k] = cnt;
+        }
+        if (Object.keys(cleanNodeMap).length > 0) {
+          upstreamStatusesByNode[cfg.name] = cleanNodeMap;
+        }
+      }
     }
 
     const rawApps = m?.fleet_apps ?? m?.fleetApps ?? m?.active_apps ?? m?.activeApps;
@@ -1480,6 +1503,15 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     incumbentFormula: `Fly perf-8x 16GB ($${FTL_FLY_PERF_8X_USD_MO}/mo) + Helius Biz Stream ($${FTL_HELIUS_BIZ_STREAM_USD_MO}/mo) + ${ftlRaw.mibPerHr.toFixed(1)} MiB/hr * 730 / 1024 * $${FTL_EGRESS_USD_PER_GB}/GB ($${egressOverageUsdPerMo.toFixed(2)}/mo) = $${incumbentUsdPerMo}/mo`,
   };
 
+  const mergedRawStatuses = mergedUpstreamFunnel.top_statuses ?? {};
+  if (!baselineUpstreamStatusMap && Object.keys(mergedRawStatuses).length > 0) {
+    baselineUpstreamStatusMap = { ...mergedRawStatuses };
+  }
+  const liveStatusDeltas: Record<string, number> = {};
+  for (const [code, val] of Object.entries(mergedRawStatuses)) {
+    const baseVal = baselineUpstreamStatusMap?.[code] ?? val;
+    liveStatusDeltas[code] = Math.max(0, val - baseVal);
+  }
   const funnel = {
     ...baseFunnel,
     external: {
@@ -1494,6 +1526,13 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       verifyFailedPerHr: Number((baseFunnel.external.verify_failed / rollingWindowHrs).toFixed(1)),
       settleFailedPerHr: Number((baseFunnel.external.settle_failed / rollingWindowHrs).toFixed(1)),
       settled200PerHr: extPaidCallsPerHr,
+    },
+    upstreamStatusAudit: {
+      source: "lt1.holosol.xyz/metrics + chi1.holosol.xyz/metrics (cumulative Caddy access-log rollup)",
+      byNode: upstreamStatusesByNode,
+      liveDeltas: liveStatusDeltas,
+      status0Note: "Caddy status 0 represents client-aborted or incomplete TLS/HTTP2 streams (predominantly historical surebets-x402/1.0 fleet bursts), separated into clientAbortedStatus0.",
+      status502Note: "Cumulative upstream 502 count from lt1/chi1 Caddy logs; check liveDeltas['502'] for live active 502 rate.",
     },
   };
 
@@ -5055,6 +5094,9 @@ async function routeRequest(
 
   if (url.pathname === "/.well-known/agent.json" || url.pathname === "/.well-known/agent-card.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    if (request.method === "GET") {
+      await recordRailFunnelDelta(env, runtime, { "a2a.cardFetches": 1 });
+    }
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return new Response(JSON.stringify(buildAgentCard(env, pricing), null, 2), {
       headers: {
@@ -5407,22 +5449,36 @@ async function routeRequest(
   if (url.pathname === "/api/funnel") {
     const isFresh = url.searchParams.get("fresh") === "1";
     await hydrateRecentExternalX402FromKv(env, runtime);
-    const stats = await computeFleetStats(env, !isFresh);
+    const [stats, cumulative] = await Promise.all([
+      computeFleetStats(env, !isFresh),
+      readCumulativeRailFunnel(env, runtime),
+    ]);
     if (isFresh) schedulePersist(true);
     const mergedRecentExternalX402 = runtime.funnel.recentExternalX402.slice(0, 25);
-    const liveTrial = {
-      trialKeysIssued: Math.max(stats.funnel.trial?.trialKeysIssued ?? 0, runtime.trialMetrics.trialKeysIssued),
-      trialCallsServed: Math.max(stats.funnel.trial?.trialCallsServed ?? 0, runtime.trialMetrics.trialCallsServed),
-      trialConvertedToPaid: Math.max(stats.funnel.trial?.trialConvertedToPaid ?? 0, runtime.trialMetrics.trialConvertedToPaid),
-    };
+    const liveTrial = { ...cumulative.trial };
+    const liveMpp = { ...cumulative.mpp };
+    const liveStripeCheckout = { ...cumulative.stripeCheckout };
+    const liveMcp = { ...cumulative.mcp };
+    const liveA2a = { ...cumulative.a2a };
     return new Response(
       JSON.stringify(
         {
           updatedAt: stats.updatedAt,
+          cumulativeStorage: cumulative.storage,
           trial: liveTrial,
+          mpp: liveMpp,
+          stripeCheckout: liveStripeCheckout,
+          mcp: liveMcp,
+          a2a: liveA2a,
+          upstreamStatusAudit: stats.funnel.upstreamStatusAudit,
           funnel: {
             ...stats.funnel,
+            cumulativeStorage: cumulative.storage,
             trial: liveTrial,
+            mpp: liveMpp,
+            stripeCheckout: liveStripeCheckout,
+            mcp: liveMcp,
+            a2a: liveA2a,
             recentExternalX402: mergedRecentExternalX402,
           },
           treasuryOnchain: stats.treasuryOnchain,
