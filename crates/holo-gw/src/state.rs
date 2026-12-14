@@ -1236,51 +1236,56 @@ impl AppState {
     pub async fn probe_leaves_once(&self) {
         let slot_body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
         let health_body = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"getHealth"});
-        let count = self.cfg.leaf_urls.len();
-        let mut results: Vec<(usize, bool, Option<u64>, u64)> = Vec::with_capacity(count);
+        // Probe every leaf concurrently: with a 200ms cadence a sequential sweep (3s timeout each)
+        // would let one hung leaf stall the loop, and slots read seconds apart would make the
+        // earlier-probed leaves look lagging against max_slot and get drained.
+        let probe_timeout = Duration::from_millis(800);
+        let probes = self.cfg.leaf_urls.iter().cloned().enumerate().map(|(i, url)| {
+            let health_body = &health_body;
+            let slot_body = &slot_body;
+            async move {
+                let t0 = Instant::now();
+                let (health_res, slot_res) = tokio::join!(
+                    self.http
+                        .post(&url)
+                        .timeout(probe_timeout)
+                        .json(health_body)
+                        .send(),
+                    self.http
+                        .post(&url)
+                        .timeout(probe_timeout)
+                        .json(slot_body)
+                        .send(),
+                );
+                let rtt = t0.elapsed().as_millis() as u64;
 
-        for i in 0..count {
-            let url = self.cfg.leaf_urls[i].clone();
-            let t0 = Instant::now();
-            let (health_res, slot_res) = tokio::join!(
-                self.http
-                    .post(&url)
-                    .timeout(Duration::from_secs(3))
-                    .json(&health_body)
-                    .send(),
-                self.http
-                    .post(&url)
-                    .timeout(Duration::from_secs(3))
-                    .json(&slot_body)
-                    .send(),
-            );
-            let rtt = t0.elapsed().as_millis() as u64;
+                let health_ok = match health_res {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.get("result")
+                                .and_then(|res| res.as_str())
+                                .map(|s| s == "ok")
+                        })
+                        .unwrap_or(false),
+                    _ => false,
+                };
 
-            let health_ok = match health_res {
-                Ok(r) if r.status().is_success() => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("result")
-                            .and_then(|res| res.as_str())
-                            .map(|s| s == "ok")
-                    })
-                    .unwrap_or(false),
-                _ => false,
-            };
+                let slot_opt = match slot_res {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("result").and_then(|s| s.as_u64())),
+                    _ => None,
+                };
 
-            let slot_opt = match slot_res {
-                Ok(r) if r.status().is_success() => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("result").and_then(|s| s.as_u64())),
-                _ => None,
-            };
-
-            results.push((i, health_ok, slot_opt, rtt));
-        }
+                (i, health_ok, slot_opt, rtt)
+            }
+        });
+        let results: Vec<(usize, bool, Option<u64>, u64)> = join_all(probes).await;
 
         let max_slot = results
             .iter()
@@ -1307,17 +1312,21 @@ impl AppState {
     }
 
     /// Background task: probes every Plane 1 leaf every 200ms (~1 fast slot) for `getHealth` + `getSlot`
-    /// & drains lagging nodes (> max_slot_lag). Flushes metrics + tenant snapshot every 30s (150 ticks).
+    /// & drains lagging nodes (> max_slot_lag). Flushes metrics + tenant snapshot every 30s.
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
-            let mut ticks: u64 = 0;
+            // Fixed-rate ticks (not sleep-after-probe) so cadence stays 200ms regardless of probe RTT,
+            // and the snapshot flush keys off wall-clock time so slow probes can't stretch it.
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_snapshot = Instant::now();
             loop {
+                tick.tick().await;
                 self.probe_leaves_once().await;
-                ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(150) {
+                if last_snapshot.elapsed() >= Duration::from_secs(30) {
                     self.save_snapshot();
+                    last_snapshot = Instant::now();
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         });
     }
