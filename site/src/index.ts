@@ -72,6 +72,7 @@ import {
   build402Response,
   buildAgentGuide,
   buildFunnelSnapshot,
+  buildGetRpc402Response,
   buildZeroSdkDiscoveryInfo,
   createEdgeRuntime,
   getCurrentPricingSnapshot,
@@ -85,9 +86,11 @@ import {
   handleClaimPost,
   handleRpcPost,
   handleSnapshotEdgeRequest,
+  hydrateRecentExternalX402FromKv,
   hydrateTelemetryFromKv,
   isValidSnapshotUpstreamPath,
   ingestUpstreamFunnelDelta,
+  persistExternalX402EventToKv,
   persistTelemetryToKv,
   probeHeliusEdgeHealth,
   probeTreasuryOnchainSettlements,
@@ -4274,24 +4277,26 @@ async function routeRequest(
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/rpc") {
     recordFunnelDiscovery(runtime, request, env, "/rpc", request.method);
-    const meta = {
-      endpoint: "https://holosol.xyz/rpc",
-      chain: "solana",
-      name: "Solana Mainnet",
-      caip2: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-      usage: "POST JSON-RPC 2.0",
-      freeProbes: ["getHealth", "getVersion"],
-      freeTrialReadsPer10m: 5,
-      freeTrialHeader: "X-Holosol-Trial: 1",
-      zeroSdkClaim: "https://holosol.xyz/x402/claim",
-      x402Manifest: "https://holosol.xyz/.well-known/x402.json",
-    };
-    return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
-      status: 200,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "access-control-allow-origin": "*",
-        "cache-control": "public, max-age=60",
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return buildGetRpc402Response({
+      env,
+      runtime,
+      pricing,
+      request,
+      resourceUrl: "https://holosol.xyz/rpc",
+      sampleMethod: "getSlot",
+      affinityChainSlug: "solana",
+      extraMeta: {
+        endpoint: "https://holosol.xyz/rpc",
+        chain: "solana",
+        name: "Solana Mainnet",
+        caip2: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        usage: "POST JSON-RPC 2.0",
+        freeProbes: ["getHealth", "getVersion"],
+        freeTrialReadsPer10m: 5,
+        freeTrialHeader: "X-Holosol-Trial: 1",
+        zeroSdkClaim: "https://holosol.xyz/x402/claim",
+        x402Manifest: "https://holosol.xyz/.well-known/x402.json",
       },
     });
   }
@@ -4308,33 +4313,35 @@ async function routeRequest(
       return Response.json({ error: "unsupported EVM chain" }, { status: 404, headers: { "access-control-allow-origin": "*" } });
     }
     recordFunnelDiscovery(runtime, request, env, `/evm/${canonicalSlug}`, request.method);
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     const shardInfo = EVM_SHARD_MAP[canonicalSlug];
-    const meta = {
-      endpoint: `https://holosol.xyz/evm/${canonicalSlug}`,
-      chain: entry.slug,
-      name: entry.name,
-      caip2: entry.caip2,
-      chainIdHex: entry.chainIdHex,
-      ...(shardInfo
-        ? {
-            evmShard: shardInfo.shardId,
-            evmShardNode: shardInfo.nodeName,
-            evmShardPlane: shardInfo.planeLabel,
-          }
-        : {}),
-      usage: "POST JSON-RPC 2.0",
-      freeProbes: ["eth_chainId"],
-      freeTrialReadsPer10m: 5,
-      freeTrialHeader: "X-Holosol-Trial: 1",
-      zeroSdkClaim: "https://holosol.xyz/x402/claim",
-      x402Manifest: "https://holosol.xyz/.well-known/x402.json",
-    };
-    return new Response(request.method === "HEAD" ? null : JSON.stringify(meta, null, 2), {
-      status: 200,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "access-control-allow-origin": "*",
-        "cache-control": "public, max-age=60",
+    return buildGetRpc402Response({
+      env,
+      runtime,
+      pricing,
+      request,
+      resourceUrl: `https://holosol.xyz/evm/${canonicalSlug}`,
+      sampleMethod: "eth_blockNumber",
+      affinityChainSlug: canonicalSlug,
+      extraMeta: {
+        endpoint: `https://holosol.xyz/evm/${canonicalSlug}`,
+        chain: entry.slug,
+        name: entry.name,
+        caip2: entry.caip2,
+        chainIdHex: entry.chainIdHex,
+        ...(shardInfo
+          ? {
+              evmShard: shardInfo.shardId,
+              evmShardNode: shardInfo.nodeName,
+              evmShardPlane: shardInfo.planeLabel,
+            }
+          : {}),
+        usage: "POST JSON-RPC 2.0",
+        freeProbes: ["eth_chainId"],
+        freeTrialReadsPer10m: 5,
+        freeTrialHeader: "X-Holosol-Trial: 1",
+        zeroSdkClaim: "https://holosol.xyz/x402/claim",
+        x402Manifest: "https://holosol.xyz/.well-known/x402.json",
       },
     });
   }
@@ -5077,13 +5084,18 @@ async function routeRequest(
 
   if (url.pathname === "/api/funnel") {
     const isFresh = url.searchParams.get("fresh") === "1";
+    await hydrateRecentExternalX402FromKv(env, runtime);
     const stats = await computeFleetStats(env, !isFresh);
     if (isFresh) schedulePersist(true);
+    const mergedRecentExternalX402 = runtime.funnel.recentExternalX402.slice(0, 25);
     return new Response(
       JSON.stringify(
         {
           updatedAt: stats.updatedAt,
-          funnel: stats.funnel,
+          funnel: {
+            ...stats.funnel,
+            recentExternalX402: mergedRecentExternalX402,
+          },
           treasuryOnchain: stats.treasuryOnchain,
           pmfRatesPerHr: {
             external: {
@@ -5297,8 +5309,14 @@ export default {
   ): Promise<Response> {
     try {
       const resp = await routeRequest(request, env, ctx);
-      if (recordExternalX402Request(runtime, request, env, resp) && ctx && typeof ctx.waitUntil === "function") {
-        ctx.waitUntil(persistTelemetryToKv(env, runtime));
+      const extRec = recordExternalX402Request(runtime, request, env, resp);
+      if (extRec) {
+        const kvWrite = persistExternalX402EventToKv(env, extRec);
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(kvWrite);
+        } else {
+          await kvWrite;
+        }
       }
       return withDiscoveryHeaders(resp, getRuntimeTopEvHeader(runtime));
     } catch (err) {

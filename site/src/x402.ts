@@ -222,7 +222,8 @@ const BASE58_MAP = (() => {
 
 export interface TelemetryKvLike {
   get(key: string): Promise<string | null>;
-  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  put(key: string, value: string, options?: { expirationTtl?: number; metadata?: unknown }): Promise<void>;
+  list?(options?: { prefix?: string; limit?: number }): Promise<{ keys: Array<{ name: string; metadata?: unknown }> }>;
 }
 
 export interface GatewayEnv extends FacilitatorEnv {
@@ -797,6 +798,14 @@ const X402_PATH_RE =
   /^\/(?:rpc\b|evm\/|mcp\b|a2a\b|api\/x402\/|s\/|x402\/|\.well-known\/|openapi\.json|llms(?:-full)?\.txt)/i;
 const X402_SDK_UA_RE =
   /x402|agentcash|coinbase|payai|mcp|a2a|lumiere|fiderail|holosol-proxy|holosol-seed/i;
+const AUDITOR_UA_RE =
+  /audit|radar|paycheck|lumiere|x402scan|scanner|spec.?check|genesis-buyer-intent/i;
+
+export type ExternalX402CallerKind = "auditor" | "buyer";
+
+export function classifyExternalX402CallerKind(ua: string): ExternalX402CallerKind {
+  return AUDITOR_UA_RE.test(String(ua || "").trim()) ? "auditor" : "buyer";
+}
 
 export function classifyExternalTrafficKind(
   path: string,
@@ -817,6 +826,7 @@ export interface ExternalX402RequestRecord {
   path: string;
   method: string;
   ua: string;
+  callerKind: ExternalX402CallerKind;
   status: number;
   hasPaymentHeader: boolean;
   firstAcceptScheme: string | null;
@@ -827,6 +837,7 @@ export interface ExternalX402RequestRecord {
 export interface FunnelSnapshot {
   external: FunnelStageSummary;
   externalX402: FunnelStageSummary;
+  externalX402Auditors: FunnelStageSummary;
   externalScrapers: FunnelStageSummary;
   x402SharePct: number;
   scraperSharePct: number;
@@ -876,6 +887,7 @@ export interface EdgeRuntime {
   funnel: {
     external: FunnelBucketState;
     externalX402: FunnelBucketState;
+    externalX402Auditors: FunnelBucketState;
     externalScrapers: FunnelBucketState;
     stacc: FunnelBucketState;
     recentAttempts: FunnelAttemptRecord[];
@@ -965,6 +977,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     funnel: {
       external: createFunnelBucketState(),
       externalX402: createFunnelBucketState(),
+      externalX402Auditors: createFunnelBucketState(),
       externalScrapers: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
       recentAttempts: [],
@@ -1120,7 +1133,12 @@ export function recordFunnelDiscovery(
         request.headers.get("x-holosol-session")
     );
     const kind = classifyExternalTrafficKind(path, ua, hasPayOrSdk);
-    const sub = kind === "x402" ? runtime.funnel.externalX402 : runtime.funnel.externalScrapers;
+    const sub =
+      kind === "x402"
+        ? classifyExternalX402CallerKind(ua) === "auditor"
+          ? runtime.funnel.externalX402Auditors
+          : runtime.funnel.externalX402
+        : runtime.funnel.externalScrapers;
     sub.discovered += 1;
     const sc = getOrCreateCallerStage(sub, cls.callerHash, method, ua, nowMs);
     sc.discovered = true;
@@ -1129,15 +1147,119 @@ export function recordFunnelDiscovery(
 
 const responseRpcMethodMap = new WeakMap<Response, string>();
 
+const EXT_X402_KV_PREFIX = "extx402:";
+const EXT_X402_KV_TTL_SECS = 24 * 3600;
+const EXT_X402_MAX_TS = 9_999_999_999_999;
+
+function normalizeExtX402Record(raw: unknown): ExternalX402RequestRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.ts !== "string" || typeof r.path !== "string" || typeof r.method !== "string") return null;
+  const ua = typeof r.ua === "string" ? r.ua : "unknown";
+  const callerKind: ExternalX402CallerKind =
+    r.callerKind === "auditor" || r.callerKind === "buyer"
+      ? r.callerKind
+      : classifyExternalX402CallerKind(ua);
+  return {
+    ts: r.ts,
+    path: r.path,
+    method: r.method,
+    ua,
+    callerKind,
+    status: Number.isFinite(Number(r.status)) ? Number(r.status) : 0,
+    hasPaymentHeader: Boolean(r.hasPaymentHeader),
+    firstAcceptScheme: typeof r.firstAcceptScheme === "string" ? r.firstAcceptScheme : null,
+    firstAcceptNetwork: typeof r.firstAcceptNetwork === "string" ? r.firstAcceptNetwork : null,
+    firstAcceptAmount: typeof r.firstAcceptAmount === "string" ? r.firstAcceptAmount : null,
+  };
+}
+
+function mergeExtX402Records(
+  a: ExternalX402RequestRecord[],
+  b: ExternalX402RequestRecord[]
+): ExternalX402RequestRecord[] {
+  const seen = new Set<string>();
+  const out: ExternalX402RequestRecord[] = [];
+  for (const item of [...a, ...b]) {
+    const norm = normalizeExtX402Record(item);
+    if (!norm) continue;
+    const dedupeKey = `${norm.ts}|${norm.path}|${norm.method}|${norm.ua}|${norm.status}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(norm);
+  }
+  out.sort((x, y) => (y.ts > x.ts ? 1 : y.ts < x.ts ? -1 : 0));
+  return out.slice(0, 25);
+}
+
+export async function persistExternalX402EventToKv(
+  env: GatewayEnv,
+  rec: ExternalX402RequestRecord,
+  nowMs = Date.now()
+): Promise<void> {
+  if (!env.HOLOSOL_TELEMETRY_KV) return;
+  try {
+    const inv = String(Math.max(0, EXT_X402_MAX_TS - Math.trunc(nowMs))).padStart(13, "0");
+    const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 6);
+    const key = `${EXT_X402_KV_PREFIX}${inv}:${rand}`;
+    await env.HOLOSOL_TELEMETRY_KV.put(key, JSON.stringify(rec), {
+      expirationTtl: EXT_X402_KV_TTL_SECS,
+      metadata: rec,
+    });
+  } catch {
+    // Best-effort collision-free per-event KV write
+  }
+}
+
+export async function hydrateRecentExternalX402FromKv(
+  env: GatewayEnv,
+  runtime: EdgeRuntime
+): Promise<void> {
+  const kv = env.HOLOSOL_TELEMETRY_KV;
+  if (!kv || typeof kv.list !== "function") return;
+  try {
+    const listed = await kv.list({ prefix: EXT_X402_KV_PREFIX, limit: 25 });
+    const keys = Array.isArray(listed?.keys) ? listed.keys : [];
+    if (keys.length === 0) return;
+    const fetched: ExternalX402RequestRecord[] = [];
+    const needGet: string[] = [];
+    for (const k of keys) {
+      const fromMeta = normalizeExtX402Record(k.metadata);
+      if (fromMeta) {
+        fetched.push(fromMeta);
+      } else {
+        needGet.push(k.name);
+      }
+    }
+    if (needGet.length > 0) {
+      const vals = await Promise.all(needGet.map((name) => kv.get(name).catch(() => null)));
+      for (const raw of vals) {
+        if (!raw) continue;
+        try {
+          const parsed = normalizeExtX402Record(JSON.parse(raw));
+          if (parsed) fetched.push(parsed);
+        } catch {
+          // ignore malformed entry
+        }
+      }
+    }
+    if (fetched.length > 0) {
+      runtime.funnel.recentExternalX402 = mergeExtX402Records(runtime.funnel.recentExternalX402, fetched);
+    }
+  } catch {
+    // Best-effort KV list merge
+  }
+}
+
 export function recordExternalX402Request(
   runtime: EdgeRuntime,
   request: Request,
   env: GatewayEnv,
   response: Response,
   nowMs = Date.now()
-): boolean {
+): ExternalX402RequestRecord | null {
   const cls = classifyCaller(request, env, null);
-  if (cls.bucket !== "external") return false;
+  if (cls.bucket !== "external") return null;
   let safePath = "/";
   try {
     safePath = redactSecrets(new URL(request.url).pathname).slice(0, 96) || "/";
@@ -1151,7 +1273,7 @@ export function recordExternalX402Request(
       request.headers.get("sign-in-with-x") ||
       request.headers.get("x-holosol-session")
   );
-  if (classifyExternalTrafficKind(safePath, ua, hasPaymentHeader) !== "x402") return false;
+  if (classifyExternalTrafficKind(safePath, ua, hasPaymentHeader) !== "x402") return null;
 
   let firstAcceptScheme: string | null = null;
   let firstAcceptNetwork: string | null = null;
@@ -1171,22 +1293,21 @@ export function recordExternalX402Request(
   }
 
   const rpcTag = responseRpcMethodMap.get(response);
+  const callerKind = classifyExternalX402CallerKind(ua);
   const rec: ExternalX402RequestRecord = {
     ts: new Date(nowMs).toISOString(),
     path: safePath,
     method: rpcTag ? `${request.method} ${rpcTag}`.slice(0, 64) : request.method,
     ua,
+    callerKind,
     status: response.status,
     hasPaymentHeader,
     firstAcceptScheme,
     firstAcceptNetwork,
     firstAcceptAmount,
   };
-  runtime.funnel.recentExternalX402.unshift(rec);
-  if (runtime.funnel.recentExternalX402.length > 25) {
-    runtime.funnel.recentExternalX402.length = 25;
-  }
-  return true;
+  runtime.funnel.recentExternalX402 = mergeExtX402Records([rec], runtime.funnel.recentExternalX402);
+  return rec;
 }
 
 export function isDropoffFresh(
@@ -1315,10 +1436,12 @@ export function buildFunnelSnapshot(
     else pathX402Hits += cnt;
   }
   let uaScraperHits = 0;
+  let uaAuditorHits = 0;
   let uaTotalHits = 0;
   for (const [uKey, cnt] of Object.entries(topUasClean)) {
     uaTotalHits += cnt;
     if (SCRAPER_UA_RE.test(uKey)) uaScraperHits += cnt;
+    else if (AUDITOR_UA_RE.test(uKey)) uaAuditorHits += cnt;
   }
   const pathTotalHits = pathScraperHits + pathX402Hits;
   const upScraperRatio =
@@ -1328,7 +1451,10 @@ export function buildFunnelSnapshot(
         ? uaScraperHits / uaTotalHits
         : 0;
   const upScraperFrac = Math.min(1, Math.max(0, upScraperRatio));
-  const upX402Frac = 1 - upScraperFrac;
+  const upNonScraperFrac = 1 - upScraperFrac;
+  const upAuditorFrac =
+    uaTotalHits > 0 ? Math.min(upNonScraperFrac, uaAuditorHits / uaTotalHits) : 0;
+  const upX402Frac = Math.max(0, upNonScraperFrac - upAuditorFrac);
 
   const scaleUpstream = (frac: number): UpstreamExternalFunnel | null => {
     if (!upstreamExt) return null;
@@ -1345,6 +1471,7 @@ export function buildFunnelSnapshot(
     };
   };
   const extX402Res = summarize(runtime.funnel.externalX402, scaleUpstream(upX402Frac));
+  const extAuditorsRes = summarize(runtime.funnel.externalX402Auditors, scaleUpstream(upAuditorFrac));
   const extScraperRes = summarize(runtime.funnel.externalScrapers, scaleUpstream(upScraperFrac));
   const combined402 = extX402Res.summary.challenged_402 + extScraperRes.summary.challenged_402;
   const combinedDisc = extX402Res.summary.discovered + extScraperRes.summary.discovered;
@@ -1406,6 +1533,7 @@ export function buildFunnelSnapshot(
   return {
     external: extRes.summary,
     externalX402: extX402Res.summary,
+    externalX402Auditors: extAuditorsRes.summary,
     externalScrapers: extScraperRes.summary,
     x402SharePct,
     scraperSharePct,
@@ -1592,9 +1720,13 @@ export async function hydrateTelemetryFromKv(
         ...blob.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt)
       );
     }
-    if (Array.isArray(blob.recentExternalX402) && runtime.funnel.recentExternalX402.length === 0) {
-      runtime.funnel.recentExternalX402.push(...blob.recentExternalX402.slice(0, 25));
+    if (Array.isArray(blob.recentExternalX402)) {
+      runtime.funnel.recentExternalX402 = mergeExtX402Records(
+        runtime.funnel.recentExternalX402,
+        blob.recentExternalX402
+      );
     }
+    await hydrateRecentExternalX402FromKv(env, runtime);
     if (Array.isArray(blob.rollingExtBuckets)) {
       const cutoff60 = Math.floor(nowMs / 60_000) - 59;
       const byMin = new Map<number, RollingFunnelMinuteBucket>();
@@ -1686,13 +1818,10 @@ export async function persistTelemetryToKv(
         .sort((a, b) => b.count - a.count)
         .slice(0, 32),
       recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
-      recentExternalX402: (
-        runtime.funnel.recentExternalX402.length > 0
-          ? runtime.funnel.recentExternalX402
-          : Array.isArray(prev.recentExternalX402)
-            ? prev.recentExternalX402
-            : []
-      ).slice(0, 25),
+      recentExternalX402: mergeExtX402Records(
+        runtime.funnel.recentExternalX402,
+        Array.isArray(prev.recentExternalX402) ? prev.recentExternalX402 : []
+      ),
       rollingExtBuckets: Array.from(mergedByMin.values()).sort((a, b) => a.minute - b.minute),
       lastUpstreamRaw: runtime.funnel.lastUpstreamRaw ?? prev.lastUpstreamRaw ?? null,
     };
@@ -4324,6 +4453,195 @@ export function build402Response(
   return resp;
 }
 
+export function buildGetRpc402Response(params: {
+  env: GatewayEnv;
+  runtime: EdgeRuntime;
+  pricing: DynamicPricingSnapshot;
+  request: Request;
+  resourceUrl: string;
+  sampleMethod: string;
+  affinityChainSlug?: string;
+  extraMeta: Record<string, unknown>;
+  nowMs?: number;
+}): Response {
+  const { env, runtime, pricing, request, resourceUrl, sampleMethod, affinityChainSlug, extraMeta } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const cls = classifyCaller(request, env, null);
+  const ua = sanitizeUa(request.headers.get("user-agent"));
+  const quote = quoteRpcPayload(
+    [{ jsonrpc: "2.0", id: 1, method: sampleMethod, params: [] }],
+    false,
+    runtime,
+    pricing,
+    undefined,
+    nowMs
+  );
+  runtime.metrics.x402Challenges += 1;
+  if (cls.bucket === "stacc") {
+    runtime.metrics.stacc.challenges402 += 1;
+  } else {
+    runtime.metrics.external.challenges402 += 1;
+    const fState = runtime.funnel.external;
+    fState.challenged402 += 1;
+    getOrCreateCallerStage(fState, cls.callerHash, sampleMethod, ua, nowMs).challenged402 = true;
+    const safePath = (() => {
+      try {
+        return new URL(request.url).pathname;
+      } catch {
+        return "/rpc";
+      }
+    })();
+    const extKind = classifyExternalTrafficKind(safePath, ua, false);
+    const sub =
+      extKind === "x402"
+        ? classifyExternalX402CallerKind(ua) === "auditor"
+          ? runtime.funnel.externalX402Auditors
+          : runtime.funnel.externalX402
+        : runtime.funnel.externalScrapers;
+    sub.challenged402 += 1;
+    getOrCreateCallerStage(sub, cls.callerHash, sampleMethod, ua, nowMs).challenged402 = true;
+  }
+
+  const pr = buildPaymentRequired(
+    env,
+    runtime,
+    pricing,
+    quote,
+    resourceUrl,
+    sampleMethod,
+    undefined,
+    affinityChainSlug,
+    "GET"
+  );
+  const compactAccepts = pr.accepts
+    .filter((a) => !(a.scheme === "batch-settlement" && a.extra?.facilitator === "holosol-native"))
+    .map((a) => {
+      const ex = a.extra ?? {};
+      const leanExtra: Record<string, unknown> = {};
+      for (const k of [
+        "feePayer",
+        "facilitator",
+        "decimals",
+        "name",
+        "version",
+        "assetTransferMethod",
+        "receiverAuthorizer",
+        "escrowProgram",
+      ]) {
+        if (ex[k] !== undefined) leanExtra[k] = ex[k];
+      }
+      return {
+        scheme: a.scheme,
+        network: a.network,
+        amount: a.amount,
+        asset: a.asset,
+        payTo: a.payTo,
+        maxTimeoutSeconds: a.maxTimeoutSeconds,
+        extra: leanExtra,
+      };
+    });
+  const compactHeaderResource = {
+    url: pr.resource.url,
+    description:
+      pr.resource.description.length > 64 ? `${pr.resource.description.slice(0, 61)}...` : pr.resource.description,
+    mimeType: pr.resource.mimeType,
+    serviceName: pr.resource.serviceName,
+    iconUrl: "https://holosol.xyz/hx402-logo.png",
+  };
+  const headerPr = {
+    x402Version: pr.x402Version,
+    resource: compactHeaderResource,
+    accepts: compactAccepts,
+    extensions: {
+      bazaar: pr.extensions.bazaar,
+      "sign-in-with-x": pr.extensions["sign-in-with-x"],
+    },
+  };
+  const encoded = encodeHeaderJson(headerPr);
+  const body = {
+    x402Version: pr.x402Version,
+    error: `Payment Required: POST JSON-RPC 2.0 to ${resourceUrl} with PAYMENT-SIGNATURE (x402 v2), or get a 365d prepaid USDC API key at https://holosol.xyz/pricing`,
+    resource: headerPr.resource,
+    accepts: compactAccepts,
+    extensions: headerPr.extensions,
+    ...extraMeta,
+    pricingUrl: "https://holosol.xyz/pricing",
+  };
+  const commonHeaders: Record<string, string> = {
+    "access-control-allow-origin": "*",
+    "access-control-expose-headers":
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Credits-Required",
+    [HEADER_PAYMENT_REQUIRED]: encoded,
+    "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
+    "x-holosol-fee-usd": quote.feePerCallUsd.toFixed(9),
+    "x-holosol-credits-required": String(quote.totalCredits),
+    vary: "Accept",
+    "cache-control": "no-store",
+  };
+  const accept = (request.headers.get("accept") ?? "").toLowerCase();
+  const wantsHtml = request.method === "GET" && accept.includes("text/html") && !accept.includes("application/json");
+  if (wantsHtml) {
+    const chainName = String(extraMeta.name || extraMeta.chain || "Solana Mainnet");
+    const curlSample = `curl -sX POST ${resourceUrl} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"${sampleMethod}","params":[]}'`;
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Holosol ${esc(chainName)} RPC · x402 v2</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:24px 14px;background:#05070b;color:#edf2fc;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+.card{max-width:680px;margin:0 auto;background:#0d121d;border:1px solid #245745;border-radius:14px;padding:18px;display:grid;gap:12px}
+.top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
+.pill{padding:3px 9px;border-radius:999px;background:#0a221a;border:1px solid #266b51;color:#52ffa8;font-size:11px;font-weight:800}
+.url{font-size:16px;font-weight:900;color:#52ffa8;word-break:break-all}
+.meta{color:#8fa2bf;font-size:12px}
+.cta{display:inline-block;text-align:center;text-decoration:none;background:linear-gradient(90deg,#52ffa8,#22d3ee);color:#04120b;font-weight:900;font-size:13px;padding:11px 16px;border-radius:9px}
+pre{margin:0;background:#060910;border:1px solid #1b283f;border-radius:8px;padding:10px;color:#cde4ff;white-space:pre-wrap;word-break:break-all;font-size:11.5px}
+.links{display:flex;flex-wrap:wrap;gap:8px}
+.lnk{color:#c5d4ec;text-decoration:none;background:#0a111d;border:1px solid #1f2e48;border-radius:6px;padding:5px 9px;font-size:11.5px;font-weight:700}
+.lnk:hover{border-color:#52ffa8;color:#52ffa8}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="top">
+    <span class="pill">HOLOSOL ${esc(chainName.toUpperCase())} RPC</span>
+    <span class="pill">$${quote.feePerCallUsd.toFixed(4)} USDC / CALL · x402 v2</span>
+  </div>
+  <div class="url">${esc(resourceUrl)}</div>
+  <div class="meta">POST JSON-RPC 2.0 with x402 v2 <code>PAYMENT-SIGNATURE</code> (Solana &amp; Base USDC, PayAI) or use a drop-in 365d prepaid USDC API key (<code>/s/&lt;token&gt;</code>, 0 sign-up, unmodified web3.js / viem / solana-cli).</div>
+  <div><a class="cta" href="https://holosol.xyz/pricing">Get Monthly / Prepaid USDC API Key ($1 / $9 / $29 / $99) -&gt;</a></div>
+  <pre>${esc(curlSample)}</pre>
+  <div class="links">
+    <a class="lnk" href="https://holosol.xyz/#keys">Prepaid Keys (#keys)</a>
+    <a class="lnk" href="https://holosol.xyz/x402/claim">Zero-SDK Claim</a>
+    <a class="lnk" href="https://holosol.xyz/.well-known/x402.json">x402.json</a>
+    <a class="lnk" href="https://holosol.xyz/x402/pricing">/x402/pricing</a>
+  </div>
+</div>
+</body>
+</html>`;
+    return new Response(html, {
+      status: 402,
+      headers: {
+        ...commonHeaders,
+        "content-type": "text/html; charset=utf-8",
+      },
+    });
+  }
+  return new Response(request.method === "HEAD" ? null : JSON.stringify(body, null, 2), {
+    status: 402,
+    headers: {
+      ...commonHeaders,
+      "content-type": "application/json; charset=utf-8",
+    },
+  });
+}
+
 function extractApiKey(request: Request, url: URL): string | null {
   const qk = url.searchParams.get("api-key") ?? url.searchParams.get("key");
   if (qk && qk.trim().length > 0) return qk.trim();
@@ -5665,9 +5983,12 @@ export async function handleRpcPost(
   const hasExternalPaymentAttempt =
     !authorizedByInternalKey &&
     Boolean(sigHdr || sessionHeaderToken || plainUrlToken || activeSession);
+  const extKind = classifyExternalTrafficKind(safePath, reqUa, Boolean(sigHdr || sessionHeaderToken || plainUrlToken));
   const extSubBucket =
-    classifyExternalTrafficKind(safePath, reqUa, Boolean(sigHdr || sessionHeaderToken || plainUrlToken)) === "x402"
-      ? runtime.funnel.externalX402
+    extKind === "x402"
+      ? classifyExternalX402CallerKind(reqUa) === "auditor"
+        ? runtime.funnel.externalX402Auditors
+        : runtime.funnel.externalX402
       : runtime.funnel.externalScrapers;
 
   if (hasExternalPaymentAttempt) {

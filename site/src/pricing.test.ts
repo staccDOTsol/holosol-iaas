@@ -32,7 +32,10 @@ import {
   cacheTtlMsForRpc,
   classifyCaller,
   classifyExternalTrafficKind,
+  classifyExternalX402CallerKind,
   createEdgeRuntime,
+  hydrateRecentExternalX402FromKv,
+  persistExternalX402EventToKv,
   selectSolanaReadCandidates,
   decodeHeaderJson,
   encodeHeaderJson,
@@ -2010,13 +2013,43 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(rUnknownHealth.status).toBe(402);
 
-      // #421: GET & HEAD on /rpc and /evm/<chain> return 200 JSON metadata for awesome-list link-checkers
+      // #1162: GET & HEAD on /rpc and /evm/<chain> return HTTP 402 with x402 v2 PAYMENT-REQUIRED + matching accepts[] + Link header
       for (const p of ["/rpc", "/evm/base", "/evm/robinhood", "/evm/4663"]) {
         const rGet = await worker.fetch(new Request(`https://holosol.xyz${p}`, { method: "GET" }), envWithKv);
-        expect(rGet.status).toBe(200);
+        expect(rGet.status).toBe(402);
+        const prHdr = rGet.headers.get(HEADER_PAYMENT_REQUIRED);
+        expect(prHdr).toBeTruthy();
+        expect(rGet.headers.get("link")).toContain('rel="payment"');
+        const decodedHdr = decodeHeaderJson<{ accepts: Array<{ scheme: string; amount: string }> }>(prHdr!);
+        const body402 = (await rGet.json()) as {
+          x402Version: number;
+          accepts: Array<{ scheme: string; amount: string }>;
+          usage: string;
+          zeroSdkClaim: string;
+          pricingUrl: string;
+        };
+        expect(body402.x402Version).toBe(2);
+        expect(body402.accepts).toEqual(decodedHdr?.accepts);
+        expect(body402.usage).toBe("POST JSON-RPC 2.0");
+        expect(body402.zeroSdkClaim).toBe("https://holosol.xyz/x402/claim");
+        expect(body402.pricingUrl).toBe("https://holosol.xyz/pricing");
         const rHead = await worker.fetch(new Request(`https://holosol.xyz${p}`, { method: "HEAD" }), envWithKv);
-        expect(rHead.status).toBe(200);
+        expect(rHead.status).toBe(402);
+        expect(rHead.headers.get(HEADER_PAYMENT_REQUIRED)).toBeTruthy();
       }
+      // #1166: Browser Accept: text/html on GET /rpc renders compact readable HTML card + keeps PAYMENT-REQUIRED & Link
+      const rRpcHtml = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", { method: "GET", headers: { accept: "text/html,application/xhtml+xml" } }),
+        envWithKv
+      );
+      expect(rRpcHtml.status).toBe(402);
+      expect(rRpcHtml.headers.get("content-type")).toContain("text/html");
+      expect(rRpcHtml.headers.get(HEADER_PAYMENT_REQUIRED)).toBeTruthy();
+      expect(rRpcHtml.headers.get("link")).toContain('rel="payment"');
+      const rpcHtml = await rRpcHtml.text();
+      expect(rpcHtml).toContain("https://holosol.xyz/rpc");
+      expect(rpcHtml).toContain("https://holosol.xyz/pricing");
+      expect(rpcHtml).toContain("curl -sX POST https://holosol.xyz/rpc");
 
       // #429.8: Spoofed Origin containing "holosol.xyz" in query string MUST stay external (not stacc)
       const spoofedClass = classifyCaller(
@@ -3245,10 +3278,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
     }
 
-    // GET /evm/base metadata advertises shard-a / holosol-chi-1
+    // GET /evm/base 402 metadata advertises shard-a / holosol-chi-1 alongside x402 v2 accepts[]
     const rMeta = await worker.fetch(new Request("https://holosol.xyz/evm/base", { method: "GET" }), TEST_ENV);
-    expect(rMeta.status).toBe(200);
-    const jMeta = (await rMeta.json()) as { evmShard?: string; evmShardNode?: string };
+    expect(rMeta.status).toBe(402);
+    expect(rMeta.headers.get(HEADER_PAYMENT_REQUIRED)).toBeTruthy();
+    const jMeta = (await rMeta.json()) as { evmShard?: string; evmShardNode?: string; x402Version?: number };
+    expect(jMeta.x402Version).toBe(2);
     expect(jMeta.evmShard).toBe("shard-a");
     expect(jMeta.evmShardNode).toBe("holosol-chi-1");
   });
@@ -4276,12 +4311,94 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(latest.path).toBe("/rpc");
       expect(latest.method).toBe("POST getSlot");
       expect(latest.ua).toContain("external-x402-client");
+      expect(latest.callerKind).toBe("buyer");
       expect(latest.status).toBe(402);
       expect(latest.hasPaymentHeader).toBe(false);
       expect(latest.firstAcceptScheme).toBe("exact");
       expect(latest.firstAcceptNetwork).toBeTruthy();
       expect(latest.firstAcceptAmount).toBeTruthy();
       expect(jFunnel.funnel.recentExternalX402.some((r) => /whatsapp|^curl\/|^wget\/|^httpie\//i.test(r.ua))).toBe(false);
+
+      // #1162: auditor vs buyer separation + collision-free per-event extx402:* KV list persistence
+      expect(classifyExternalX402CallerKind("x402ClientAudit/1.0")).toBe("auditor");
+      expect(classifyExternalX402CallerKind("GENESIS-Buyer-Intent-Radar/1.0")).toBe("auditor");
+      expect(classifyExternalX402CallerKind("lumiere-paycheck/1.0")).toBe("auditor");
+      expect(classifyExternalX402CallerKind("x402scan-bot/1.0")).toBe("auditor");
+      expect(classifyExternalX402CallerKind("my-real-solana-bot/2.1")).toBe("buyer");
+
+      const kvMap = new Map<string, { value: string; metadata?: unknown }>();
+      const listKv = {
+        get: async (k: string) => kvMap.get(k)?.value ?? null,
+        put: async (k: string, v: string, opts?: { expirationTtl?: number; metadata?: unknown }) => {
+          kvMap.set(k, { value: v, metadata: opts?.metadata });
+        },
+        list: async (opts?: { prefix?: string; limit?: number }) => {
+          const pref = opts?.prefix ?? "";
+          const lim = opts?.limit ?? 25;
+          const keys = Array.from(kvMap.entries())
+            .filter(([k]) => k.startsWith(pref))
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .slice(0, lim)
+            .map(([name, entry]) => ({ name, metadata: entry.metadata }));
+          return { keys };
+        },
+      };
+      const envListKv: GatewayEnv = { ...TEST_ENV, HOLOSOL_TELEMETRY_KV: listKv };
+
+      // Fire 2 sequential auditor probes -> BOTH must get distinct extx402:* KV keys and BOTH survive hydration!
+      const rAud1 = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "GET",
+          headers: { "user-agent": "x402ClientAudit/1.0", "cf-connecting-ip": "198.51.100.81" },
+        }),
+        envListKv
+      );
+      expect(rAud1.status).toBe(402);
+      const rAud2 = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "GET",
+          headers: { "user-agent": "GENESIS-Buyer-Intent-Radar/1.0", "cf-connecting-ip": "198.51.100.82" },
+        }),
+        envListKv
+      );
+      expect(rAud2.status).toBe(402);
+
+      const extKeys = Array.from(kvMap.keys()).filter((k) => k.startsWith("extx402:"));
+      expect(extKeys.length).toBe(2);
+
+      // Hydrate into a brand-new cold EdgeRuntime -> BOTH auditor entries must be present!
+      const coldRt = createEdgeRuntime();
+      await hydrateRecentExternalX402FromKv(envListKv, coldRt);
+      expect(coldRt.funnel.recentExternalX402.length).toBe(2);
+      expect(coldRt.funnel.recentExternalX402.every((r) => r.callerKind === "auditor")).toBe(true);
+      expect(coldRt.funnel.recentExternalX402.some((r) => r.ua.includes("x402ClientAudit"))).toBe(true);
+      expect(coldRt.funnel.recentExternalX402.some((r) => r.ua.includes("GENESIS-Buyer-Intent-Radar"))).toBe(true);
+      expect(coldRt.funnel.recentExternalX402.every((r) => r.status === 402 && r.firstAcceptScheme === "exact" && r.firstAcceptAmount === "100")).toBe(true);
+
+      // Verify /api/funnel surfaces externalX402Auditors alongside externalX402
+      const rFunAud = await worker.fetch(new Request("https://holosol.xyz/api/funnel"), envListKv);
+      expect(rFunAud.status).toBe(200);
+      const jFunAud = (await rFunAud.json()) as {
+        funnel: { externalX402Auditors: { challenged_402: number }; recentExternalX402: Array<{ ua: string; callerKind: string }> };
+      };
+      expect(jFunAud.funnel.externalX402Auditors.challenged_402).toBeGreaterThanOrEqual(2);
+      expect(jFunAud.funnel.recentExternalX402.some((r) => r.ua.includes("x402ClientAudit") && r.callerKind === "auditor")).toBe(true);
+      expect(jFunAud.funnel.recentExternalX402.some((r) => r.ua.includes("GENESIS-Buyer-Intent-Radar") && r.callerKind === "auditor")).toBe(true);
+
+      // Verify persistExternalX402EventToKv works directly too
+      await persistExternalX402EventToKv(envListKv, {
+        ts: new Date().toISOString(),
+        path: "/evm/base",
+        method: "GET",
+        ua: "buyer-agent/1.0",
+        callerKind: "buyer",
+        status: 402,
+        hasPaymentHeader: false,
+        firstAcceptScheme: "exact",
+        firstAcceptNetwork: "eip155:8453",
+        firstAcceptAmount: "100",
+      });
+      expect(Array.from(kvMap.keys()).filter((k) => k.startsWith("extx402:")).length).toBe(3);
     } finally {
       globalThis.fetch = origFetch;
     }
