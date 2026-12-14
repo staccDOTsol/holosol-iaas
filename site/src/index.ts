@@ -34,10 +34,31 @@ import {
   buildOpenApiSpec,
   buildRobotsTxt,
   buildSitemapXml,
+  getHolosolMcpToolsList,
   handleA2aPost,
   handleMcpPost,
   withDiscoveryHeaders,
 } from "./discovery";
+import {
+  buildUcpProfile,
+  handleAcpRequest,
+  handleMppPackRequest,
+  handleStripeCheckoutPost,
+  handleStripeClaimGet,
+  STRIPE_PREPAID_PACKS,
+} from "./stripe-commerce";
+import {
+  buildAgentSkillsIndex,
+  buildAiCatalog,
+  buildApiCatalog,
+  buildDidDocument,
+  buildErc8004Registration,
+  buildHolosolSkillMd,
+  buildIdeInstallLinks,
+  buildMcpServerCard,
+  buildOpenRpcDocument,
+  buildPricingMarkdown,
+} from "./protocols-2026";
 import {
   buildBazaarExtension,
   buildMultiChainAccepts,
@@ -1977,6 +1998,24 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
     )
     .join("");
 
+  const ideLinks = buildIdeInstallLinks("holosol-superrpc", "https://holosol.xyz/mcp");
+  const webApiJsonLd = JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "WebAPI",
+    name: "Holosol 14-Chain x402 SuperRPC",
+    url: "https://holosol.xyz",
+    documentation: "https://holosol.xyz/llms.txt",
+    termsOfService: "https://holosol.xyz/pricing",
+    provider: { "@type": "Organization", name: "Holosol", url: "https://holosol.xyz" },
+    offers: STRIPE_PREPAID_PACKS.map((pk) => ({
+      "@type": "Offer",
+      name: pk.name,
+      price: String(pk.usd),
+      priceCurrency: "USD",
+      url: "https://holosol.xyz/pricing",
+    })),
+  });
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1986,6 +2025,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
 <meta name="description" content="${ogDesc}" />
 <link rel="canonical" href="${canonicalUrl}" />
 <link rel="icon" type="image/svg+xml" href="/og.svg" />
+<script type="application/ld+json">${webApiJsonLd}</script>
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://holosol.xyz/" />
 <meta property="og:site_name" content="Holosol" />
@@ -2296,10 +2336,11 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
           .join("")}
       </div>
       <div class="key-rails">Drop-in <code>https://holosol.xyz/s/&lt;key&gt;</code>: Solana HTTP, WSS, Yellowstone gRPC + 13 EVM chains. Works unmodified in <code>solana-cli</code>, <code>web3.js</code>, <code>viem</code>, <code>ethers</code>.</div>
-      <div class="key-cta-row">
+      <form id="holosol-key-form" class="key-cta-row" toolname="holosol_buy_api_key" tooldescription="Buy a prepaid 14-chain Holosol RPC API key ($1/$9/$29/$99, 365d TTL) via Stripe Card/Apple Pay/Link or USDC">
         <button id="buy-usdc-key-btn" class="btn-wallet key-cta" type="button">Get API Key with USDC ($${defaultPack.usd})</button>
-        <div class="key-disc" id="key-disclosure">Treasury SOL <code>${env.TREASURY_SOL.slice(0, 8)}..${env.TREASURY_SOL.slice(-4)}</code> (ATA <code>${TREASURY_USDC_ATA.slice(0, 8)}..</code>) · Base <code>${payToEvm.slice(0, 6)}..${payToEvm.slice(-4)}</code> · Exact <b>$${defaultPack.usd}.00 USDC</b> · <b>${defaultPack.credits.toLocaleString()} cr</b> · <b>${PREPAID_KEY_TTL_DAYS}d sliding TTL</b> · Non-custodial · 0 sign-up</div>
-      </div>
+        <button id="buy-stripe-key-btn" class="btn-wallet key-cta" type="button" style="background:linear-gradient(90deg,#38bdf8,#a78bfa);color:#041014;">Card / Apple Pay / Link ($${defaultPack.usd})</button>
+        <div class="key-disc" id="key-disclosure">Treasury SOL <code>${env.TREASURY_SOL.slice(0, 8)}..${env.TREASURY_SOL.slice(-4)}</code> (ATA <code>${TREASURY_USDC_ATA.slice(0, 8)}..</code>) · Base <code>${payToEvm.slice(0, 6)}..${payToEvm.slice(-4)}</code> · Stripe Card/Link/Apple Pay · Exact <b>$${defaultPack.usd}.00</b> · <b>${defaultPack.credits.toLocaleString()} cr</b> · <b>${PREPAID_KEY_TTL_DAYS}d sliding TTL</b> · 0 sign-up</div>
+      </form>
       <div id="key-minted-out" class="key-minted" aria-live="polite"></div>
     </div>
 
@@ -2313,12 +2354,13 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
         <span class="pill mut-p">$${p.liveUsdPerCredit.toFixed(5)} / cr</span>
         <span class="pill">5 FREE READS / 10M</span>
       </div>
-      <div class="key-rails">HTTP 402 v2 per-call settlement on Solana + Base + 10 EVM rails via PayAI, Kobaru, Ultravioleta, Dexter. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + MCP &amp; A2A.</div>
+      <div class="key-rails">HTTP 402 v2 + MPP (<code>WWW-Authenticate: Payment</code>) on Solana + Base + X Layer USDt0 + Tempo. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + OpenRPC + MCP &amp; A2A.</div>
       <div class="key-cta-row">
         <button id="x402-probe-card-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
+        <a class="d-link" href="${escHtml(ideLinks.cursorUrl)}">+ Cursor MCP</a>
+        <a class="d-link" href="${escHtml(ideLinks.vscodeUrl)}">+ VS Code MCP</a>
         <a class="d-link" href="/.well-known/x402.json">x402.json</a>
-        <a class="d-link" href="/x402/pricing">/x402/pricing</a>
-        <a class="d-link" href="/x402/claim">/x402/claim</a>
+        <a class="d-link" href="/.well-known/ucp">ucp</a>
         <a class="d-link" href="/mcp">/mcp</a>
       </div>
       <div class="key-disc">Unpaid POST <code>/rpc</code> or <code>/evm/{chain}</code> returns deterministic HTTP 402 + <code>PAYMENT-REQUIRED</code>. Exact per-chunk credit pricing, zero custody.</div>
@@ -2622,6 +2664,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     setTxt("key-pack-meta", Number(pk.standardReads || 0).toLocaleString() + " reads · " + pk.streamGb + " GB");
     var cta = document.getElementById("buy-usdc-key-btn");
     if (cta && !cta.disabled) cta.textContent = "Get API Key with USDC ($" + pk.usd + ")";
+    var scta = document.getElementById("buy-stripe-key-btn");
+    if (scta && !scta.disabled) scta.textContent = "Card / Apple Pay / Link ($" + pk.usd + ")";
     var disc = document.getElementById("key-disclosure");
     if (disc) {
       disc.innerHTML = "Treasury SOL <code>" + esc(TREASURY_SOL_ADDR.slice(0, 8) + ".." + TREASURY_SOL_ADDR.slice(-4)) + "</code> (ATA <code>" + esc(TREASURY_SOL_USDC_ATA.slice(0, 8) + "..") + "</code>) · Base <code>" + esc(TREASURY_EVM_ADDR.slice(0, 6) + ".." + TREASURY_EVM_ADDR.slice(-4)) + "</code> · Exact <b>$" + pk.usd + ".00 USDC</b> · <b>" + Number(pk.credits || 0).toLocaleString() + " cr</b> · <b>" + (pk.ttlDays || 365) + "d sliding TTL</b> · Non-custodial · 0 sign-up";
@@ -3840,6 +3884,70 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     }
   }
 
+  async function runStripeCheckout(){
+    var pk = getSelectedPack() || { id: "pro", usd: 29 };
+    var btn = document.getElementById("buy-stripe-key-btn");
+    var out = document.getElementById("key-minted-out");
+    if (btn) { btn.disabled = true; btn.textContent = "Opening Stripe Checkout ($" + pk.usd + ")..."; }
+    if (out) { out.className = "key-minted open"; out.textContent = "Creating live Stripe Checkout session ($" + pk.usd + ")..."; }
+    try {
+      var r = await fetch("/api/stripe/checkout", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ packId: pk.id, usd: pk.usd })
+      });
+      var j = await r.json();
+      if (!r.ok || !j.url) throw new Error(j.error || "Stripe checkout failed");
+      window.location.href = j.url;
+    } catch (e) {
+      if (out) { out.className = "key-minted open err"; out.textContent = "Stripe checkout error: " + String(e && e.message ? e.message : e); }
+      if (btn) { btn.disabled = false; renderSelectedPack(); }
+    }
+  }
+  var stripeBtnEl = document.getElementById("buy-stripe-key-btn");
+  if (stripeBtnEl) stripeBtnEl.addEventListener("click", runStripeCheckout);
+  var keyFormEl = document.getElementById("holosol-key-form");
+  if (keyFormEl) keyFormEl.addEventListener("submit", function(ev){ ev.preventDefault(); runStripeCheckout(); });
+
+  try {
+    var qsSid = new URLSearchParams(window.location.search).get("session_id");
+    if (qsSid && /^cs_(live|test)_[A-Za-z0-9_]{8,140}$/.test(qsSid)) {
+      var outEl = document.getElementById("key-minted-out");
+      if (outEl) { outEl.className = "key-minted open"; outEl.textContent = "Verifying Stripe payment and minting universal 14-chain /s/<key>..."; }
+      fetch("/api/stripe/claim?session_id=" + encodeURIComponent(qsSid))
+        .then(function(r){ return r.json().then(function(j){ return { ok: r.ok, j: j }; }); })
+        .then(function(res){
+          if (res.ok && res.j && res.j.ok) {
+            renderMintedKey(res.j, "stripe", qsSid, "Stripe");
+          } else if (outEl) {
+            outEl.className = "key-minted open err";
+            outEl.textContent = "Stripe claim: " + String((res.j && res.j.error) || "Payment pending");
+          }
+        })
+        .catch(function(err){
+          if (outEl) { outEl.className = "key-minted open err"; outEl.textContent = "Stripe claim error: " + String(err); }
+        });
+    }
+  } catch (_) {}
+
+  try {
+    var mc = document.modelContext || navigator.modelContext;
+    if (mc && typeof mc.registerTool === "function") {
+      mc.registerTool({
+        name: "holosol_get_pricing",
+        description: "Fetch live Holosol 14-chain SuperRPC pricing and $1/$9/$29/$99 prepaid key packs.",
+        inputSchema: { type: "object", properties: {} },
+        execute: async function(){ var r = await fetch("/pricing", { headers: { accept: "application/json" } }); return r.json(); }
+      });
+      mc.registerTool({
+        name: "holosol_create_stripe_checkout",
+        description: "Create a live Stripe Checkout URL for a prepaid Holosol API key pack (try/$1, starter/$9, pro/$29, scale/$99).",
+        inputSchema: { type: "object", properties: { packId: { type: "string", enum: ["try", "starter", "pro", "scale"] } } },
+        execute: async function(args){ var r = await fetch("/api/stripe/checkout", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ packId: (args && args.packId) || "pro" }) }); return r.json(); }
+      });
+    }
+  } catch (_) {}
+
   window.addEventListener("pagehide", function(){
     stopped = true;
     if (pollTimer) clearTimeout(pollTimer);
@@ -4031,9 +4139,9 @@ async function routeRequest(
         "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET, POST, OPTIONS",
         "access-control-allow-headers":
-          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Trial, X-Holosol-Source, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
+          "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Trial, X-Holosol-Source, Mcp-Session-Id, MCP-Protocol-Version, A2A-Version, X-A2A-Extensions, Idempotency-Key, API-Version, Request-Id, Last-Event-ID",
         "access-control-expose-headers":
-          "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Link, X-Holosol-Discovery, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+          "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, MCP-Protocol-Version, A2A-Version, X-A2A-Extensions, Link, X-Holosol-Discovery, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
         "access-control-max-age": "86400",
       },
     });
@@ -4757,10 +4865,25 @@ async function routeRequest(
     });
   }
 
+  if (url.pathname === "/api/stripe/checkout" && request.method === "POST") {
+    return handleStripeCheckoutPost(request, env);
+  }
+  if (url.pathname === "/api/stripe/claim" && (request.method === "GET" || request.method === "HEAD")) {
+    return handleStripeClaimGet(request, env, runtime);
+  }
+  if (url.pathname === "/api/mpp/pack" && (request.method === "GET" || request.method === "POST")) {
+    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+    return handleMppPackRequest(request, env, runtime, pricing);
+  }
+  if (url.pathname === "/acp/checkout_sessions" || url.pathname.startsWith("/acp/checkout_sessions/")) {
+    return handleAcpRequest(request, env, runtime);
+  }
+
   if (request.method !== "GET" && request.method !== "HEAD") {
     const isPostOnly =
       url.pathname === "/rpc" ||
       url.pathname === "/grpc" ||
+      url.pathname === "/api/stripe/checkout" ||
       url.pathname.startsWith("/evm/") ||
       url.pathname.startsWith("/s/");
     const isReadOrPost =
@@ -4768,6 +4891,7 @@ async function routeRequest(
       url.pathname === "/a2a" ||
       url.pathname === "/mcp" ||
       url.pathname === "/x402/claim" ||
+      url.pathname === "/api/mpp/pack" ||
       url.pathname === "/api/x402/arena/allocate" ||
       url.pathname === "/api/x402/bridge/quote";
     const isGetOnly =
@@ -4777,10 +4901,14 @@ async function routeRequest(
       url.pathname === "/llms.txt" ||
       url.pathname === "/llms-full.txt" ||
       url.pathname === "/openapi.json" ||
+      url.pathname === "/openrpc.json" ||
       url.pathname === "/swagger.json" ||
+      url.pathname === "/mcp/server-card" ||
       url.pathname === "/robots.txt" ||
       url.pathname === "/sitemap.xml" ||
       url.pathname === "/x402/pricing" ||
+      url.pathname === "/pricing" ||
+      url.pathname === "/api/stripe/claim" ||
       url.pathname === "/api/fleet-stats" ||
       url.pathname === "/api/funnel" ||
       url.pathname === "/api/stream-info" ||
@@ -4876,9 +5004,117 @@ async function routeRequest(
     });
   }
 
-  if (url.pathname === "/.well-known/mcp.json" || url.pathname === "/.well-known/mcp/server-card.json") {
+  if (url.pathname === "/.well-known/mcp.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     return new Response(JSON.stringify(buildMcpManifest(), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/mcp/server-card.json" || url.pathname === "/mcp/server-card") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const ct =
+      url.pathname === "/mcp/server-card"
+        ? "application/mcp-server-card+json; charset=utf-8"
+        : "application/json; charset=utf-8";
+    return new Response(JSON.stringify(buildMcpServerCard(getHolosolMcpToolsList()), null, 2), {
+      headers: {
+        "content-type": ct,
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/ai-catalog.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildAiCatalog(), null, 2), {
+      headers: {
+        "content-type": "application/ai-catalog+json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/ucp") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildUcpProfile(env), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/openrpc.json" || url.pathname === "/openrpc.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const chainParam = url.searchParams.get("chain") ?? undefined;
+    return new Response(JSON.stringify(buildOpenRpcDocument(chainParam), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/api-catalog") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildApiCatalog(), null, 2), {
+      headers: {
+        "content-type": 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"',
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/agent-skills/index.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildAgentSkillsIndex(), null, 2), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/agent-skills/holosol-superrpc/SKILL.md") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    const md = buildHolosolSkillMd();
+    return new Response(md, {
+      headers: {
+        "content-type": "text/markdown; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "x-markdown-tokens": String(Math.ceil(md.length / 4)),
+        "content-signal": "ai-train=yes, search=yes, ai-input=yes",
+        "content-usage": "train-ai=y, search=y, ai-input=y",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/did.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildDidDocument(), null, 2), {
+      headers: {
+        "content-type": "application/did+json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "cache-control": "public, max-age=300",
+      },
+    });
+  }
+
+  if (url.pathname === "/.well-known/agent-registration.json") {
+    recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
+    return new Response(JSON.stringify(buildErc8004Registration(), null, 2), {
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
@@ -4998,15 +5234,39 @@ async function routeRequest(
   if (url.pathname === "/pricing" || url.pathname === "/pricing/") {
     recordFunnelDiscovery(runtime, request, env, "/pricing", request.method);
     const accept = (request.headers.get("accept") ?? "").toLowerCase();
+    if (!accept.includes("text/html") && accept.includes("text/markdown")) {
+      const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+      const md = buildPricingMarkdown(pricing, env.TREASURY_SOL, env.TREASURY_EVM);
+      return new Response(md, {
+        headers: {
+          "content-type": "text/markdown; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "vary": "Accept",
+          "x-markdown-tokens": String(Math.ceil(md.length / 4)),
+          "content-signal": "ai-train=yes, search=yes, ai-input=yes",
+          "content-usage": "train-ai=y, search=y, ai-input=y",
+          "cache-control": "public, max-age=60",
+        },
+      });
+    }
     if (!accept.includes("text/html") && accept.includes("application/json")) {
       const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
       const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
+      const packsWithStripe = buildPrepaidUsdcPacks(pricing.liveUsdPerCredit).map((pk) => {
+        const sp = STRIPE_PREPAID_PACKS.find((x) => x.id === pk.id);
+        return { ...pk, ...(sp ? { stripePriceId: sp.stripePriceId } : {}) };
+      });
       return new Response(
         JSON.stringify(
           {
             ok: true,
             pricingUrl: "https://holosol.xyz/pricing",
             claimEndpoint: "https://holosol.xyz/x402/claim",
+            stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
+            stripeClaimEndpoint: "https://holosol.xyz/api/stripe/claim",
+            mppPackEndpoint: "https://holosol.xyz/api/mpp/pack",
+            acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",
+            ucpProfile: "https://holosol.xyz/.well-known/ucp",
             sessionUrlTemplate: "https://holosol.xyz/s/<token>",
             evmSessionUrlTemplate: "https://holosol.xyz/s/<token>/evm/<chain>",
             sessionTtlSecs: SESSION_KV_TTL_SECS,
@@ -5017,7 +5277,7 @@ async function routeRequest(
             treasurySolUsdcAta: TREASURY_USDC_ATA,
             treasuryEvm: payToEvm,
             baseUsdcContract: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-            prepaidPacks: buildPrepaidUsdcPacks(pricing.liveUsdPerCredit),
+            prepaidPacks: packsWithStripe,
             x402PayPerCall: {
               endpoint: "https://holosol.xyz/rpc",
               wellKnown: "https://holosol.xyz/.well-known/x402.json",
@@ -5235,14 +5495,18 @@ async function routeRequest(
     if (url.pathname === "/" && !wantsHtml && (accept.includes("text/markdown") || accept.includes("text/plain"))) {
       recordFunnelDiscovery(runtime, request, env, "/", "GET:markdown");
       const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+      const md = buildLlmsTxt(pricing);
       const ct = accept.includes("text/markdown")
         ? "text/markdown; charset=utf-8"
         : "text/plain; charset=utf-8";
-      return new Response(buildLlmsTxt(pricing), {
+      return new Response(md, {
         headers: {
           "content-type": ct,
           "access-control-allow-origin": "*",
           "vary": "Accept",
+          "x-markdown-tokens": String(Math.ceil(md.length / 4)),
+          "content-signal": "ai-train=yes, search=yes, ai-input=yes",
+          "content-usage": "train-ai=y, search=y, ai-input=y",
           "cache-control": "public, max-age=60",
         },
       });

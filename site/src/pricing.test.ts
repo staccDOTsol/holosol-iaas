@@ -552,7 +552,12 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       };
     }>(rSol.headers.get(HEADER_PAYMENT_REQUIRED)!);
 
-    expect(prSol.accepts.length).toBe(13);
+    expect(prSol.accepts.length).toBe(14);
+    expect(
+      prSol.accepts.some(
+        (a) => a.network === "eip155:196" && a.asset === "0x779Ded0c9e1022225f8E0630b35a9b54bE713736"
+      )
+    ).toBe(true);
     // #837: Base (eip155:8453) MUST come BEFORE Ethereum L1 (eip155:1) so default @x402/evm picks Base USDC
     const idxBase = prSol.accepts.findIndex((a) => a.network === "eip155:8453");
     const idxEth = prSol.accepts.findIndex((a) => a.network === "eip155:1");
@@ -1547,7 +1552,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
         x402ManifestUrl: string;
       };
       expect(body402.x402Version).toBe(2);
-      expect(body402.accepts.length).toBe(14);
+      expect(body402.accepts.length).toBe(15);
       expect(body402.extensions.bazaar).toBeTruthy();
       expect(body402.outputSchema.input).toBeTruthy();
       expect(body402.x402ManifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
@@ -2223,7 +2228,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       new Request("https://holosol.xyz/mcp", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "resources/list" }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "prompts/get" }),
       }),
       TEST_ENV
     );
@@ -4504,6 +4509,327 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(llmsWrapTxt).toContain("https://torosol.fun/wrap");
       expect(llmsWrapTxt).toContain("62sN5ruW");
       expect(llmsWrapTxt).toContain("ETZVHjJs");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#1199 + #1204 Stripe Checkout, MPP dual-rail, UCP, ACP, OpenRPC, MCP 2026-07-28 + Apps, A2A v1.0, X Layer USDt0 & Web Readiness", async () => {
+    const kvStore = new Map<string, string>();
+    const kvMock = {
+      get: async (k: string) => kvStore.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        kvStore.set(k, v);
+      },
+    };
+    const stripeEnv: GatewayEnv = {
+      ...TEST_ENV,
+      HOLOSOL_TELEMETRY_KV: kvMock,
+      STRIPE_SECRET_KEY: "rk_test_mock_holosol_1234567890",
+      MPP_SECRET_KEY: "mpp_test_secret_hmac_key_123456",
+      STRIPE_PROFILE_ID: "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm",
+      TEMPO_DEPOSIT_ADDRESS: "0x496bbc96b4859ad9824849f0de8a23a28ff73a3c",
+      STRIPE_SOLANA_DEPOSIT_ADDRESS: "FwsFqzjWC7orL3pJ2GvsZz6EYEVm43zY613pGzByy2GB",
+    };
+
+    const origFetch = globalThis.fetch;
+    let stripePiCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://api.stripe.com/v1/checkout/sessions" && init?.method === "POST") {
+        return Response.json({ id: "cs_test_holosol_999000111", url: "https://checkout.stripe.com/c/pay/cs_test_holosol_999000111" });
+      }
+      if (url.startsWith("https://api.stripe.com/v1/checkout/sessions/cs_test_holosol_999000111")) {
+        return Response.json({
+          id: "cs_test_holosol_999000111",
+          payment_status: "paid",
+          amount_total: 2900,
+          metadata: { pack_id: "pro", usd: "29", credits: "580000" },
+        });
+      }
+      if (url === "https://api.stripe.com/v1/payment_intents" && init?.method === "POST") {
+        stripePiCalls += 1;
+        return Response.json({ id: `pi_test_holosol_${stripePiCalls}`, status: "succeeded", amount: 2900, currency: "usd" });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    try {
+      // 1. Stripe Direct Checkout + idempotent claim -> 365d universal /s/<token>
+      const rCs = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/checkout", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ packId: "pro" }),
+        }),
+        stripeEnv
+      );
+      expect(rCs.status).toBe(200);
+      const jCs = (await rCs.json()) as { ok: boolean; id: string; url: string; credits: number };
+      expect(jCs.ok).toBe(true);
+      expect(jCs.url).toContain("https://checkout.stripe.com/");
+      expect(jCs.credits).toBe(580000);
+
+      const rClaim1 = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_holosol_999000111"),
+        stripeEnv
+      );
+      expect(rClaim1.status).toBe(200);
+      const jClaim1 = (await rClaim1.json()) as { ok: boolean; idempotent: boolean; sessionToken: string; rpcUrl: string; creditsGranted: number; ttlDays: number };
+      expect(jClaim1.ok).toBe(true);
+      expect(jClaim1.idempotent).toBe(false);
+      expect(jClaim1.sessionToken.startsWith("hs_")).toBe(true);
+      expect(jClaim1.rpcUrl).toBe(`https://holosol.xyz/s/${jClaim1.sessionToken}`);
+      expect(jClaim1.creditsGranted).toBe(580000);
+      expect(jClaim1.ttlDays).toBe(365);
+
+      // Repeat claim MUST be idempotent (zero double-minting!)
+      const rClaim2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_holosol_999000111"),
+        stripeEnv
+      );
+      expect(rClaim2.status).toBe(200);
+      const jClaim2 = (await rClaim2.json()) as { ok: boolean; idempotent: boolean; sessionToken: string };
+      expect(jClaim2.idempotent).toBe(true);
+      expect(jClaim2.sessionToken).toBe(jClaim1.sessionToken);
+
+      // 2. Dual-Rail MPP + x402 on /rpc and /api/mpp/pack (PayAI payTo NEVER uses Stripe cda_*)
+      const rRpc402 = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        stripeEnv
+      );
+      expect(rRpc402.status).toBe(402);
+      const wwwAuth = rRpc402.headers.get("www-authenticate") ?? "";
+      expect(wwwAuth).toContain('Payment id="');
+      expect(wwwAuth).toContain('method="tempo"');
+      expect(wwwAuth).toContain('method="solana"');
+      expect(rRpc402.headers.get("access-control-expose-headers")).toContain("WWW-Authenticate");
+      expect(rRpc402.headers.get("access-control-expose-headers")).toContain("Payment-Receipt");
+      const prHdr = rRpc402.headers.get(HEADER_PAYMENT_REQUIRED)!;
+      expect(prHdr.length).toBeLessThanOrEqual(8192);
+      const decodedPr = decodeHeaderJson<{ accepts: Array<{ network: string; asset: string; payTo: string }> }>(prHdr);
+      expect(decodedPr.accepts.some((a) => a.payTo === stripeEnv.STRIPE_SOLANA_DEPOSIT_ADDRESS)).toBe(false);
+      expect(decodedPr.accepts.some((a) => a.payTo === stripeEnv.TEMPO_DEPOSIT_ADDRESS)).toBe(false);
+      expect(
+        decodedPr.accepts.some((a) => a.network === "eip155:196" && a.asset === "0x779Ded0c9e1022225f8E0630b35a9b54bE713736")
+      ).toBe(true);
+
+      const rMppPack402 = await worker.fetch(new Request("https://holosol.xyz/api/mpp/pack?pack=pro"), stripeEnv);
+      expect(rMppPack402.status).toBe(402);
+      const mppWww = rMppPack402.headers.get("www-authenticate") ?? "";
+      expect(mppWww).toContain('method="stripe"');
+      expect(mppWww).toContain('method="tempo"');
+      expect(mppWww).toContain('method="solana"');
+
+      // Extract stripe challenge & pay via Authorization: Payment <b64url>
+      const mStripe = mppWww.match(/Payment id="([^"]+)", realm="([^"]+)", method="stripe", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      expect(mStripe).toBeTruthy();
+      const mppCred = btoa(
+        JSON.stringify({
+          challenge: { id: mStripe![1], realm: mStripe![2], method: "stripe", intent: mStripe![3], expires: mStripe![4], request: mStripe![5] },
+          payload: { spt: "spt_test_1234567890abcdef" },
+        })
+      ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      const rMppPaid = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Payment ${mppCred}` },
+          body: JSON.stringify({ packId: "pro" }),
+        }),
+        stripeEnv
+      );
+      expect(rMppPaid.status).toBe(200);
+      expect(rMppPaid.headers.get("payment-receipt")).toBeTruthy();
+      const jMppPaid = (await rMppPaid.json()) as { ok: boolean; sessionToken: string; creditsGranted: number };
+      expect(jMppPaid.ok).toBe(true);
+      expect(jMppPaid.sessionToken.startsWith("hs_")).toBe(true);
+      expect(jMppPaid.creditsGranted).toBe(580000);
+
+      // 3. UCP /.well-known/ucp + Self-Hosted ACP 2026-04-17 lifecycle
+      const rUcp = await worker.fetch(new Request("https://holosol.xyz/.well-known/ucp"), stripeEnv);
+      expect(rUcp.status).toBe(200);
+      const jUcp = (await rUcp.json()) as { ucp: { version: string }; payment: { handlers: Array<{ name: string; config: { business_profile: string; environment: string } }> } };
+      expect(jUcp.ucp.version).toBe("2026-08-25");
+      expect(jUcp.payment.handlers[0].name).toBe("com.stripe.payments");
+      expect(jUcp.payment.handlers[0].config.business_profile).toBe("profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm");
+      expect(jUcp.payment.handlers[0].config.environment).toBe("livemode");
+
+      const rAcpCreate = await worker.fetch(
+        new Request("https://holosol.xyz/acp/checkout_sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ items: [{ id: "pro", quantity: 1 }] }),
+        }),
+        stripeEnv
+      );
+      expect(rAcpCreate.status).toBe(201);
+      expect(rAcpCreate.headers.get("api-version")).toBe("2026-04-17");
+      const jAcp = (await rAcpCreate.json()) as { id: string; status: string };
+      expect(jAcp.status).toBe("ready_for_payment");
+      const rAcpComplete = await worker.fetch(
+        new Request(`https://holosol.xyz/acp/checkout_sessions/${jAcp.id}/complete`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ payment_data: { token: "spt_test_acp_999999999" } }),
+        }),
+        stripeEnv
+      );
+      expect(rAcpComplete.status).toBe(200);
+      const jAcpDone = (await rAcpComplete.json()) as { status: string; order: { fulfillment: { sessionToken: string; rpcUrl: string } } };
+      expect(jAcpDone.status).toBe("completed");
+      expect(jAcpDone.order.fulfillment.sessionToken.startsWith("hs_")).toBe(true);
+
+      // 4. OpenRPC v1.4.1 free rpc.discover on /rpc & /evm/base + /.well-known/openrpc.json
+      const rDiscSol = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "rpc.discover", params: [] }),
+        }),
+        stripeEnv
+      );
+      expect(rDiscSol.status).toBe(200);
+      const jDiscSol = (await rDiscSol.json()) as { result: { openrpc: string; methods: unknown[] } };
+      expect(jDiscSol.result.openrpc).toBe("1.4.1");
+      expect(jDiscSol.result.methods.length).toBeGreaterThanOrEqual(10);
+
+      const rDiscEvm = await worker.fetch(
+        new Request("https://holosol.xyz/evm/base", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "rpc.discover", params: [] }),
+        }),
+        stripeEnv
+      );
+      expect(rDiscEvm.status).toBe(200);
+      const jDiscEvm = (await rDiscEvm.json()) as { result: { openrpc: string } };
+      expect(jDiscEvm.result.openrpc).toBe("1.4.1");
+
+      const rOpenRpc = await worker.fetch(new Request("https://holosol.xyz/.well-known/openrpc.json"), stripeEnv);
+      expect(rOpenRpc.status).toBe(200);
+      expect(((await rOpenRpc.json()) as { openrpc: string }).openrpc).toBe("1.4.1");
+
+      // 5. MCP 2026-07-28 + 12/12 tool titles + SEP-1865 MCP Apps + Server Cards
+      const rMcpInit = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "mcp-protocol-version": "2026-07-28" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2026-07-28" } }),
+        }),
+        stripeEnv
+      );
+      expect(rMcpInit.status).toBe(200);
+      expect(rMcpInit.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+      const jMcpInit = (await rMcpInit.json()) as { result: { protocolVersion: string } };
+      expect(jMcpInit.result.protocolVersion).toBe("2026-07-28");
+
+      const rMcpList = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        }),
+        stripeEnv
+      );
+      const jMcpList = (await rMcpList.json()) as { result: { tools: Array<{ name: string; title?: string; _meta?: { ui?: { resourceUri?: string }; "openai/outputTemplate"?: string } }> } };
+      expect(jMcpList.result.tools.length).toBe(12);
+      expect(jMcpList.result.tools.every((t) => typeof t.title === "string" && t.title.trim().length > 0)).toBe(true);
+      const pricingTool = jMcpList.result.tools.find((t) => t.name === "holosol_pricing")!;
+      expect(pricingTool._meta?.ui?.resourceUri).toBe("ui://holosol/pricing-checkout");
+      expect(pricingTool._meta?.["openai/outputTemplate"]).toBe("ui://holosol/pricing-checkout");
+
+      const rResRead = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "ui://holosol/pricing-checkout" } }),
+        }),
+        stripeEnv
+      );
+      expect(rResRead.status).toBe(200);
+      const jResRead = (await rResRead.json()) as { result: { contents: Array<{ mimeType: string; text: string }> } };
+      expect(jResRead.result.contents[0].mimeType).toBe("text/html;profile=mcp-app");
+      expect(jResRead.result.contents[0].text).toContain("/api/stripe/checkout");
+
+      const rSc = await worker.fetch(new Request("https://holosol.xyz/mcp/server-card"), stripeEnv);
+      expect(rSc.status).toBe(200);
+      expect(rSc.headers.get("content-type")).toContain("application/mcp-server-card+json");
+      const rAiCat = await worker.fetch(new Request("https://holosol.xyz/.well-known/ai-catalog.json"), stripeEnv);
+      expect(rAiCat.status).toBe(200);
+      expect(rAiCat.headers.get("content-type")).toContain("application/ai-catalog+json");
+
+      // 6. A2A v1.0.1 + v0.3.0 dual compat & canonical a2a-x402 URIs
+      const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), stripeEnv);
+      const jCard = (await rCard.json()) as { supportedInterfaces: Array<{ protocolVersion: string }>; capabilities: { extensions: Array<{ uri: string }> } };
+      expect(jCard.supportedInterfaces.some((i) => i.protocolVersion === "1.0")).toBe(true);
+      expect(jCard.capabilities.extensions.some((e) => e.uri === "https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.2")).toBe(true);
+      expect(jCard.capabilities.extensions.some((e) => e.uri === "https://github.com/google-a2a/a2a-x402/v0.1")).toBe(true);
+
+      const rA2aV1 = await worker.fetch(
+        new Request("https://holosol.xyz/a2a", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "a2a-version": "1.0",
+            "x-a2a-extensions": "https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.2",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "SendMessage", params: { message: { parts: [{ kind: "text", text: "pricing" }] } } }),
+        }),
+        stripeEnv
+      );
+      expect(rA2aV1.status).toBe(200);
+      expect(rA2aV1.headers.get("a2a-version")).toBe("1.0");
+      expect(rA2aV1.headers.get("x-a2a-extensions")).toBe("https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.2");
+      const jA2aV1 = (await rA2aV1.json()) as { result: { task: { id: string; status: { state: string } } } };
+      expect(jA2aV1.result.task.status.state).toBe("TASK_STATE_COMPLETED");
+
+      // 7. Web Readiness: api-catalog, agent-skills + sha256, did.json, agent-registration.json, pricing markdown, robots Content-Signal, WebMCP + JSON-LD + Cursor/VS Code
+      const rCat = await worker.fetch(new Request("https://holosol.xyz/.well-known/api-catalog"), stripeEnv);
+      expect(rCat.status).toBe(200);
+      expect(rCat.headers.get("content-type")).toContain("application/linkset+json");
+
+      const rSkillsIdx = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-skills/index.json"), stripeEnv);
+      expect(rSkillsIdx.status).toBe(200);
+      const jSkills = (await rSkillsIdx.json()) as { $schema: string; skills: Array<{ url: string; digest: string }> };
+      expect(jSkills.$schema).toContain("0.2.0");
+      const rSkillMd = await worker.fetch(new Request(jSkills.skills[0].url), stripeEnv);
+      expect(rSkillMd.status).toBe(200);
+      expect(jSkills.skills[0].digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+      const rDid = await worker.fetch(new Request("https://holosol.xyz/.well-known/did.json"), stripeEnv);
+      expect(rDid.status).toBe(200);
+      expect(rDid.headers.get("content-type")).toContain("application/did+json");
+      expect(((await rDid.json()) as { id: string }).id).toBe("did:web:holosol.xyz");
+
+      const rReg = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-registration.json"), stripeEnv);
+      expect(rReg.status).toBe(200);
+      expect(((await rReg.json()) as { type: string; x402Support: boolean }).type).toContain("eip-8004#registration-v1");
+
+      const rPricingMd = await worker.fetch(
+        new Request("https://holosol.xyz/pricing", { headers: { accept: "text/markdown" } }),
+        stripeEnv
+      );
+      expect(rPricingMd.status).toBe(200);
+      expect(rPricingMd.headers.get("content-type")).toContain("text/markdown");
+      expect(rPricingMd.headers.get("x-markdown-tokens")).toBeTruthy();
+      expect(rPricingMd.headers.get("content-signal")).toContain("ai-input=yes");
+      expect(rPricingMd.headers.get("content-usage")).toContain("ai-input=y");
+
+      const rRobots = await worker.fetch(new Request("https://holosol.xyz/robots.txt"), stripeEnv);
+      expect(await rRobots.text()).toContain("Content-Signal: search=yes, ai-input=yes, ai-train=yes");
+
+      const rHtml = await worker.fetch(new Request("https://holosol.xyz/pricing", { headers: { accept: "text/html" } }), stripeEnv);
+      const htmlTxt = await rHtml.text();
+      expect(htmlTxt).toContain('id="buy-stripe-key-btn"');
+      expect(htmlTxt).toContain('toolname="holosol_buy_api_key"');
+      expect(htmlTxt).toContain("application/ld+json");
+      expect(htmlTxt).toContain("cursor://anysphere.cursor-deeplink/mcp/install");
+      expect(htmlTxt).toContain("vscode:mcp/install");
+      expect(htmlTxt).toContain("registerTool");
     } finally {
       globalThis.fetch = origFetch;
     }

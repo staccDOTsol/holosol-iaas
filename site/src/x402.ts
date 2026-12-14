@@ -8,6 +8,8 @@ import {
   refreshFacilitatorSupported,
   verifyWithFacilitatorPool,
 } from "./facilitators";
+import { buildMppWwwAuthenticateHeader } from "./stripe-commerce";
+import { buildOpenRpcDocument } from "./protocols-2026";
 import {
   CallFeeQuote,
   CallerUsageStats,
@@ -234,6 +236,12 @@ export interface GatewayEnv extends FacilitatorEnv {
   INTERNAL_API_KEY?: string;
   HOLOSOL_FLEET_TOKEN?: string;
   RELAY_API_KEY?: string;
+  STRIPE_SECRET_KEY?: string;
+  MPP_SECRET_KEY?: string;
+  STRIPE_PROFILE_ID?: string;
+  TEMPO_DEPOSIT_ADDRESS?: string;
+  STRIPE_SOLANA_DEPOSIT_ADDRESS?: string;
+  STRIPE_BASE_DEPOSIT_ADDRESS?: string;
   HOLOSOL_TELEMETRY_KV?: TelemetryKvLike;
 }
 
@@ -4489,7 +4497,8 @@ export function build402Response(
       "content-type": "application/json; charset=utf-8",
       "access-control-allow-origin": "*",
       "access-control-expose-headers":
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+        "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+      "www-authenticate": buildMppWwwAuthenticateHeader({ env, realm: "holosol.xyz" }),
       [HEADER_PAYMENT_REQUIRED]: encoded,
       "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
       "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
@@ -4621,7 +4630,8 @@ export function buildGetRpc402Response(params: {
   const commonHeaders: Record<string, string> = {
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Credits-Required",
+      "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Credits-Required",
+    "www-authenticate": buildMppWwwAuthenticateHeader({ env, realm: "holosol.xyz" }),
     [HEADER_PAYMENT_REQUIRED]: encoded,
     "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
     "x-holosol-fee-usd": quote.feePerCallUsd.toFixed(9),
@@ -5907,6 +5917,18 @@ export async function handleRpcPost(
       "x-holosol-fee-usd": "0.000000000",
       "cache-control": "no-store",
     };
+    if (m === "rpc.discover") {
+      recordFunnelDiscovery(runtime, request, env, url.pathname, m, nowMs);
+      const chainSlug = isEvmRoute ? (evmSlug || "ethereum") : "solana";
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: firstId,
+          result: buildOpenRpcDocument(chainSlug),
+        }),
+        { status: 200, headers: freeHeaders }
+      );
+    }
     if (m === "getHealth") {
       recordFunnelDiscovery(runtime, request, env, url.pathname, m, nowMs);
       const h = await probeHeliusEdgeHealth(env, runtime, nowMs);

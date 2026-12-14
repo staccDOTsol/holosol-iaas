@@ -72,6 +72,7 @@ export interface ChainUsdcRail {
   name: string;
   asset: string;
   decimals: number;
+  symbol?: string;
   eip3009Name?: string;
   eip3009Version?: string;
   assetTransferMethod?: string;
@@ -168,8 +169,19 @@ export const MULTI_CHAIN_USDC_RAILS: ChainUsdcRail[] = [
     name: "X Layer",
     asset: "0x74b7F16337b8972027F6196A17a631aC6dE26d22",
     decimals: 6,
+    symbol: "USDC",
     eip3009Name: "USD Coin",
     eip3009Version: "2",
+  },
+  {
+    slug: "xlayer-usdt0",
+    network: "eip155:196",
+    name: "X Layer USDt0",
+    asset: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736",
+    decimals: 6,
+    symbol: "USDt0",
+    eip3009Name: "USDt0",
+    eip3009Version: "1",
   },
 ];
 
@@ -615,7 +627,7 @@ export function buildMultiChainAccepts(opts: {
           ...(chain.assetTransferMethod ? { assetTransferMethod: chain.assetTransferMethod } : {}),
           chainName: chain.name,
           facilitator: chainFacUrl,
-          symbol: "USDC",
+          symbol: chain.symbol ?? "USDC",
           decimals: chain.decimals,
         },
       },

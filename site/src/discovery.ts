@@ -24,10 +24,17 @@ import {
   probeHeliusEdgeHealth,
   quoteRpcPayload,
 } from "./x402";
+import {
+  A2A_X402_V01_URI,
+  A2A_X402_V02_URI,
+  buildPricingMcpAppHtml,
+  HOLOSOL_PRICING_MCP_APP_URI,
+  negotiateMcpProtocolVersion,
+} from "./protocols-2026";
 
 export const DISCOVERY_URL = "https://holosol.xyz/.well-known/x402.json";
 export const DISCOVERY_LINK_HEADER =
-  '<https://holosol.xyz/.well-known/x402.json>; rel="payment", <https://holosol.xyz/.well-known/mcp.json>; rel="mcp", <https://holosol.xyz/llms.txt>; rel="llms"';
+  '<https://holosol.xyz/.well-known/api-catalog>; rel="api-catalog", <https://holosol.xyz/.well-known/agent-card.json>; rel="agent-card", <https://holosol.xyz/.well-known/mcp/server-card.json>; rel="mcp", <https://holosol.xyz/.well-known/x402.json>; rel="payment", <https://holosol.xyz/openapi.json>; rel="service-desc", <https://holosol.xyz/llms.txt>; rel="llms"';
 
 export interface ChainCatalogEntry {
   slug: string;
@@ -101,6 +108,10 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
   return {
     protocolVersion: "0.3.0",
     preferredTransport: "HTTP+JSON",
+    supportedInterfaces: [
+      { url: "https://holosol.xyz/a2a", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
+      { url: "https://holosol.xyz/a2a", protocolBinding: "JSONRPC", protocolVersion: "0.3" },
+    ],
     additionalInterfaces: [
       { url: "https://holosol.xyz", transport: "HTTP+JSON" },
       { url: "https://holosol.xyz/a2a", transport: "JSONRPC" },
@@ -121,6 +132,16 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
       pushNotifications: false,
       stateTransitionHistory: false,
       extensions: [
+        {
+          uri: A2A_X402_V02_URI,
+          description: "x402 v0.2 standalone and AP2 embedded crypto micropayments (Solana USDC, Base USDC, X Layer USDt0)",
+          required: false,
+        },
+        {
+          uri: A2A_X402_V01_URI,
+          description: "x402 v0.1 crypto micropayments (Solana, Base, and EVM USDC)",
+          required: false,
+        },
         {
           uri: "https://holosol.xyz/.well-known/x402.json",
           description: "x402 v2 multi-chain payment rails, live pricing, HX402 genesis mint, and Zero-SDK plain-URL session claim",
@@ -241,17 +262,25 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
   };
 }
 
+const A2A_RECENT_TASKS = new Map<string, Record<string, unknown>>();
+
 export async function handleA2aPost(
   request: Request,
   env: GatewayEnv,
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot
 ): Promise<Response> {
-  const cors = {
+  const reqA2aVer = (request.headers.get("a2a-version") ?? "").trim();
+  const reqExtensions = (request.headers.get("x-a2a-extensions") ?? "").trim();
+  const cors: Record<string, string> = {
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, POST, HEAD, OPTIONS",
-    "access-control-allow-headers": "Content-Type, Authorization, PAYMENT-SIGNATURE, X-Holosol-Session",
+    "access-control-allow-headers":
+      "Content-Type, Authorization, PAYMENT-SIGNATURE, X-Holosol-Session, A2A-Version, X-A2A-Extensions",
+    "access-control-expose-headers": "A2A-Version, X-A2A-Extensions",
+    "a2a-version": reqA2aVer.startsWith("1.") ? "1.0" : "1.0",
+    ...(reqExtensions ? { "x-a2a-extensions": reqExtensions } : {}),
   };
   let body: Record<string, unknown> | null = null;
   try {
@@ -272,11 +301,52 @@ export async function handleA2aPost(
   const method = String(body.method ?? "").trim();
   const params = (body.params && typeof body.params === "object" ? body.params : {}) as Record<string, unknown>;
 
-  if (method === "agent/authenticatedExtendedCard") {
+  if (method === "agent/authenticatedExtendedCard" || method === "GetExtendedAgentCard") {
     return Response.json({ jsonrpc: "2.0", id, result: buildAgentCard(env, pricing) }, { status: 200, headers: cors });
   }
 
-  if (method === "message/send" || method === "message/stream" || method === "tasks/send") {
+  if (method === "tasks/get" || method === "GetTask") {
+    const tid = String(params.id ?? params.taskId ?? "").trim();
+    const found = tid ? A2A_RECENT_TASKS.get(tid) : null;
+    if (!found) {
+      return Response.json(
+        { jsonrpc: "2.0", id, error: { code: -32001, message: "Task not found" } },
+        { status: 200, headers: cors }
+      );
+    }
+    return Response.json(
+      { jsonrpc: "2.0", id, result: method === "GetTask" ? { task: found } : found },
+      { status: 200, headers: cors }
+    );
+  }
+
+  if (method === "ListTasks" || method === "tasks/list") {
+    const tasks = Array.from(A2A_RECENT_TASKS.values()).slice(-20);
+    return Response.json({ jsonrpc: "2.0", id, result: { tasks } }, { status: 200, headers: cors });
+  }
+
+  if (method === "tasks/cancel" || method === "CancelTask") {
+    const tid = String(params.id ?? params.taskId ?? "").trim();
+    const found = tid ? A2A_RECENT_TASKS.get(tid) : null;
+    if (!found) {
+      return Response.json(
+        { jsonrpc: "2.0", id, error: { code: -32001, message: "Task not found" } },
+        { status: 200, headers: cors }
+      );
+    }
+    const canceled = {
+      ...found,
+      status: { ...(found.status as Record<string, unknown>), state: method === "CancelTask" ? "TASK_STATE_CANCELED" : "canceled", timestamp: new Date().toISOString() },
+    };
+    A2A_RECENT_TASKS.set(tid, canceled);
+    return Response.json(
+      { jsonrpc: "2.0", id, result: method === "CancelTask" ? { task: canceled } : canceled },
+      { status: 200, headers: cors }
+    );
+  }
+
+  const isV1Send = method === "SendMessage" || method === "SendStreamingMessage";
+  if (isV1Send || method === "message/send" || method === "message/stream" || method === "tasks/send") {
     const msg = (params.message && typeof params.message === "object" ? params.message : {}) as Record<string, unknown>;
     const parts = Array.isArray(msg.parts) ? (msg.parts as Array<Record<string, unknown>>) : [];
     const userText = parts
@@ -288,50 +358,60 @@ export async function handleA2aPost(
     const taskId = `holosol-${crypto.randomUUID().slice(0, 12)}`;
     const contextId = typeof msg.contextId === "string" && msg.contextId.trim() ? msg.contextId.trim() : `ctx-${taskId}`;
     const fb = runtime.liveFeedback;
+    const navStr = typeof fb.toroSolNavSol === "number" && Number.isFinite(fb.toroSolNavSol) ? `${fb.toroSolNavSol.toFixed(4)} SOL` : "live";
     const summaryText =
       `Holosol x402 v2 SuperRPC LIVE: 14 chains (Solana + 13 EVM), $${pricing.effectiveCostPer1k.toFixed(2)}/1k reads ` +
-      `($${pricing.liveUsdPerCredit.toFixed(6)}/cr), Solana slot #${fb.slot || "live"}, toroSOL NAV ${fb.toroSolNavSol.toFixed(4)} SOL, ` +
-      `10G snapshots (/snapshot.tar.bz2), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
+      `($${pricing.liveUsdPerCredit.toFixed(6)}/cr), Solana slot #${fb.slot || "live"}, toroSOL NAV ${navStr}, ` +
+      `Stripe/USDC keys (/pricing), MPP (/api/mpp/pack), ACP (/acp/checkout_sessions), UCP (/.well-known/ucp), OpenRPC (rpc.discover), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
       (userText ? ` Query: ${userText}` : "");
+
+    const taskObj: Record<string, unknown> = {
+      kind: "task",
+      id: taskId,
+      contextId,
+      status: {
+        state: isV1Send ? "TASK_STATE_COMPLETED" : "completed",
+        timestamp: nowIso,
+        message: {
+          kind: "message",
+          role: isV1Send ? "ROLE_AGENT" : "agent",
+          messageId: `msg-${taskId}`,
+          parts: [
+            { kind: "text", text: summaryText },
+            {
+              kind: "data",
+              data: {
+                origin: "https://holosol.xyz",
+                chains: ALL_14_CHAINS.length,
+                liveUsdPerCredit: pricing.liveUsdPerCredit,
+                effectiveCostPer1k: pricing.effectiveCostPer1k,
+                slot: fb.slot,
+                toroSolNavSol: fb.toroSolNavSol,
+                live402PerHr: fb.live402PerHr,
+                x402Manifest: DISCOVERY_URL,
+                mcpEndpoint: "https://holosol.xyz/mcp",
+                claimEndpoint: "https://holosol.xyz/x402/claim",
+                pricingUrl: "https://holosol.xyz/pricing",
+                ucpProfile: "https://holosol.xyz/.well-known/ucp",
+                pulseUrl: "https://holosol.xyz/pulse",
+                hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
+              },
+            },
+          ],
+        },
+      },
+    };
+    A2A_RECENT_TASKS.set(taskId, taskObj);
+    if (A2A_RECENT_TASKS.size > 64) {
+      const oldest = A2A_RECENT_TASKS.keys().next().value;
+      if (oldest) A2A_RECENT_TASKS.delete(oldest);
+    }
 
     return Response.json(
       {
         jsonrpc: "2.0",
         id,
-        result: {
-          kind: "task",
-          id: taskId,
-          contextId,
-          status: {
-            state: "completed",
-            timestamp: nowIso,
-            message: {
-              kind: "message",
-              role: "agent",
-              messageId: `msg-${taskId}`,
-              parts: [
-                { kind: "text", text: summaryText },
-                {
-                  kind: "data",
-                  data: {
-                    origin: "https://holosol.xyz",
-                    chains: ALL_14_CHAINS.length,
-                    liveUsdPerCredit: pricing.liveUsdPerCredit,
-                    effectiveCostPer1k: pricing.effectiveCostPer1k,
-                    slot: fb.slot,
-                    toroSolNavSol: fb.toroSolNavSol,
-                    live402PerHr: fb.live402PerHr,
-                    x402Manifest: DISCOVERY_URL,
-                    mcpEndpoint: "https://holosol.xyz/mcp",
-                    claimEndpoint: "https://holosol.xyz/x402/claim",
-                    pulseUrl: "https://holosol.xyz/pulse",
-                    hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
-                  },
-                },
-              ],
-            },
-          },
-        },
+        result: isV1Send ? { task: taskObj } : taskObj,
       },
       { status: 200, headers: cors }
     );
@@ -961,14 +1041,18 @@ export function buildRobotsTxt(): string {
   return [
     "User-agent: *",
     "Allow: /",
+    "Content-Signal: search=yes, ai-input=yes, ai-train=yes",
     "# Holosol x402 v2 14-Chain Agent & Payment Discovery",
-    "# x402:      https://holosol.xyz/.well-known/x402.json",
-    "# x402-alias:https://holosol.xyz/.well-known/x402",
-    "# llms:      https://holosol.xyz/llms.txt",
-    "# llms-full: https://holosol.xyz/llms-full.txt",
-    "# a2a:       https://holosol.xyz/.well-known/agent-card.json",
-    "# mcp:       https://holosol.xyz/.well-known/mcp.json",
-    "# openapi:   https://holosol.xyz/openapi.json",
+    "# x402:       https://holosol.xyz/.well-known/x402.json",
+    "# api-catalog:https://holosol.xyz/.well-known/api-catalog",
+    "# openrpc:    https://holosol.xyz/.well-known/openrpc.json",
+    "# ucp:        https://holosol.xyz/.well-known/ucp",
+    "# did:        https://holosol.xyz/.well-known/did.json",
+    "# llms:       https://holosol.xyz/llms.txt",
+    "# llms-full:  https://holosol.xyz/llms-full.txt",
+    "# a2a:        https://holosol.xyz/.well-known/agent-card.json",
+    "# mcp:        https://holosol.xyz/.well-known/mcp/server-card.json",
+    "# openapi:    https://holosol.xyz/openapi.json",
     "Sitemap: https://holosol.xyz/sitemap.xml",
     "",
   ].join("\n");
@@ -1024,6 +1108,158 @@ export function buildSitemapXml(): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
 }
 
+export function getHolosolMcpToolsList() {
+  const pricingAppMeta = {
+    ui: { resourceUri: HOLOSOL_PRICING_MCP_APP_URI },
+    "openai/outputTemplate": HOLOSOL_PRICING_MCP_APP_URI,
+  };
+  return [
+    {
+      name: "holosol_claim_session",
+      title: "Claim Universal 14-Chain RPC Session",
+      description:
+        "Verify a confirmed deposit (native gas, USDC, USDT, USDG, or NOFLOWERS on any of 14 chains) and mint universal Zero-SDK plain RPC URLs (/s/<token> & /s/<token>/evm/<chain>).",
+      _meta: pricingAppMeta,
+      inputSchema: {
+        type: "object",
+        properties: {
+          chain: { type: "string", description: "Chain slug: solana, base, ethereum, arbitrum, optimism, polygon, avalanche, bnb, monad, sei, xlayer, hyperevm, elysium, or robinhood (default: solana)" },
+          txSig: { type: "string", description: "Confirmed Solana tx signature (when chain=solana)" },
+          txHash: { type: "string", description: "Confirmed 0x EVM tx hash (when chain is EVM)" },
+          topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+        },
+      },
+    },
+    {
+      name: "holosol_chains",
+      title: "List 14 Supported Blockchain Networks",
+      description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with endpoints, CAIP-2 IDs, and uncapped methods.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    },
+    {
+      name: "holosol_quote",
+      title: "Quote Dynamic RPC Credit Price",
+      description: "Compute an exact live dynamic x402 v2 quote for any Solana or EVM JSON-RPC method and params.",
+      inputSchema: {
+        type: "object",
+        required: ["method"],
+        properties: {
+          method: { type: "string", description: "JSON-RPC method name (e.g. getMultipleAccounts, eth_getLogs)" },
+          params: { type: "array", description: "Optional JSON-RPC params array" },
+        },
+      },
+    },
+    {
+      name: "holosol_funnel",
+      title: "Inspect Live x402 Conversion Funnel",
+      description: "Fetch live x402 conversion funnel stages, structured drop-off reasons, and rolling /hr PMF rates.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    },
+    {
+      name: "holosol_rpc_call",
+      title: "Execute 14-Chain JSON-RPC Call",
+      description: "Run free probe methods (getHealth, getVersion, eth_chainId, rpc.discover) directly or return live x402 v2 payment quote for any paid RPC method across 14 chains.",
+      inputSchema: {
+        type: "object",
+        required: ["method"],
+        properties: {
+          chain: { type: "string", description: "Chain slug (solana, base, ethereum, arbitrum, robinhood, ...). Default: solana" },
+          method: { type: "string", description: "JSON-RPC method name" },
+          params: { type: "array", description: "Optional JSON-RPC params array" },
+        },
+      },
+    },
+    {
+      name: "holosol_pricing",
+      title: "Get Live RPC Pricing & API Keys",
+      description: "Get live real-time dynamic break-even pricing, Stripe/USDC $1/$9/$29/$99 prepaid key packs, per-method multipliers, and uncapped method specs.",
+      _meta: pricingAppMeta,
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    },
+    {
+      name: "holosol_fleet_stats",
+      title: "Read Live Bare-Metal Fleet Telemetry",
+      description: "Get live Holosol fleet telemetry, burn vs revenue, and 3-tier bare-metal promotion progress.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    },
+    {
+      name: "holosol_arena_games",
+      title: "List Live Positive-EV Ecosystem Games",
+      description:
+        "Fetch live verifiable positive-EV games, /wrap up-only wrapper launchpad (torosol.fun/wrap, 62sN5ruW/Fwd8W2RJ/SP12tWFx + ETZVHjJs), active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          fresh: { type: "boolean", description: "Bypass 15s Arena cache" },
+        },
+      },
+    },
+    {
+      name: "holosol_arena_allocate",
+      title: "Compute Fractional-Kelly Arena Allocation",
+      description:
+        "Compute a deterministic multi-product fractional-Kelly capital allocation and (y, z) execution legs across currently playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          capitalUsd: { type: "number", description: "Total USD capital to allocate (default: 1000)" },
+          riskProfile: { type: "string", enum: ["conservative", "kelly", "aggressive"] },
+          chains: { type: "array", items: { type: "string" } },
+          baseAssets: { type: "array", items: { type: "object" } },
+          sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
+        },
+      },
+    },
+    {
+      name: "holosol_bridge_quote",
+      title: "Compare Cross-Chain Bridge Quotes",
+      description:
+        "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, winner, and strictly unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+      inputSchema: {
+        type: "object",
+        required: ["fromChain", "toChain", "amount"],
+        properties: {
+          fromChain: { type: "string", description: "solana, ethereum, base, arbitrum, optimism, polygon, bnb, avalanche, hyperevm, or sei" },
+          toChain: { type: "string", description: "Target chain slug" },
+          fromToken: { type: "string", description: "Token symbol (SOL, ETH, USDC, USDT) or address" },
+          toToken: { type: "string", description: "Target token symbol or address" },
+          amount: { type: "string", description: "Input amount in atomic units (lamports / wei / 6-dec)" },
+          sender: { type: "string", description: "Optional source wallet address" },
+          recipient: { type: "string", description: "Optional destination wallet address" },
+          sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
+        },
+      },
+    },
+    {
+      name: "holosol_read_x402_t22",
+      title: "Verify On-Chain Token-2022 x402 Terms",
+      description:
+        "Trustlessly read on-chain Solana Token-2022 doublemint x402 v2 accepts[] terms for a mint pubkey and optionally verify an HTTP 402 PAYMENT-REQUIRED header byte-for-byte against Solana mainnet state.",
+      inputSchema: {
+        type: "object",
+        required: ["mint"],
+        properties: {
+          mint: { type: "string", description: "Solana Base58 Token-2022 mint pubkey (or meta PDA)" },
+          verifyHeader: { type: "string", description: "Optional base64 or JSON PAYMENT-REQUIRED header to verify byte-for-byte" },
+        },
+      },
+    },
+    {
+      name: "holosol_rpc_quote",
+      title: "Quote Dynamic RPC Price (Alias)",
+      description: "Alias of holosol_quote.",
+      inputSchema: {
+        type: "object",
+        required: ["method"],
+        properties: {
+          method: { type: "string" },
+          params: { type: "array" },
+        },
+      },
+    },
+  ];
+}
+
 export async function handleMcpPost(
   request: Request,
   env: GatewayEnv,
@@ -1058,8 +1294,11 @@ export async function handleMcpPost(
     claim: "https://holosol.xyz/x402/claim",
     topEv: getRuntimeTopEvHeader(runtime, pricing),
   };
-  const cors = {
+  const reqMcpVer = negotiateMcpProtocolVersion(request.headers.get("mcp-protocol-version"));
+  const cors: Record<string, string> = {
     "access-control-allow-origin": "*",
+    "access-control-expose-headers": "MCP-Protocol-Version, WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+    "mcp-protocol-version": reqMcpVer,
     "cache-control": "no-store",
     "x-holosol-arena": waresPointer.arena,
     "x-holosol-wares": waresPointer.wares,
@@ -1089,17 +1328,24 @@ export async function handleMcpPost(
   const method = typeof body.method === "string" ? body.method : "";
 
   if (method === "initialize") {
+    const initParams =
+      body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? (body.params as Record<string, unknown>)
+        : {};
+    const negotiated = negotiateMcpProtocolVersion(
+      initParams.protocolVersion ?? request.headers.get("mcp-protocol-version")
+    );
     return Response.json(
       {
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion: "2025-03-26",
-          capabilities: { tools: {} },
-          serverInfo: { name: "holosol-x402", version: "2.0.0" },
+          protocolVersion: negotiated,
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: "holosol-x402", title: "Holosol 14-Chain SuperRPC", version: "2.1.0" },
         },
       },
-      { headers: cors }
+      { headers: { ...cors, "mcp-protocol-version": negotiated } }
     );
   }
 
@@ -1111,143 +1357,64 @@ export async function handleMcpPost(
     return Response.json({ jsonrpc: "2.0", id, result: {} }, { headers: cors });
   }
 
+  if (method === "resources/list") {
+    return Response.json(
+      {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          resources: [
+            {
+              uri: HOLOSOL_PRICING_MCP_APP_URI,
+              name: "holosol_pricing_checkout",
+              title: "Holosol Prepaid API Key Checkout ($1/$9/$29/$99 Stripe + USDC)",
+              description: "Interactive SEP-1865 MCP App widget for instant 14-chain Holosol API key purchase.",
+              mimeType: "text/html;profile=mcp-app",
+            },
+          ],
+        },
+      },
+      { headers: cors }
+    );
+  }
+
+  if (method === "resources/read") {
+    const p =
+      body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? (body.params as Record<string, unknown>)
+        : {};
+    const uri = String(p.uri ?? "").trim();
+    if (uri === HOLOSOL_PRICING_MCP_APP_URI) {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contents: [
+              {
+                uri: HOLOSOL_PRICING_MCP_APP_URI,
+                mimeType: "text/html;profile=mcp-app",
+                text: buildPricingMcpAppHtml(),
+              },
+            ],
+          },
+        },
+        { headers: cors }
+      );
+    }
+    return Response.json(
+      { jsonrpc: "2.0", id, error: { code: -32002, message: `Unknown resource URI: ${uri.slice(0, 80)}` } },
+      { status: 404, headers: cors }
+    );
+  }
+
   if (method === "tools/list") {
     return Response.json(
       {
         jsonrpc: "2.0",
         id,
         result: {
-          tools: [
-            {
-              name: "holosol_claim_session",
-              description:
-                "Verify a confirmed deposit (native gas, USDC, USDT, USDG, or NOFLOWERS on any of 14 chains) and mint universal Zero-SDK plain RPC URLs (/s/<token> & /s/<token>/evm/<chain>).",
-              inputSchema: {
-                type: "object",
-                properties: {
-                  chain: { type: "string", description: "Chain slug: solana, base, ethereum, arbitrum, optimism, polygon, avalanche, bnb, monad, sei, xlayer, hyperevm, elysium, or robinhood (default: solana)" },
-                  txSig: { type: "string", description: "Confirmed Solana tx signature (when chain=solana)" },
-                  txHash: { type: "string", description: "Confirmed 0x EVM tx hash (when chain is EVM)" },
-                  topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
-                },
-              },
-            },
-            {
-              name: "holosol_chains",
-              description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with endpoints, CAIP-2 IDs, and uncapped methods.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            },
-            {
-              name: "holosol_quote",
-              description: "Compute an exact live dynamic x402 v2 quote for any Solana or EVM JSON-RPC method and params.",
-              inputSchema: {
-                type: "object",
-                required: ["method"],
-                properties: {
-                  method: { type: "string", description: "JSON-RPC method name (e.g. getMultipleAccounts, eth_getLogs)" },
-                  params: { type: "array", description: "Optional JSON-RPC params array" },
-                },
-              },
-            },
-            {
-              name: "holosol_funnel",
-              description: "Fetch live x402 conversion funnel stages, structured drop-off reasons, and rolling /hr PMF rates.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            },
-            {
-              name: "holosol_rpc_call",
-              description: "Run free probe methods (getHealth, getVersion, eth_chainId) directly or return live x402 v2 payment quote for any paid RPC method across 14 chains.",
-              inputSchema: {
-                type: "object",
-                required: ["method"],
-                properties: {
-                  chain: { type: "string", description: "Chain slug (solana, base, ethereum, arbitrum, robinhood, ...). Default: solana" },
-                  method: { type: "string", description: "JSON-RPC method name" },
-                  params: { type: "array", description: "Optional JSON-RPC params array" },
-                },
-              },
-            },
-            {
-              name: "holosol_pricing",
-              description: "Get live real-time dynamic break-even pricing, per-method multipliers, and uncapped method specs.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            },
-            {
-              name: "holosol_fleet_stats",
-              description: "Get live Holosol fleet telemetry, burn vs revenue, and 3-tier bare-metal promotion progress.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
-            },
-            {
-              name: "holosol_arena_games",
-              description:
-                "Fetch live verifiable positive-EV games, /wrap up-only wrapper launchpad (torosol.fun/wrap, 62sN5ruW/Fwd8W2RJ/SP12tWFx + ETZVHjJs), active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
-              inputSchema: {
-                type: "object",
-                properties: {
-                  fresh: { type: "boolean", description: "Bypass 15s Arena cache" },
-                },
-              },
-            },
-            {
-              name: "holosol_arena_allocate",
-              description:
-                "Compute a deterministic multi-product fractional-Kelly capital allocation and (y, z) execution legs across currently playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
-              inputSchema: {
-                type: "object",
-                properties: {
-                  capitalUsd: { type: "number", description: "Total USD capital to allocate (default: 1000)" },
-                  riskProfile: { type: "string", enum: ["conservative", "kelly", "aggressive"] },
-                  chains: { type: "array", items: { type: "string" } },
-                  baseAssets: { type: "array", items: { type: "object" } },
-                  sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
-                },
-              },
-            },
-            {
-              name: "holosol_bridge_quote",
-              description:
-                "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, winner, and strictly unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
-              inputSchema: {
-                type: "object",
-                required: ["fromChain", "toChain", "amount"],
-                properties: {
-                  fromChain: { type: "string", description: "solana, ethereum, base, arbitrum, optimism, polygon, bnb, avalanche, hyperevm, or sei" },
-                  toChain: { type: "string", description: "Target chain slug" },
-                  fromToken: { type: "string", description: "Token symbol (SOL, ETH, USDC, USDT) or address" },
-                  toToken: { type: "string", description: "Target token symbol or address" },
-                  amount: { type: "string", description: "Input amount in atomic units (lamports / wei / 6-dec)" },
-                  sender: { type: "string", description: "Optional source wallet address" },
-                  recipient: { type: "string", description: "Optional destination wallet address" },
-                  sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
-                },
-              },
-            },
-            {
-              name: "holosol_read_x402_t22",
-              description:
-                "Trustlessly read on-chain Solana Token-2022 doublemint x402 v2 accepts[] terms for a mint pubkey and optionally verify an HTTP 402 PAYMENT-REQUIRED header byte-for-byte against Solana mainnet state.",
-              inputSchema: {
-                type: "object",
-                required: ["mint"],
-                properties: {
-                  mint: { type: "string", description: "Solana Base58 Token-2022 mint pubkey (or meta PDA)" },
-                  verifyHeader: { type: "string", description: "Optional base64 or JSON PAYMENT-REQUIRED header to verify byte-for-byte" },
-                },
-              },
-            },
-            {
-              name: "holosol_rpc_quote",
-              description: "Alias of holosol_quote.",
-              inputSchema: {
-                type: "object",
-                required: ["method"],
-                properties: {
-                  method: { type: "string" },
-                  params: { type: "array" },
-                },
-              },
-            },
-          ],
+          tools: getHolosolMcpToolsList(),
         },
       },
       { headers: cors }
