@@ -2364,7 +2364,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
         <a class="d-link" href="/.well-known/ucp">ucp</a>
         <a class="d-link" href="/mcp">/mcp</a>
       </div>
-      <div class="key-disc">Unpaid POST <code>/rpc</code> or <code>/evm/{chain}</code> returns deterministic HTTP 402 + <code>PAYMENT-REQUIRED</code>. Exact per-chunk credit pricing, zero custody.</div>
+      <div class="key-disc">Unpaid POST <code>/rpc</code> or <code>/evm/{chain}</code> returns HTTP 402 + <code>PAYMENT-REQUIRED</code>. MPP prepaid packs ($0.01 to $99, Base &amp; Tempo first): POST <code>/api/mpp/pack</code>.</div>
     </div>
   </section>
 
@@ -5267,6 +5267,8 @@ async function routeRequest(
             claimEndpoint: "https://holosol.xyz/x402/claim",
             stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
             stripeClaimEndpoint: "https://holosol.xyz/api/stripe/claim",
+            mppPackEndpoint: "https://holosol.xyz/api/mpp/pack",
+            mppRails: ["base", "tempo", "solana>=5usd", "stripe>=1usd"],
             acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",
             ucpProfile: "https://holosol.xyz/.well-known/ucp",
             sessionUrlTemplate: "https://holosol.xyz/s/<token>",

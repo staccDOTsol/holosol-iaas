@@ -151,10 +151,12 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
             x402Alias: "https://holosol.xyz/.well-known/x402",
             mcpManifest: "https://holosol.xyz/.well-known/mcp.json",
             claimEndpoint: "https://holosol.xyz/x402/claim",
+            mppPackEndpoint: "https://holosol.xyz/api/mpp/pack",
+            mppRails: ["base", "tempo", "solana (>= $5)", "stripe (>= $1)"],
             pulseUrl: "https://holosol.xyz/pulse",
             hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
             freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
-            schemes: ["x402-v2", "zero-sdk-plain-url", "Bearer"],
+            schemes: ["x402-v2", "mpp-payment", "zero-sdk-plain-url", "Bearer"],
             acceptedAssets: [
               "Native gas on all 14 chains (SOL, ETH, POL, AVAX, BNB, MON, SEI, OKB, HYPE, ELS)",
               "USDC, USDT, USDG across Solana + 13 EVM chains",
@@ -190,7 +192,12 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         type: "apiKey",
         in: "header",
         name: "X-Holosol-Session",
-        description: "Universal Zero-SDK hs_... session token minted via POST https://holosol.xyz/x402/claim.",
+        description: "Universal Zero-SDK hs_... session token minted via POST https://holosol.xyz/x402/claim or POST https://holosol.xyz/api/mpp/pack.",
+      },
+      mppPayment: {
+        type: "http",
+        scheme: "Payment",
+        description: "Machine Payments Protocol (draft-ryan-httpauth-payment-01) on POST https://holosol.xyz/api/mpp/pack (Base USDC & Tempo first, $0.01 micro to $99 scale -> /s/<token>; Solana >= $5; Stripe SPT >= $1).",
       },
     },
     security: [],
@@ -362,7 +369,7 @@ export async function handleA2aPost(
     const summaryText =
       `Holosol x402 v2 SuperRPC LIVE: 14 chains (Solana + 13 EVM), $${pricing.effectiveCostPer1k.toFixed(2)}/1k reads ` +
       `($${pricing.liveUsdPerCredit.toFixed(6)}/cr), Solana slot #${fb.slot || "live"}, toroSOL NAV ${navStr}, ` +
-      `Stripe/USDC keys (/pricing), ACP (/acp/checkout_sessions), UCP (/.well-known/ucp), OpenRPC (rpc.discover), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
+      `Stripe/USDC keys (/pricing), MPP packs (POST /api/mpp/pack, Base/Tempo first), ACP (/acp/checkout_sessions), UCP (/.well-known/ucp), OpenRPC (rpc.discover), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
       (userText ? ` Query: ${userText}` : "");
 
     const taskObj: Record<string, unknown> = {
@@ -513,7 +520,8 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - x402 Payment Manifest & HX402 Metadata: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402 · HX402 Genesis Mint: CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D · T22 Verify: https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D)
 - Live 4-Vector SSE Pulse Stream: https://holosol.xyz/pulse (SSE: https://holosol.xyz/pulse/sse)
 - Zero-SDK Claim Info / Mint: GET/POST https://holosol.xyz/x402/claim
-- Prepaid Monthly USDC API Keys (365d TTL, 0 signup): https://holosol.xyz/pricing (and https://holosol.xyz/#keys)
+- MPP Prepaid Packs (WWW-Authenticate: Payment, Base USDC & Tempo first, $0.01 micro to $99 scale, Solana >= $5, Stripe SPT >= $1 -> /s/<token>): POST https://holosol.xyz/api/mpp/pack
+- Prepaid Monthly Card/USDC API Keys (365d TTL, 0 signup): https://holosol.xyz/pricing (and https://holosol.xyz/#keys)
 - Full Agent Guide: https://holosol.xyz/llms-full.txt
 - A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
 - MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (GET/POST https://holosol.xyz/mcp, incl. holosol_claim_session)
@@ -612,6 +620,7 @@ ${chainLines}
 ## 7. Machine-Readable Discovery & Telemetry
 - \`GET https://holosol.xyz/.well-known/x402.json\` (alias \`/.well-known/x402\`)
 - \`GET/POST https://holosol.xyz/x402/claim\` (Zero-SDK 14-chain plain-URL session minter)
+- \`POST https://holosol.xyz/api/mpp/pack\` (Machine Payments Protocol \`WWW-Authenticate: Payment\` -> \`Authorization: Payment\` -> \`Payment-Receipt\` + universal \`/s/<token>\`; fresh per-intent deposit addresses on Base USDC & Tempo first from \`$0.01\` \`micro\` to \`$99\` \`scale\`, Solana on \`>= $5\`, Stripe SPT on \`>= $1\`)
 - \`GET https://holosol.xyz/.well-known/agent-card.json\` (alias \`/.well-known/agent.json\`)
 - \`GET https://holosol.xyz/.well-known/mcp.json\` & \`GET/POST https://holosol.xyz/mcp\` (\`holosol_claim_session\` + 7 tools)
 - \`GET https://holosol.xyz/openapi.json\` | \`GET https://holosol.xyz/sitemap.xml\`
@@ -709,6 +718,14 @@ export function buildOpenApiSpec() {
           description: "Base64-encoded x402 v2 JSON settlement receipt with tx signature and creditsCharged",
           schema: { type: "string", format: "byte" },
         },
+        "WWW-Authenticate": {
+          description: "Machine Payments Protocol (draft-ryan-httpauth-payment-01) Payment challenges (Base USDC & Tempo first; Solana >= $5; Stripe SPT >= $1)",
+          schema: { type: "string" },
+        },
+        "Payment-Receipt": {
+          description: "Base64url-encoded MPP settlement receipt returned on HTTP 200",
+          schema: { type: "string" },
+        },
       },
       schemas: {
         X402PaymentRequiredBody: {
@@ -804,6 +821,48 @@ export function buildOpenApiSpec() {
             "200": { description: "Minted universal plain session token + rpcUrl + 13 evmUrls" },
             "400": { description: "Invalid chain, malformed tx ID, failed tx, or unverified token" },
             "409": { description: "Replay rejected: transaction already claimed" },
+          },
+        },
+      },
+      "/api/mpp/pack": {
+        post: {
+          summary: "Purchase Prepaid 14-Chain SuperRPC Pack via MPP (Base/Tempo first, $0.01 to $99)",
+          "x-payment-info": {
+            protocols: ["mpp", "x402"],
+            price: { mode: "tiered", currency: "USD", min: "0.01", max: "99.00" },
+            methods: ["base", "tempo", "solana", "stripe"],
+          },
+          description:
+            "Machine Payments Protocol (draft-ryan-httpauth-payment-01) prepaid pack purchase minting a universal 365d /s/{token} key. Unpaid POST creates a fresh per-intent deposit challenge ordering Base USDC (eip155:8453) and Tempo USDC.e (eip155:4217) first ($0 rent), adding Solana on packs >= $5 and Stripe SPT on packs >= $1. Retry with Authorization: Payment <b64url> after settlement for HTTP 200 + Payment-Receipt + /s/{token}.",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["pack"],
+                  properties: {
+                    pack: { type: "string", enum: ["micro", "try", "starter", "pro", "scale"], example: "micro" },
+                    topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Verified settlement with Payment-Receipt header and minted universal /s/{token} key",
+              headers: { "Payment-Receipt": { $ref: "#/components/headers/Payment-Receipt" } },
+            },
+            "402": {
+              description: "MPP Payment Required with fresh per-intent WWW-Authenticate: Payment challenge",
+              headers: {
+                "WWW-Authenticate": { $ref: "#/components/headers/WWW-Authenticate" },
+                "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" },
+              },
+            },
+            "400": { description: "Missing or unsupported pack parameter" },
+            "429": { description: "Anonymous per-IP or global rate limit exceeded (Retry-After header)" },
           },
         },
       },

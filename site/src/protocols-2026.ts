@@ -24,7 +24,7 @@ export function negotiateMcpProtocolVersion(requested?: unknown): string {
 export function buildHolosolSkillMd(): string {
   return `---
 name: holosol-superrpc
-description: Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G snapshots paid via Stripe Checkout, ACP, USDC keys, or x402 v2.
+description: Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G snapshots paid via Stripe Checkout, MPP, ACP, USDC keys, or x402 v2.
 ---
 
 # Holosol SuperRPC (https://holosol.xyz)
@@ -33,9 +33,11 @@ description: Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G snap
 1. **Card / Apple Pay / Link / USDC Prepaid Key (365d TTL)**:
    - \`https://holosol.xyz/pricing\` -> \`$1\` (20k cr), \`$9\` (180k cr), \`$29 Pro\` (580k cr), \`$99 Scale\` (1.98M cr).
    - Mints universal drop-in \`https://holosol.xyz/s/<token>\` (Solana) and \`https://holosol.xyz/s/<token>/evm/<chain>\` (13 EVMs).
-2. **Free Opt-In Trial (5 reads / 10m)**:
+2. **MPP Prepaid Packs (Base USDC & Tempo first, $0.01 micro to $99 scale)**:
+   - \`POST https://holosol.xyz/api/mpp/pack {"pack":"micro"}\` -> \`HTTP 402\` \`WWW-Authenticate: Payment\` (fresh per-intent deposit address, Base/Tempo first, Solana \`>= $5\`, Stripe SPT \`>= $1\`) -> retry with \`Authorization: Payment <b64url>\` -> \`200\` + \`Payment-Receipt\` + \`/s/<token>\`.
+3. **Free Opt-In Trial (5 reads / 10m)**:
    - \`curl -s -X POST https://holosol.xyz/rpc -H 'Content-Type: application/json' -H 'X-Holosol-Trial: 1' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}'\`
-3. **Pay Per-Call via x402 v2**:
+4. **Pay Per-Call via x402 v2**:
    - Supports Solana USDC, Base USDC, X Layer USDt0 (\`eip155:196\`), and 11 additional EVM chains via PayAI / Kobaru / Ultravioleta.
 4. **OpenRPC Introspection (FREE)**:
    - \`POST https://holosol.xyz/rpc {"jsonrpc":"2.0","id":1,"method":"rpc.discover","params":[]}\` or \`GET https://holosol.xyz/.well-known/openrpc.json\`.
@@ -73,6 +75,7 @@ export function buildApiCatalog() {
           { href: "https://holosol.xyz/evm/base", type: "application/json" },
           { href: "https://holosol.xyz/mcp", type: "application/json" },
           { href: "https://holosol.xyz/a2a", type: "application/json" },
+          { href: "https://holosol.xyz/api/mpp/pack", type: "application/json" },
           { href: "https://holosol.xyz/acp/checkout_sessions", type: "application/json" },
         ],
         "service-desc": [
@@ -166,6 +169,8 @@ export function buildMcpServerCard(tools: Array<{ name: string; title: string; d
       schemes: ["x402-v2", "mpp-payment", "holosol-session"],
       freeTrial: "5 free read calls per 10m via X-Holosol-Trial: 1",
       pricingUrl: "https://holosol.xyz/pricing",
+      mppPackEndpoint: "https://holosol.xyz/api/mpp/pack",
+      mppRails: ["base", "tempo", "solana (>= $5)", "stripe (>= $1)"],
     },
     tools,
     resources: [
@@ -255,11 +260,12 @@ export function buildPricingMarkdown(pricing: DynamicPricingSnapshot, treasurySo
 
 > Universal 14-chain plain RPC URL (\`https://holosol.xyz/s/<token>\` + \`/s/<token>/evm/<chain>\`), 365d sliding TTL, zero sign-up.
 
-## Prepaid Packs (Card / Apple Pay / Link / Solana USDC / Base USDC / ACP)
+## Prepaid Packs (Card / Apple Pay / Link / MPP / Solana USDC / Base USDC / ACP)
 ${rows}
 
 ## Endpoints
 - **Stripe Card / Apple Pay / Link Checkout**: \`POST https://holosol.xyz/api/stripe/checkout {"packId":"pro"}\` -> \`GET https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}\`
+- **MPP Prepaid Packs (Base USDC & Tempo first, $0.01 micro to $99 scale; Solana >= $5; Stripe SPT >= $1)**: \`POST https://holosol.xyz/api/mpp/pack {"pack":"micro"}\` (\`WWW-Authenticate: Payment\` -> \`Payment-Receipt\` + \`/s/<token>\`)
 - **ACP 2026-04-17 Checkout**: \`POST https://holosol.xyz/acp/checkout_sessions\` -> \`POST /acp/checkout_sessions/{id}/complete\`
 - **UCP Discovery**: \`GET https://holosol.xyz/.well-known/ucp\`
 - **Zero-SDK Crypto Claim**: send USDC/SOL/ETH to Solana \`${treasurySol}\` (USDC ATA \`${TREASURY_USDC_ATA}\`) or EVM \`${payToEvm}\` -> \`POST https://holosol.xyz/x402/claim\`

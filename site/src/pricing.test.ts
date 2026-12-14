@@ -5013,6 +5013,26 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(htmlTxt).toContain("cursor://anysphere.cursor-deeplink/mcp/install");
       expect(htmlTxt).toContain("vscode:mcp/install");
       expect(htmlTxt).toContain("registerTool");
+      expect(htmlTxt).toContain("/api/mpp/pack");
+
+      // #1273 MPP discovery unlock verified across all 6 surfaces (0 static cda_*)
+      const [rLlms, rLlmsFull, rOapi, rPricingJson] = await Promise.all([
+        worker.fetch(new Request("https://holosol.xyz/llms.txt"), stripeEnv),
+        worker.fetch(new Request("https://holosol.xyz/llms-full.txt"), stripeEnv),
+        worker.fetch(new Request("https://holosol.xyz/openapi.json"), stripeEnv),
+        worker.fetch(new Request("https://holosol.xyz/pricing", { headers: { accept: "application/json" } }), stripeEnv),
+      ]);
+      const llmsTxt = await rLlms.text();
+      const llmsFullTxt = await rLlmsFull.text();
+      const oapiTxt = await rOapi.text();
+      const pJsonTxt = await rPricingJson.text();
+      for (const doc of [llmsTxt, llmsFullTxt, oapiTxt, pJsonTxt, htmlTxt]) {
+        expect(doc).toContain("/api/mpp/pack");
+        expect(doc).not.toContain("0x496bbc96");
+        expect(doc).not.toContain("FwsFqzjW");
+        expect(doc).not.toContain("0xe0cbfe");
+      }
+      expect(JSON.parse(oapiTxt).paths["/api/mpp/pack"].post["x-payment-info"].protocols).toContain("mpp");
     } finally {
       globalThis.fetch = origFetch;
     }
