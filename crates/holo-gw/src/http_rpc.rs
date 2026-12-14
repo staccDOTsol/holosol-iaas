@@ -373,6 +373,9 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
         "dedicatedNodeMicroUsdc": state.cfg.dedicated_node_micro_usdc,
         "feePayer": state.fee_payer_pubkey,
         "escrowProgram": state.cfg.escrow_program,
+        // x402 v2 discovery clients read top-level `resource` + `accepts`; `acceptedRails` stays as a legacy alias.
+        "resource": sample_pr.resource,
+        "accepts": sample_pr.accepts,
         "acceptedRails": sample_pr.accepts,
         "streaming": {
             "grpcEndpoint": state.cfg.grpc_public_url.trim_end_matches('/'),
