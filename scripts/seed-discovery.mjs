@@ -119,13 +119,19 @@ function auditChallenge(required) {
 async function seedOne(t, keypair, o) {
   const init = {
     method: "POST",
-    headers: { "content-type": "application/json", "user-agent": "holosol-seed-discovery/1" },
+    // x-holosol-force-402 skips the 3-call free trial (ftl, torosol) so the
+    // unpaid probe gets a 402 and the seed actually settles.
+    headers: {
+      "content-type": "application/json",
+      "user-agent": "holosol-seed-discovery/1",
+      "x-holosol-force-402": "1",
+    },
     body: JSON.stringify(t.body),
   };
   const probe = await fetch(t.url, init);
   const probeText = await probe.text();
   if (probe.status !== 402) {
-    console.log(`  probe: HTTP ${probe.status} (catalogs need 402 on an unpaid call)`);
+    console.log(`  probe: HTTP ${probe.status} (expected 402; a 200 means a free trial or bypass answered, nothing settled)`);
     return;
   }
   const required = await parsePaymentRequired(probe, probeText);

@@ -10,20 +10,11 @@ Paying agents do not read awesome-lists. They pick x402 services from catalogs:
 
 Kobaru is not read by any of them. A resource that never settled through an indexed facilitator, or settled without `extensions.bazaar`, is invisible.
 
-## Status (Dec 14 2026)
+## Status (Dec 14 2026, live-probed by your Mac agent)
 
-| Service | 402 carries bazaar | Settle forwards bazaar | Base USDC facilitator | Action |
-|---|---|---|---|---|
-| ftl.holosol.xyz | yes | fixed in ftl `8eb4cf3` (was dropped) | PayAI | deploy `8eb4cf3` on holosol-lt-1, then seed |
-| holosol.xyz /rpc, /evm/* | yes | unknown (live code not on GitHub) | Kobaru | live-code fixes 1 and 2 below |
-| torosol.fun games | no | n/a | none named | live-code fix 3 below |
-
-## Live-code fixes (holosol.xyz worker, holo-gw on lt-1, torosol web)
-
-1. **Base USDC rail: Kobaru to PayAI.** In the 14-rail accepts list, entry `eip155:8453` has `extra.facilitator = facilitator.kobaru.io`. Set it to `https://facilitator.payai.network` (PayAI settles Base EIP-3009 with no fee; ftl already does this). Kobaru settles are not indexed anywhere.
-2. **Forward bazaar on settle.** Whatever builds the facilitator `/verify` and `/settle` body must include `paymentPayload.resource` and `paymentPayload.extensions.bazaar`. Build bazaar server-side from the route spec, do not trust the client copy. Same bug ftl had: see `buildFacilitatorEnvelope` in `staccDOTsol/ftl` `server/src/x402/paywall.ts`.
-3. **torosol.fun games.** Each `https://torosol.fun/api/x402/game/<id>` 402 needs `extensions.bazaar` (`info.input` with method, bodyType `json`, an example body; `info.output.example`; `schema` with `properties.input`). Without it x402scan marks every game `skipped` (Missing input schema). The `eip155:8453` entries name no facilitator: set PayAI.
-4. **Keep:** unpaid probes must reach the 402 before body validation; `resource.description` 500 chars max; `resource.iconUrl` PNG/JPG/WebP/GIF (not SVG); both `/.well-known/x402` and `/.well-known/x402.json` served (already true on holosol.xyz).
+- holosol.xyz and torosol.fun 402s already carry `extensions.bazaar` and name PayAI on Base; x402scan already has the origins.
+- The gap is settle time: each server must send server-built `paymentPayload.resource` + `paymentPayload.extensions.bazaar` on `/verify` and `/settle` (ftl fixed in `8eb4cf3`; holo-gw, the holosol.xyz worker and torosol `_x402.ts` in progress), then one seeded settle per service via PayAI.
+- PayAI discovery: holosol.xyz 1 entry, rpc.holosol.xyz, ftl, torosol, aichat 0. CDP Bazaar: 0.
 
 ## CDP Bazaar (optional)
 
