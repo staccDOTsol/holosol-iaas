@@ -4399,6 +4399,23 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         firstAcceptAmount: "100",
       });
       expect(Array.from(kvMap.keys()).filter((k) => k.startsWith("extx402:")).length).toBe(3);
+
+      // #1172: /.well-known/x402.json leads with x402 discovery keys while retaining HX402 token metadata verbatim
+      const rWkOrder = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), TEST_ENV);
+      expect(rWkOrder.status).toBe(200);
+      const jWkOrder = (await rWkOrder.json()) as Record<string, unknown>;
+      expect(Object.keys(jWkOrder).slice(0, 7)).toEqual([
+        "version",
+        "x402Version",
+        "brand",
+        "site",
+        "resources",
+        "accepts",
+        "chains",
+      ]);
+      expect(jWkOrder.symbol).toBe("HX402");
+      expect(jWkOrder.image).toBe("https://holosol.xyz/hx402-logo.png");
+      expect(jWkOrder.external_url).toBe("https://holosol.xyz");
     } finally {
       globalThis.fetch = origFetch;
     }
