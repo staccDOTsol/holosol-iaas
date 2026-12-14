@@ -1,3 +1,4 @@
+import { renderStart } from "./start";
 import { getOgPngBytes } from "./og-image";
 import { getHx402LogoBytes } from "./hx402-logo";
 import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
@@ -387,7 +388,7 @@ async function fetchFtlLiveStatus(nowMs = Date.now()): Promise<FtlStatusRawCache
   }
 }
 
-const runtime = createEdgeRuntime();
+export const runtime = createEdgeRuntime();
 
 interface FleetStatsSample {
   computedAtMs: number;
@@ -1888,22 +1889,14 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
   return out;
 }
 
-function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boolean }): string {
-  const focusKeys = Boolean(opts?.focusKeys);
+function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   const p = stats.pricing;
   const u = stats.usage;
   const pmf = stats.pmf;
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
-  const prepaidPacks = buildPrepaidUsdcPacks(p.liveUsdPerCredit);
-  const defaultPack = prepaidPacks.find((pk) => pk.recommended) ?? prepaidPacks[2] ?? prepaidPacks[0];
-  const safePacksJson = JSON.stringify(prepaidPacks)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e");
-  const pageTitle = focusKeys
-    ? "Holosol Pricing: Prepaid USDC API Keys & x402 SuperRPC"
-    : "Holosol: 14-Chain Prepaid USDC API Keys & x402 v2 SuperRPC";
-  const canonicalUrl = focusKeys ? "https://holosol.xyz/pricing" : "https://holosol.xyz/";
-  const ogTitle = focusKeys ? "Holosol Prepaid USDC API Keys ($1/$9/$29/$99)" : "Holosol: 14-Chain x402 v2 SuperRPC";
+  const pageTitle = "Holosol live RPC dashboard";
+  const canonicalUrl = "https://holosol.xyz/?lens=live";
+  const ogTitle = "Holosol: 14-Chain x402 v2 SuperRPC";
   const ogDesc =
     "Prepaid USDC API keys (365d TTL, 0 sign-up) or pay-per-call x402 v2 across Solana + 13 EVM chains. 100x+ limits (10k gMA, 500k eth_getLogs). Live proof: ftl.holosol.xyz.";
   const safeChainsJson = JSON.stringify(buildChainSnippets())
@@ -2273,20 +2266,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
   .agent-grid { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
   .schema-out { display:none; margin:8px 0 0; background:#06090f; border:1px solid #1b3648; border-radius:6px; padding:8px; font-size:10.5px; color:#bceeff; max-height:220px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
   .schema-out.open { display:block; }
-  .wm-backdrop { display:none; position:fixed; inset:0; background:rgba(4,7,14,0.82); z-index:9999; align-items:center; justify-content:center; padding:12px; }
-  .wm-backdrop.open { display:flex; }
-  .wm-box { background:#0c1320; border:1px solid #243652; border-radius:12px; width:100%; max-width:360px; padding:14px; box-shadow:0 18px 48px rgba(0,0,0,0.65); }
-  .wm-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }
-  .wm-title { font-size:13px; font-weight:900; color:#eef4ff; letter-spacing:0.04em; text-transform:uppercase; }
-  .wm-x { background:#131d2e; border:1px solid #263650; color:#9eb2cc; border-radius:6px; padding:2px 8px; cursor:pointer; font:800 12px inherit; }
-  .wm-list { display:flex; flex-direction:column; gap:7px; max-height:60vh; overflow-y:auto; }
-  .wm-item { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; background:#09101b; border:1px solid #1f314a; border-radius:8px; padding:9px 11px; color:#e6eefc; font:800 12px inherit; cursor:pointer; text-align:left; text-decoration:none; }
-  .wm-item:hover { border-color:var(--acc); background:#0c1e1b; }
-  .wm-item-l { display:flex; align-items:center; gap:8px; min-width:0; }
-  .wm-ico { width:20px; height:20px; border-radius:5px; object-fit:contain; flex-shrink:0; background:#142033; display:inline-flex; align-items:center; justify-content:center; font-size:10px; font-weight:900; color:var(--acc); }
-  .wm-foot { margin-top:10px; display:flex; justify-content:space-between; align-items:center; font-size:10.5px; color:var(--mut); }
-  .btn-w-badge { display:none; background:#091f19; color:var(--acc); border:1px solid #265f4b; border-radius:7px; padding:6px 9px; font:800 11px inherit; cursor:pointer; white-space:nowrap; }
-  .btn-w-badge.on { display:inline-flex; align-items:center; gap:5px; }
+
   @keyframes ssePulse { 0% { box-shadow:0 0 0 0 rgba(70,247,168,0.65); border-color:#46f7a8; } 100% { box-shadow:0 0 0 8px rgba(70,247,168,0); } }
   @keyframes chipSlideIn { 0% { opacity:0; transform:translateX(-10px) scale(0.95); border-color:#52ffa8; box-shadow:0 0 12px rgba(82,255,168,0.55); } 60% { opacity:1; transform:translateX(0) scale(1.02); border-color:#38bdf8; } 100% { opacity:1; transform:translateX(0) scale(1); } }
   .flash-tick { animation:ssePulse 420ms ease-out; }
@@ -2313,9 +2293,8 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
         <button class="lens-btn" type="button" data-lens="dev">DEV</button>
         <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
       </div>
-      <button id="wallet-unlock-btn" class="btn-wallet" type="button">Unlock $0.01 (Wallet) -&gt;</button>
-      <a class="d-link" href="/pricing" id="nav-pricing-link">Prepaid Keys</a>
-      <button id="wallet-switch-pill" class="btn-w-badge" type="button" title="Switch or disconnect wallet"></button>
+      <a class="d-link" href="/">Get a free key</a>
+      <a class="d-link" href="/pricing" id="nav-pricing-link">Prepaid keys</a>
       <button id="copy-rpc-btn" class="btn-probe" type="button">Copy RPC URL</button>
       <button id="fire-500-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
     </div>
@@ -2358,34 +2337,11 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
 
   <main id="main-stack" data-lens="live">
   <section class="keys-split sec-keys" id="keys" aria-label="Prepaid USDC API Key and x402 Pay-Per-Call">
-    <div class="keys-card${focusKeys ? " focused" : ""}">
-      <div class="score-head" style="margin-bottom:0;">
-        <span class="hi">PLAIN MONTHLY / PREPAID USDC API KEY</span>
-        <span class="pill">${PREPAID_KEY_TTL_DAYS}D TTL (30D+) · 0 SIGN-UP</span>
-      </div>
-      <div class="key-price-row">
-        <span class="key-price" id="key-pack-price">$${defaultPack.usd} USDC</span>
-        <span class="key-cr" id="key-pack-cr">${defaultPack.credits.toLocaleString()} cr</span>
-        <span class="pill mut-p" id="key-pack-meta">${defaultPack.standardReads.toLocaleString()} reads · ${defaultPack.streamGb} GB</span>
-      </div>
-      <div class="pack-pills" id="key-pack-pills" role="radiogroup" aria-label="Prepaid USDC Key Packs">
-        ${prepaidPacks
-          .map(
-            (pk) =>
-              `<button type="button" class="pack-pill${pk.id === defaultPack.id ? " active" : ""}" data-pack-usd="${pk.usd}" aria-pressed="${pk.id === defaultPack.id ? "true" : "false"}">${escHtml(pk.label)}</button>`
-          )
-          .join("")}
-        <button type="button" id="claim-trial-key-btn" class="pack-pill" style="border-color:rgba(56,189,248,.45);color:var(--cyan);">Claim 50 Free Calls</button>
-      </div>
-      <div class="key-rails">Drop-in <code>https://holosol.xyz/s/&lt;key&gt;</code>: Solana HTTP, WSS, Yellowstone gRPC + 13 EVM chains. Works unmodified in <code>solana-cli</code>, <code>web3.js</code>, <code>viem</code>, <code>ethers</code>.</div>
-      <form id="holosol-key-form" class="key-cta-row" toolname="holosol_buy_api_key" tooldescription="Buy a prepaid 14-chain Holosol RPC API key ($1/$9/$29/$99, 365d TTL) via Stripe Card/Apple Pay/Link or USDC">
-        <button id="buy-usdc-key-btn" class="btn-wallet key-cta" type="button">Get API Key with USDC ($${defaultPack.usd})</button>
-        <button id="buy-stripe-key-btn" class="btn-wallet key-cta" type="button" style="background:linear-gradient(90deg,#38bdf8,#a78bfa);color:#041014;">Card / Apple Pay / Link ($${defaultPack.usd})</button>
-        <div class="key-disc" id="key-disclosure">Treasury SOL <code>${env.TREASURY_SOL.slice(0, 8)}..${env.TREASURY_SOL.slice(-4)}</code> (ATA <code>${TREASURY_USDC_ATA.slice(0, 8)}..</code>) · Base <code>${payToEvm.slice(0, 6)}..${payToEvm.slice(-4)}</code> · Stripe Card/Link/Apple Pay · Exact <b>$${defaultPack.usd}.00</b> · <b>${defaultPack.credits.toLocaleString()} cr</b> · <b>${PREPAID_KEY_TTL_DAYS}d sliding TTL</b> · 0 sign-up</div>
-      </form>
-      <div id="key-minted-out" class="key-minted" aria-live="polite"></div>
+    <div class="keys-card">
+      <b class="hi">14 chains · One RPC key</b>
+      <div class="key-rails">Use your existing client with Solana or 13 EVM networks. No sign-up.</div>
+      <div class="key-cta-row"><a class="d-link" href="/">Run a free call</a><a class="d-link" href="/pricing">Prepaid keys from $1</a></div>
     </div>
-
     <div class="x402-card">
       <div class="score-head" style="margin-bottom:0;">
         <span style="color:var(--cyan);">x402 PAY-PER-CALL (AUTONOMOUS AGENTS)</span>
@@ -2394,7 +2350,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
       <div class="key-price-row">
         <span class="key-price" style="color:var(--cyan);">$${p.effectiveCostPer1k.toFixed(2)} / 1k</span>
         <span class="pill mut-p">$${p.liveUsdPerCredit.toFixed(5)} / cr</span>
-        <span class="pill">5 FREE READS / 10M</span>
+        <span class="pill">5 READS / 10M · X-Holosol-Trial: 1</span>
       </div>
       <div class="key-rails">HTTP 402 v2 on Solana + Base + X Layer USDt0 + 11 EVM chains. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + OpenRPC + MCP &amp; A2A.</div>
       <div class="key-cta-row">
@@ -2580,7 +2536,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
   <section class="setup-grid" id="setup-guide">
     <div class="setup-card">
       <div class="setup-top">
-        <span id="s1-title">1. Zero-SDK URL · 5 Free Reads</span>
+        <span id="s1-title">1. Claim a prepaid URL</span>
         <button id="s1-btn" class="copy-mini" type="button" data-copy="curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/json' -d '{&quot;chain&quot;:&quot;solana&quot;,&quot;txSig&quot;:&quot;&lt;txSig&gt;&quot;}'">Copy</button>
       </div>
       <pre id="s1-code" class="setup-code"># Plain URL (Zero-SDK): send SOL/ETH/native gas or USDC/USDT/USDG -> claim universal /s/&lt;tok&gt;
@@ -2684,92 +2640,6 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   }
 
   var CHAINS = ${safeChainsJson};
-  var PREPAID_PACKS = ${safePacksJson};
-  var selectedPackUsd = ${defaultPack.usd};
-  var BASE_USDC_CONTRACT = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-  var TREASURY_SOL_ADDR = "${env.TREASURY_SOL}";
-  var TREASURY_SOL_USDC_ATA = "${TREASURY_USDC_ATA}";
-  var TREASURY_EVM_ADDR = "${payToEvm}";
-
-  function getSelectedPack(){
-    for (var i = 0; i < PREPAID_PACKS.length; i++) {
-      if (Number(PREPAID_PACKS[i].usd) === Number(selectedPackUsd)) return PREPAID_PACKS[i];
-    }
-    return PREPAID_PACKS[2] || PREPAID_PACKS[0];
-  }
-
-  function renderSelectedPack(){
-    var pk = getSelectedPack();
-    if (!pk) return;
-    setTxt("key-pack-price", "$" + pk.usd + " USDC");
-    setTxt("key-pack-cr", Number(pk.credits || 0).toLocaleString() + " cr");
-    setTxt("key-pack-meta", Number(pk.standardReads || 0).toLocaleString() + " reads · " + pk.streamGb + " GB");
-    var cta = document.getElementById("buy-usdc-key-btn");
-    if (cta && !cta.disabled) cta.textContent = "Get API Key with USDC ($" + pk.usd + ")";
-    var scta = document.getElementById("buy-stripe-key-btn");
-    if (scta && !scta.disabled) scta.textContent = "Card / Apple Pay / Link ($" + pk.usd + ")";
-    var disc = document.getElementById("key-disclosure");
-    if (disc) {
-      disc.innerHTML = "Treasury SOL <code>" + esc(TREASURY_SOL_ADDR.slice(0, 8) + ".." + TREASURY_SOL_ADDR.slice(-4)) + "</code> (ATA <code>" + esc(TREASURY_SOL_USDC_ATA.slice(0, 8) + "..") + "</code>) · Base <code>" + esc(TREASURY_EVM_ADDR.slice(0, 6) + ".." + TREASURY_EVM_ADDR.slice(-4)) + "</code> · Exact <b>$" + pk.usd + ".00 USDC</b> · <b>" + Number(pk.credits || 0).toLocaleString() + " cr</b> · <b>" + (pk.ttlDays || 365) + "d sliding TTL</b> · Non-custodial · 0 sign-up";
-    }
-    document.querySelectorAll("#key-pack-pills .pack-pill[data-pack-usd]").forEach(function(el){
-      var on = Number(el.getAttribute("data-pack-usd")) === Number(pk.usd);
-      el.classList.toggle("active", on);
-      el.setAttribute("aria-pressed", on ? "true" : "false");
-    });
-  }
-
-  function encodeErc20Transfer(toAddr, amountMicro){
-    var cleanTo = String(toAddr || "").replace(/^0x/i, "").toLowerCase();
-    while (cleanTo.length < 64) cleanTo = "0" + cleanTo;
-    var amtHex = BigInt(Math.round(Number(amountMicro || 0))).toString(16);
-    while (amtHex.length < 64) amtHex = "0" + amtHex;
-    return "0xa9059cbb" + cleanTo + amtHex;
-  }
-
-  async function claimWithRetry(chain, txId, onStatus){
-    var body = chain === "solana" ? { chain: "solana", txSig: txId } : { chain: chain, txHash: txId };
-    var lastJson = null;
-    for (var attempt = 1; attempt <= 12; attempt++) {
-      if (onStatus) onStatus("Confirming on " + chain + " & minting /s/<token> (" + attempt + "/12)...");
-      var cr = await fetch("/x402/claim", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      var cj = await cr.json();
-      lastJson = cj;
-      if (cr.ok && cj && cj.ok && cj.rpcUrl) return cj;
-      var msg = String((cj && cj.error) || "").toLowerCase();
-      var retryable = cr.status === 404 || msg.indexOf("not found") !== -1 || msg.indexOf("not yet confirmed") !== -1 || msg.indexOf("blocktime") !== -1;
-      if (!retryable) throw new Error((cj && cj.error) || ("Claim failed HTTP " + cr.status));
-      await new Promise(function(res){ setTimeout(res, 1800); });
-    }
-    throw new Error((lastJson && lastJson.error) || "Transaction still confirming. Paste your tx hash at /x402/claim in a few seconds.");
-  }
-
-  function renderMintedKey(cj, chain, txId, walletName){
-    var out = document.getElementById("key-minted-out");
-    if (!out) return;
-    out.className = "key-minted open";
-    var rpcUrl = String(cj.rpcUrl || "");
-    var baseEvmUrl = (cj.evmUrls && cj.evmUrls.base) ? String(cj.evmUrls.base) : (rpcUrl + "/evm/base");
-    var expUrl = chain === "solana"
-      ? ("https://solscan.io/tx/" + encodeURIComponent(txId))
-      : ("https://basescan.org/tx/" + encodeURIComponent(txId));
-    var solSnip = "solana config set -u " + rpcUrl + "\\n# web3.js: new Connection(\\"" + rpcUrl + "\\")";
-    var evmSnip = "# Base EVM (or swap /evm/ethereum, /evm/arbitrum, ... 13 chains)\\nexport RPC_URL=" + baseEvmUrl;
-    out.innerHTML =
-      '<div><b class="hi">API KEY LIVE</b> (' + esc(walletName) + ' · ' + esc(chain.toUpperCase()) + ') · +' + Number(cj.creditsMinted || cj.creditsRemaining || 0).toLocaleString() + ' cr · ' + String(cj.ttlDays || 365) + 'd TTL · <a href="' + expUrl + '" target="_blank" rel="noopener" style="color:#52ffa8;">Explorer Tx -&gt;</a></div>' +
-      '<div class="key-url-box"><span>' + esc(rpcUrl) + '</span><button class="copy-mini" type="button" data-copy="' + esc(rpcUrl) + '">Copy URL</button></div>' +
-      '<div class="key-snip-row">' +
-        '<button class="copy-mini" type="button" data-copy="' + esc(solSnip) + '">Copy Solana Snippet</button>' +
-        '<button class="copy-mini" type="button" data-copy="' + esc(evmSnip) + '">Copy EVM Snippet</button>' +
-        '<button class="copy-mini" type="button" data-copy="' + esc(baseEvmUrl) + '">Copy Base URL</button>' +
-      '</div>' +
-      '<pre class="key-snip-pre">' + esc(solSnip + "\\n" + evmSnip) + '</pre>';
-  }
-
   function setLens(lens){
     if (lens !== "live" && lens !== "arena" && lens !== "dev" && lens !== "agent") lens = "live";
     var stack = document.getElementById("main-stack");
@@ -2975,12 +2845,6 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
         .catch(function(){ if (out) out.textContent = "Probe failed"; });
       return;
     }
-    var packBtn = ev.target && ev.target.closest ? ev.target.closest("#key-pack-pills .pack-pill[data-pack-usd]") : null;
-    if (packBtn) {
-      selectedPackUsd = Number(packBtn.getAttribute("data-pack-usd") || 29);
-      renderSelectedPack();
-      return;
-    }
     var cp = ev.target && ev.target.closest ? ev.target.closest(".c-pill[data-chain]") : null;
     if (cp) {
       var slug = cp.getAttribute("data-chain");
@@ -3043,455 +2907,6 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       }).catch(function(){});
     } catch (_) {}
   }
-
-  function b64ToU8(b64){
-    var bin = atob(b64), out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  function u8ToB58(bytes){
-    var A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    var d = [0];
-    for (var i = 0; i < bytes.length; i++) {
-      var c = bytes[i];
-      for (var j = 0; j < d.length; j++) { c += d[j] << 8; d[j] = c % 58; c = (c / 58) | 0; }
-      while (c > 0) { d.push(c % 58); c = (c / 58) | 0; }
-    }
-    var out = "";
-    for (var k = 0; k < bytes.length && bytes[k] === 0; k++) out += "1";
-    for (var m = d.length - 1; m >= 0; m--) out += A[d[m]];
-    return out;
-  }
-
-  var stdSolWallets = [];
-  var eip6963Wallets = [];
-  var activeConnectedWallet = null;
-
-  function registerStdWallet(w){
-    if (!w || !w.name || !w.features) return;
-    if (!w.features["standard:connect"] || !w.features["solana:signAndSendTransaction"]) return;
-    var key = String(w.name).toLowerCase();
-    for (var i = 0; i < stdSolWallets.length; i++) {
-      if (String(stdSolWallets[i].name).toLowerCase() === key) return;
-    }
-    stdSolWallets.push(w);
-  }
-  try {
-    if (Array.isArray(navigator.wallets)) {
-      for (var wi = 0; wi < navigator.wallets.length; wi++) registerStdWallet(navigator.wallets[wi]);
-    }
-    window.addEventListener("wallet-standard:register-wallet", function(ev){
-      if (ev && typeof ev.detail === "function") {
-        try { ev.detail({ register: function(){ for (var a = 0; a < arguments.length; a++) registerStdWallet(arguments[a]); } }); } catch (_) {}
-      }
-    });
-    window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", {
-      detail: { register: function(){ for (var a = 0; a < arguments.length; a++) registerStdWallet(arguments[a]); } }
-    }));
-  } catch (_) {}
-
-  function registerEip6963(detail){
-    if (!detail || !detail.info || !detail.provider) return;
-    var id = String(detail.info.rdns || detail.info.name || "").toLowerCase();
-    if (!id) return;
-    for (var i = 0; i < eip6963Wallets.length; i++) {
-      if (eip6963Wallets[i].id === id) return;
-    }
-    eip6963Wallets.push({
-      id: id,
-      kind: "evm",
-      name: String(detail.info.name || id),
-      icon: typeof detail.info.icon === "string" ? detail.info.icon : "",
-      provider: detail.provider
-    });
-  }
-  try {
-    window.addEventListener("eip6963:announceProvider", function(ev){ if (ev && ev.detail) registerEip6963(ev.detail); });
-    window.dispatchEvent(new Event("eip6963:requestProvider"));
-  } catch (_) {}
-
-  function discoverSolanaWallets(){
-    var out = [];
-    var seenNames = {};
-    var seenRefs = [];
-    function addSol(entry){
-      var key = String(entry.name || "").trim().toLowerCase();
-      if (!key || seenNames[key]) return;
-      if (entry.provider && seenRefs.indexOf(entry.provider) !== -1) return;
-      seenNames[key] = true;
-      if (entry.provider) seenRefs.push(entry.provider);
-      out.push(entry);
-    }
-    for (var i = 0; i < stdSolWallets.length; i++) {
-      var sw = stdSolWallets[i];
-      addSol({ id: "std:" + String(sw.name).toLowerCase(), kind: "solana", isStandard: true, name: String(sw.name), icon: typeof sw.icon === "string" ? sw.icon : "", wallet: sw, provider: sw });
-    }
-    var legacy = [
-      { name: "Backpack", prov: window.backpack && window.backpack.solana ? window.backpack.solana : (window.xnft && window.xnft.solana ? window.xnft.solana : null) },
-      { name: "Brave Wallet", prov: window.braveSolana || null },
-      { name: "Coinbase Wallet", prov: window.coinbaseSolana || null },
-      { name: "Glow", prov: window.glowSolana || null },
-      { name: "OKX Wallet", prov: window.okxwallet && window.okxwallet.solana ? window.okxwallet.solana : null },
-      { name: "Phantom", prov: window.phantom && window.phantom.solana ? window.phantom.solana : null },
-      { name: "Solflare", prov: window.solflare || null }
-    ];
-    for (var j = 0; j < legacy.length; j++) {
-      if (legacy[j].prov && typeof legacy[j].prov.connect === "function") {
-        addSol({ id: "sol:" + legacy[j].name.toLowerCase(), kind: "solana", isStandard: false, name: legacy[j].name, icon: "", provider: legacy[j].prov });
-      }
-    }
-    if (window.solana && typeof window.solana.connect === "function" && seenRefs.indexOf(window.solana) === -1) {
-      var gName = window.solana.isBackpack ? "Backpack" : window.solana.isSolflare ? "Solflare" : window.solana.isBraveWallet ? "Brave Wallet" : window.solana.isCoinbaseWallet ? "Coinbase Wallet" : window.solana.isPhantom ? "Phantom" : "Solana Wallet";
-      addSol({ id: "sol:" + gName.toLowerCase(), kind: "solana", isStandard: false, name: gName, icon: "", provider: window.solana });
-    }
-    return out;
-  }
-
-  function discoverEvmWallets(){
-    var out = eip6963Wallets.slice();
-    var seenRefs = out.map(function(x){ return x.provider; });
-    var seenNames = {};
-    for (var i = 0; i < out.length; i++) seenNames[out[i].name.toLowerCase()] = true;
-    var eth = window.ethereum;
-    var list = eth && Array.isArray(eth.providers) && eth.providers.length ? eth.providers : (eth ? [eth] : []);
-    for (var j = 0; j < list.length; j++) {
-      var p = list[j];
-      if (!p || typeof p.request !== "function" || seenRefs.indexOf(p) !== -1) continue;
-      var nm = p.isRabby ? "Rabby Wallet" : p.isCoinbaseWallet ? "Coinbase Wallet" : p.isBraveWallet ? "Brave Wallet" : p.isBackpack ? "Backpack EVM" : p.isOkxWallet ? "OKX Wallet" : p.isRainbow ? "Rainbow" : p.isPhantom ? "Phantom EVM" : p.isMetaMask ? "MetaMask" : "EVM Wallet";
-      if (seenNames[nm.toLowerCase()]) continue;
-      seenNames[nm.toLowerCase()] = true;
-      seenRefs.push(p);
-      out.push({ id: "evm:" + nm.toLowerCase(), kind: "evm", name: nm, icon: "", provider: p });
-    }
-    return out;
-  }
-
-  function ensureWalletModal(){
-    var m = document.getElementById("holo-wallet-modal");
-    if (m) return m;
-    m = document.createElement("div");
-    m.id = "holo-wallet-modal";
-    m.className = "wm-backdrop";
-    m.setAttribute("role", "dialog");
-    m.setAttribute("aria-modal", "true");
-    m.setAttribute("aria-label", "Select Wallet");
-    m.innerHTML = '<div class="wm-box"><div class="wm-head"><span class="wm-title">Connect Wallet</span><button type="button" class="wm-x" id="wm-close-btn">X</button></div><div class="wm-list" id="wm-list"></div><div class="wm-foot"><span id="wm-foot-note">Wallet Standard + EIP-6963</span><button type="button" class="wm-x" id="wm-disc-btn" style="display:none">Disconnect</button></div></div>';
-    document.body.appendChild(m);
-    m.addEventListener("click", function(ev){ if (ev.target === m) closeWalletModal(); });
-    document.getElementById("wm-close-btn").addEventListener("click", closeWalletModal);
-    document.getElementById("wm-disc-btn").addEventListener("click", function(){
-      try { localStorage.removeItem("holosol_sol_wallet"); localStorage.removeItem("holosol_evm_wallet"); } catch (_) {}
-      activeConnectedWallet = null;
-      var pill = document.getElementById("wallet-switch-pill");
-      if (pill) { pill.classList.remove("on"); pill.textContent = ""; }
-      var btn = document.getElementById("wallet-unlock-btn");
-      if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
-      closeWalletModal();
-    });
-    document.addEventListener("keydown", function(ev){ if (ev.key === "Escape") closeWalletModal(); });
-    return m;
-  }
-
-  function closeWalletModal(){
-    var m = document.getElementById("holo-wallet-modal");
-    if (m) m.classList.remove("open");
-  }
-
-  function openWalletModal(wallets, onSelect, modalOpts){
-    var m = ensureWalletModal();
-    var titleEl = m.querySelector(".wm-title");
-    if (titleEl) titleEl.textContent = (modalOpts && modalOpts.title) ? modalOpts.title : "Connect Wallet";
-    var listEl = document.getElementById("wm-list");
-    var discBtn = document.getElementById("wm-disc-btn");
-    if (discBtn) discBtn.style.display = activeConnectedWallet ? "inline-block" : "none";
-    listEl.innerHTML = "";
-    var blinkUsd = (modalOpts && modalOpts.usd) ? Number(modalOpts.usd) : 0.01;
-    var blinkAsset = (modalOpts && modalOpts.asset) ? String(modalOpts.asset) : "sol";
-    var blinkAction = "https://holosol.xyz/api/actions/holosol-unlock?asset=" + encodeURIComponent(blinkAsset) + "&usd=" + encodeURIComponent(String(blinkUsd));
-    if (wallets.length > 0) {
-      for (var i = 0; i < wallets.length; i++) {
-        (function(w){
-          var b = document.createElement("button");
-          b.type = "button";
-          b.className = "wm-item";
-          b.setAttribute("data-wallet-name", w.name);
-          b.setAttribute("data-wallet-kind", w.kind);
-          var ico = w.icon ? '<img class="wm-ico" src="' + esc(w.icon) + '" alt=""/>' : '<span class="wm-ico">' + esc(w.name.slice(0, 2).toUpperCase()) + '</span>';
-          b.innerHTML = '<span class="wm-item-l">' + ico + '<span>' + esc(w.name) + '</span></span><span class="pill ' + (w.kind === "evm" ? "pill-cyan" : "") + '">' + (w.kind === "evm" ? "BASE USDC" : "SOLANA USDC") + '</span>';
-          b.addEventListener("click", function(){ closeWalletModal(); onSelect(w); });
-          listEl.appendChild(b);
-        })(wallets[i]);
-      }
-    } else {
-      var opts = [
-        { name: "Dialect Blink ($" + blinkUsd + " " + blinkAsset.toUpperCase() + ")", tag: "1-TAP", href: "https://dial.to/?action=solana-action:" + encodeURIComponent(blinkAction) },
-        { name: "Manual Transfer & Claim (/x402/claim)", tag: "ANY WALLET", href: "/x402/claim" },
-        { name: "Backpack Wallet", tag: "SOL+EVM", href: "https://backpack.app/" },
-        { name: "Solflare Wallet", tag: "SOLANA", href: "https://solflare.com/" },
-        { name: "Rabby Wallet", tag: "EVM", href: "https://rabby.io/" },
-        { name: "Coinbase Wallet", tag: "SOL+EVM", href: "https://www.coinbase.com/wallet" },
-        { name: "Phantom Wallet", tag: "SOL+EVM", href: "https://phantom.app/" }
-      ];
-      for (var k = 0; k < opts.length; k++) {
-        var a = document.createElement("a");
-        a.className = "wm-item";
-        a.href = opts[k].href;
-        if (opts[k].href.indexOf("http") === 0) { a.target = "_blank"; a.rel = "noopener"; }
-        a.innerHTML = '<span class="wm-item-l"><span class="wm-ico">' + esc(opts[k].name.slice(0, 2).toUpperCase()) + '</span><span>' + esc(opts[k].name) + '</span></span><span class="pill">' + esc(opts[k].tag) + '</span>';
-        listEl.appendChild(a);
-      }
-      sendPulseBeacon("ui_cta", "", 0);
-    }
-    m.classList.add("open");
-  }
-
-  async function executeUsdcKeyPurchase(w, usd){
-    var out = document.getElementById("key-minted-out");
-    var btn = document.getElementById("buy-usdc-key-btn");
-    var pill = document.getElementById("wallet-switch-pill");
-    var setMsg = function(txt, isErr){
-      if (!out) return;
-      out.className = "key-minted open" + (isErr ? " err" : "");
-      out.textContent = txt;
-    };
-    if (btn) btn.disabled = true;
-    try {
-      if (w.kind === "solana") {
-        try { localStorage.setItem("holosol_sol_wallet", w.name); } catch (_) {}
-        if (btn) btn.textContent = "Connecting " + w.name + "...";
-        setMsg("1/3 Connecting " + w.name + " (Solana USDC)...");
-        var pk = "";
-        var stdAcc = null;
-        if (w.isStandard && w.wallet) {
-          var cRes = await w.wallet.features["standard:connect"].connect();
-          stdAcc = (cRes && cRes.accounts && cRes.accounts[0]) || (w.wallet.accounts && w.wallet.accounts[0]);
-          if (!stdAcc || !stdAcc.address) throw new Error("No account returned by " + w.name);
-          pk = String(stdAcc.address);
-        } else {
-          var conn = await w.provider.connect();
-          pk = (conn && conn.publicKey ? conn.publicKey : w.provider.publicKey).toString();
-        }
-        activeConnectedWallet = { kind: "solana", name: w.name, address: pk };
-        if (pill) { pill.textContent = w.name + " · " + pk.slice(0, 4) + ".." + pk.slice(-4); pill.classList.add("on"); }
-        setMsg("2/3 Building $" + usd + " USDC transfer to " + TREASURY_SOL_ADDR.slice(0, 8) + "..");
-        var ar = await fetch("/api/actions/holosol-unlock?asset=usdc&usd=" + encodeURIComponent(String(usd)), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ account: pk })
-        });
-        var aj = await ar.json();
-        if (!ar.ok || !aj.transaction) throw new Error(aj.message || aj.error || "USDC tx build failed");
-        var bytes = b64ToU8(aj.transaction);
-        if (btn) btn.textContent = "Approve $" + usd + " USDC in " + w.name + "...";
-        setMsg("3/3 Approve single $" + usd + " USDC transfer in " + w.name + "...");
-        var sig = "";
-        if (w.isStandard && w.wallet) {
-          var sRes = await w.wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({ transaction: bytes, account: stdAcc, chain: "solana:mainnet" });
-          var first = Array.isArray(sRes) ? sRes[0] : sRes;
-          sig = first && first.signature ? (typeof first.signature === "string" ? first.signature : u8ToB58(first.signature)) : "";
-        } else {
-          var txObj = bytes;
-          try {
-            var w3 = await import("https://esm.sh/@solana/web3.js@1.98.0");
-            txObj = w3.VersionedTransaction.deserialize(bytes);
-          } catch (_) {}
-          var sent = await w.provider.signAndSendTransaction(txObj);
-          sig = typeof sent === "string" ? sent : (sent && sent.signature ? sent.signature : "");
-        }
-        if (!sig) throw new Error("No transaction signature returned");
-        if (btn) btn.textContent = "Minting API Key...";
-        var cj = await claimWithRetry("solana", sig, function(st){ setMsg(st); });
-        sendPulseBeacon("x402_paid", sig, 0);
-        renderMintedKey(cj, "solana", sig, w.name);
-        pushTape("external", "paid", "KEY $" + usd + " USDC", pk.slice(0, 4) + ".." + pk.slice(-4) + " minted /s/<tok>");
-      } else if (w.kind === "evm") {
-        try { localStorage.setItem("holosol_evm_wallet", w.id); } catch (_) {}
-        if (btn) btn.textContent = "Connecting " + w.name + "...";
-        setMsg("1/3 Connecting " + w.name + " (Base USDC)...");
-        var accs = await w.provider.request({ method: "eth_requestAccounts" });
-        var from = accs && accs[0];
-        if (!from) throw new Error("No EVM account returned by " + w.name);
-        activeConnectedWallet = { kind: "evm", name: w.name, address: from };
-        if (pill) { pill.textContent = w.name + " · " + from.slice(0, 6) + ".." + from.slice(-4); pill.classList.add("on"); }
-        try {
-          await w.provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] });
-        } catch (swErr) {
-          if (swErr && swErr.code === 4902) {
-            await w.provider.request({
-              method: "wallet_addEthereumChain",
-              params: [{
-                chainId: "0x2105",
-                chainName: "Base",
-                nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-                rpcUrls: ["https://mainnet.base.org"],
-                blockExplorerUrls: ["https://basescan.org"]
-              }]
-            });
-          }
-        }
-        if (btn) btn.textContent = "Approve $" + usd + " Base USDC...";
-        setMsg("2/3 Approve single $" + usd + " Base USDC transfer to " + TREASURY_EVM_ADDR.slice(0, 8) + ".. in " + w.name + "...");
-        var dataHex = encodeErc20Transfer(TREASURY_EVM_ADDR, Math.round(usd * 1000000));
-        var hash = await w.provider.request({
-          method: "eth_sendTransaction",
-          params: [{ from: from, to: BASE_USDC_CONTRACT, value: "0x0", data: dataHex }]
-        });
-        if (!hash) throw new Error("No Base transaction hash returned");
-        if (btn) btn.textContent = "Minting API Key...";
-        var cj2 = await claimWithRetry("base", hash, function(st){ setMsg(st); });
-        sendPulseBeacon("x402_paid", hash, 0);
-        renderMintedKey(cj2, "base", hash, w.name);
-        pushTape("external", "paid", "KEY $" + usd + " BASE USDC", from.slice(0, 6) + ".." + from.slice(-4) + " minted /s/<tok>");
-      }
-    } catch (err) {
-      setMsg(w.name + " USDC key flow: " + String(err && err.message ? err.message : err), true);
-    } finally {
-      if (btn) btn.disabled = false;
-      renderSelectedPack();
-    }
-  }
-
-  function runBuyUsdcKey(forceModal){
-    var b = document.getElementById("buy-usdc-key-btn");
-    if (b) { b.classList.add("btn-dopamine"); setTimeout(function(){ b.classList.remove("btn-dopamine"); }, 340); }
-    var all = discoverSolanaWallets().concat(discoverEvmWallets());
-    var usd = Number(selectedPackUsd || 29);
-    if (!forceModal && all.length === 1) {
-      executeUsdcKeyPurchase(all[0], usd);
-      return;
-    }
-    openWalletModal(all, function(w){ executeUsdcKeyPurchase(w, usd); }, {
-      title: "Pay $" + usd + " USDC (Solana or Base)",
-      usd: usd,
-      asset: "usdc"
-    });
-  }
-
-  async function executeWalletUnlock(w){
-    var box = document.getElementById("hero-instant-out");
-    var btn = document.getElementById("wallet-unlock-btn");
-    var pill = document.getElementById("wallet-switch-pill");
-    if (box) box.classList.add("open");
-    if (w.kind === "solana") {
-      try { localStorage.setItem("holosol_sol_wallet", w.name); } catch (_) {}
-      if (btn) btn.textContent = "Connecting " + w.name + "...";
-      try {
-        var pk = "";
-        var stdAcc = null;
-        if (w.isStandard && w.wallet) {
-          var cRes = await w.wallet.features["standard:connect"].connect();
-          stdAcc = (cRes && cRes.accounts && cRes.accounts[0]) || (w.wallet.accounts && w.wallet.accounts[0]);
-          if (!stdAcc || !stdAcc.address) throw new Error("No account returned by " + w.name);
-          pk = String(stdAcc.address);
-        } else {
-          var conn = await w.provider.connect();
-          pk = (conn && conn.publicKey ? conn.publicKey : w.provider.publicKey).toString();
-        }
-        activeConnectedWallet = { kind: "solana", name: w.name, address: pk };
-        if (pill) { pill.textContent = w.name + " · " + pk.slice(0, 4) + ".." + pk.slice(-4); pill.classList.add("on"); }
-        if (box) box.textContent = w.name.toUpperCase() + " (" + pk.slice(0, 4) + ".." + pk.slice(-4) + ") · Building pre-simulated $0.01 SOL tx...";
-        var ar = await fetch("/api/actions/holosol-unlock?asset=sol&usd=0.01", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ account: pk })
-        });
-        var aj = await ar.json();
-        if (!ar.ok || !aj.transaction) throw new Error(aj.message || aj.error || "Tx build failed");
-        var bytes = b64ToU8(aj.transaction);
-        if (btn) btn.textContent = "Approve in " + w.name + "...";
-        var sig = "";
-        if (w.isStandard && w.wallet) {
-          var sRes = await w.wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({ transaction: bytes, account: stdAcc, chain: "solana:mainnet" });
-          var first = Array.isArray(sRes) ? sRes[0] : sRes;
-          sig = first && first.signature ? (typeof first.signature === "string" ? first.signature : u8ToB58(first.signature)) : "";
-        } else {
-          var txObj = bytes;
-          try {
-            var w3 = await import("https://esm.sh/@solana/web3.js@1.98.0");
-            txObj = w3.VersionedTransaction.deserialize(bytes);
-          } catch (_) {}
-          var sent = await w.provider.signAndSendTransaction(txObj);
-          sig = typeof sent === "string" ? sent : (sent && sent.signature ? sent.signature : "");
-        }
-        if (box) box.textContent = "CONFIRMED " + sig + " · Minting universal 14-chain /s/<token>...";
-        var cr = await fetch("/x402/claim", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chain: "solana", txSig: sig })
-        });
-        var cj = await cr.json();
-        sendPulseBeacon("x402_paid", sig, 0);
-        if (box) {
-          box.innerHTML = "UNLOCKED LIVE (" + esc(w.name) + ") · " + pk.slice(0, 4) + ".." + pk.slice(-4) + " · <a href=\\"https://solscan.io/tx/" + encodeURIComponent(sig) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Solscan Tx -&gt;</a> · RPC: " + esc(cj.rpcUrl || "https://holosol.xyz/s/<token>") + " · " + String(cj.creditsRemaining || 200) + " cr";
-        }
-        if (btn) btn.textContent = "Unlocked " + pk.slice(0, 4) + ".." + pk.slice(-4);
-        pushTape("external", "paid", "WALLET 200", pk.slice(0, 4) + ".." + pk.slice(-4) + " unlocked 14-chain RPC");
-        return;
-      } catch (e) {
-        if (box) box.textContent = w.name + " unlock error: " + String(e && e.message ? e.message : e);
-        if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
-        return;
-      }
-    }
-    if (w.kind === "evm") {
-      try { localStorage.setItem("holosol_evm_wallet", w.id); } catch (_) {}
-      if (btn) btn.textContent = "Connecting " + w.name + "...";
-      try {
-        var accs = await w.provider.request({ method: "eth_requestAccounts" });
-        var from = accs[0];
-        activeConnectedWallet = { kind: "evm", name: w.name, address: from };
-        if (pill) { pill.textContent = w.name + " · " + from.slice(0, 6) + ".." + from.slice(-4); pill.classList.add("on"); }
-        try { await w.provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] }); } catch (_) {}
-        if (btn) btn.textContent = "Approve Base ETH (" + w.name + ")...";
-        var hash = await w.provider.request({ method: "eth_sendTransaction", params: [{ from: from, to: "${payToEvm}", value: "0x6280d617a00" }] });
-        sendPulseBeacon("x402_paid", hash, 0);
-        var cr2 = await fetch("/x402/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chain: "base", txHash: hash }) });
-        var cj2 = await cr2.json();
-        if (box) box.innerHTML = "UNLOCKED LIVE (" + esc(w.name) + " · BASE) · <a href=\\"https://basescan.org/tx/" + encodeURIComponent(hash) + "\\" target=\\"_blank\\" rel=\\"noopener\\" style=\\"color:#52ffa8\\">Basescan Tx -&gt;</a> · RPC: " + esc(cj2.rpcUrl || "/s/<token>");
-        if (btn) btn.textContent = "Unlocked " + from.slice(0, 6) + ".." + from.slice(-4);
-        return;
-      } catch (e2) {
-        if (box) box.textContent = w.name + " EVM unlock error: " + String(e2 && e2.message ? e2.message : e2);
-        if (btn) btn.textContent = "Unlock $0.01 (Wallet) ->";
-        return;
-      }
-    }
-  }
-
-  function runWalletUnlock(forceModal){
-    var wBtn = document.getElementById("wallet-unlock-btn");
-    if (wBtn) { wBtn.classList.add("btn-dopamine"); setTimeout(function(){ wBtn.classList.remove("btn-dopamine"); }, 360); }
-    var all = discoverSolanaWallets().concat(discoverEvmWallets());
-    if (forceModal === true) {
-      openWalletModal(all, executeWalletUnlock);
-      return;
-    }
-    var savedSol = "", savedEvm = "";
-    try { savedSol = localStorage.getItem("holosol_sol_wallet") || ""; savedEvm = localStorage.getItem("holosol_evm_wallet") || ""; } catch (_) {}
-    if (savedSol) {
-      for (var i = 0; i < all.length; i++) {
-        if (all[i].kind === "solana" && all[i].name.toLowerCase() === savedSol.toLowerCase()) { executeWalletUnlock(all[i]); return; }
-      }
-    }
-    if (savedEvm) {
-      for (var j = 0; j < all.length; j++) {
-        if (all[j].kind === "evm" && all[j].id === savedEvm) { executeWalletUnlock(all[j]); return; }
-      }
-    }
-    if (all.length === 1) {
-      executeWalletUnlock(all[0]);
-      return;
-    }
-    openWalletModal(all, executeWalletUnlock);
-  }
-
-  var walletBtn = document.getElementById("wallet-unlock-btn");
-  if (walletBtn) walletBtn.addEventListener("click", function(){ runWalletUnlock(false); });
-  var buyKeyBtn = document.getElementById("buy-usdc-key-btn");
-  if (buyKeyBtn) buyKeyBtn.addEventListener("click", function(){ runBuyUsdcKey(false); });
-  var walletSwitchPill = document.getElementById("wallet-switch-pill");
-  if (walletSwitchPill) walletSwitchPill.addEventListener("click", function(){ runWalletUnlock(true); });
 
   var shareFlexBtn = document.getElementById("share-flex-btn");
   if (shareFlexBtn) {
@@ -3910,112 +3325,12 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'syncing') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : 'syncing') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span>' + evmT + flt + dsk + '<span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
         }).join("");
       }
-      if (p && Number(p.liveUsdPerCredit) > 0) {
-        for (var pi = 0; pi < PREPAID_PACKS.length; pi++) {
-          var crNew = Math.max(1, Math.floor(PREPAID_PACKS[pi].usd / Number(p.liveUsdPerCredit)));
-          PREPAID_PACKS[pi].credits = crNew;
-          PREPAID_PACKS[pi].standardReads = Math.floor(crNew / 2);
-          PREPAID_PACKS[pi].streamGb = Number((crNew / 16000).toFixed(2));
-        }
-        renderSelectedPack();
-      }
     } catch (e) {
     } finally {
       activeAc = null;
       if (!stopped) pollTimer = setTimeout(pollLoop, 15000);
     }
   }
-
-  async function runStripeCheckout(){
-    var pk = getSelectedPack() || { id: "pro", usd: 29 };
-    var btn = document.getElementById("buy-stripe-key-btn");
-    var out = document.getElementById("key-minted-out");
-    if (btn) { btn.disabled = true; btn.textContent = "Opening Stripe Checkout ($" + pk.usd + ")..."; }
-    if (out) { out.className = "key-minted open"; out.textContent = "Creating live Stripe Checkout session ($" + pk.usd + ")..."; }
-    try {
-      var r = await fetch("/api/stripe/checkout", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ packId: pk.id, usd: pk.usd })
-      });
-      var j = await r.json();
-      if (!r.ok || !j.url) throw new Error(j.error || "Stripe checkout failed");
-      window.location.href = j.url;
-    } catch (e) {
-      if (out) { out.className = "key-minted open err"; out.textContent = "Stripe checkout error: " + String(e && e.message ? e.message : e); }
-      if (btn) { btn.disabled = false; renderSelectedPack(); }
-    }
-  }
-  var stripeBtnEl = document.getElementById("buy-stripe-key-btn");
-  if (stripeBtnEl) stripeBtnEl.addEventListener("click", runStripeCheckout);
-  var trialBtnEl = document.getElementById("claim-trial-key-btn");
-  if (trialBtnEl) {
-    trialBtnEl.addEventListener("click", async function(){
-      var out = document.getElementById("key-minted-out");
-      trialBtnEl.disabled = true;
-      var origLabel = trialBtnEl.textContent;
-      trialBtnEl.textContent = "Minting 50 free calls...";
-      if (out) { out.className = "key-minted open"; out.textContent = "Issuing 24h free starter key (100 cr = 50 RPC or aichat calls)..."; }
-      try {
-        var r = await fetch("/api/trial-key", { method: "POST" });
-        var j = await r.json();
-        if (!r.ok || !j.ok || !j.sessionUrl) throw new Error(j.error || "Trial key unavailable");
-        if (out) {
-          out.className = "key-minted open";
-          out.innerHTML =
-            "<div><b>50 FREE CALLS READY (" + Number(j.creditsRemaining || 0) + " cr · 24h TTL)</b></div>" +
-            "<div class=\\"mint-url\\"><code>" + j.sessionUrl + "</code></div>" +
-            "<div class=\\"mint-url\\"><code>curl -s -X POST " + j.sessionUrl + " -H 'Content-Type: application/json' -d '{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"getSlot\\",\\"params\\":[]}'</code></div>";
-        }
-      } catch (e) {
-        if (out) { out.className = "key-minted open err"; out.textContent = "Free trial key: " + String(e && e.message ? e.message : e); }
-      } finally {
-        trialBtnEl.disabled = false;
-        trialBtnEl.textContent = origLabel;
-      }
-    });
-  }
-  var keyFormEl = document.getElementById("holosol-key-form");
-  if (keyFormEl) keyFormEl.addEventListener("submit", function(ev){ ev.preventDefault(); runStripeCheckout(); });
-
-  try {
-    var qsSid = new URLSearchParams(window.location.search).get("session_id");
-    if (qsSid && /^cs_(live|test)_[A-Za-z0-9_]{8,140}$/.test(qsSid)) {
-      var outEl = document.getElementById("key-minted-out");
-      if (outEl) { outEl.className = "key-minted open"; outEl.textContent = "Verifying Stripe payment and minting universal 14-chain /s/<key>..."; }
-      fetch("/api/stripe/claim?session_id=" + encodeURIComponent(qsSid))
-        .then(function(r){ return r.json().then(function(j){ return { ok: r.ok, j: j }; }); })
-        .then(function(res){
-          if (res.ok && res.j && res.j.ok) {
-            renderMintedKey(res.j, "stripe", qsSid, "Stripe");
-          } else if (outEl) {
-            outEl.className = "key-minted open err";
-            outEl.textContent = "Stripe claim: " + String((res.j && res.j.error) || "Payment pending");
-          }
-        })
-        .catch(function(err){
-          if (outEl) { outEl.className = "key-minted open err"; outEl.textContent = "Stripe claim error: " + String(err); }
-        });
-    }
-  } catch (_) {}
-
-  try {
-    var mc = document.modelContext || navigator.modelContext;
-    if (mc && typeof mc.registerTool === "function") {
-      mc.registerTool({
-        name: "holosol_get_pricing",
-        description: "Fetch live Holosol 14-chain SuperRPC pricing and $1/$9/$29/$99 prepaid key packs.",
-        inputSchema: { type: "object", properties: {} },
-        execute: async function(){ var r = await fetch("/pricing", { headers: { accept: "application/json" } }); return r.json(); }
-      });
-      mc.registerTool({
-        name: "holosol_create_stripe_checkout",
-        description: "Create a live Stripe Checkout URL for a prepaid Holosol API key pack (try/$1, starter/$9, pro/$29, scale/$99).",
-        inputSchema: { type: "object", properties: { packId: { type: "string", enum: ["try", "starter", "pro", "scale"] } } },
-        execute: async function(args){ var r = await fetch("/api/stripe/checkout", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ packId: (args && args.packId) || "pro" }) }); return r.json(); }
-      });
-    }
-  } catch (_) {}
 
   window.addEventListener("pagehide", function(){
     stopped = true;
@@ -4134,6 +3449,34 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
 
 const BLINKS_UPSTREAM_ORIGIN = "https://holosol-blinks.jarettrsdunn.workers.dev";
 
+async function serveMcp(request: Request, env: Env, activeBurn: number) {
+  const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+  return handleMcpPost(
+    request,
+    env,
+    runtime,
+    pricing,
+    () => computeFleetStats(env),
+    activeBurn,
+    {
+      getArenaSnapshot: async (forceFresh?: boolean) => {
+        const { snap } = await getLiveArenaSnapshot(env, Boolean(forceFresh) && isArenaFleetAuthorized(request, env));
+        return snap as unknown as Record<string, unknown>;
+      },
+      computeAllocation: async (input) => {
+        const { snap } = await getLiveArenaSnapshot(env, false);
+        return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
+      },
+      computeBridgeQuote: async (input) => {
+        const r = await computeCrossChainBridgeQuote(input, fetch, { relayApiKey: env.RELAY_API_KEY });
+        return r.ok
+          ? { ok: true, quote: r.quote as unknown as Record<string, unknown> }
+          : r;
+      },
+    }
+  );
+}
+
 async function routeRequest(
   request: Request,
   env: Env,
@@ -4142,6 +3485,10 @@ async function routeRequest(
   const url = new URL(request.url);
   const activeBurn = getActiveBurnUsdPerHr(env);
   const waitUntilFn = ctx && typeof ctx.waitUntil === "function" ? ctx.waitUntil.bind(ctx) : undefined;
+
+  if (request.headers.has("x-holosol-preview") && (request.method !== "POST" || url.pathname !== "/rpc")) {
+    return Response.json({ error: "Free previews use POST /rpc with getSlot." }, { status: 400 });
+  }
 
   // #872 Transparent Solana Actions & Blinks v2.2 reverse proxy (GET/POST/HEAD/OPTIONS verbatim)
   if (
@@ -4380,7 +3727,6 @@ async function routeRequest(
       );
     }
     if (rawSegs.length === 2 && rawSegs[1] === "mcp") {
-      const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
       const mcpHeaders = new Headers(request.headers);
       mcpHeaders.set("x-holosol-session", token);
       const mcpReq = new Request(`${url.origin}/mcp`, {
@@ -4388,25 +3734,7 @@ async function routeRequest(
         headers: mcpHeaders,
         body: request.body,
       });
-      return handleMcpPost(
-        mcpReq,
-        env,
-        runtime,
-        pricing,
-        () => computeFleetStats(env, true),
-        {
-          getArena: async () => (await getLiveArenaSnapshot(env, false)).snap,
-          computeAllocation: async (input) => {
-            const { snap } = await getLiveArenaSnapshot(env, false);
-            return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
-          },
-          computeBridgeQuote: async (input) => {
-            const r = await computeCrossChainBridgeQuote(input, fetch, { relayApiKey: env.RELAY_API_KEY });
-            return r.ok ? { ok: true, quote: r.quote as unknown as Record<string, unknown> } : r;
-          },
-          waitUntil: waitUntilFn,
-        }
-      );
+      return serveMcp(mcpReq, env, activeBurn);
     }
     if (rawSegs.length === 1) {
       const beforeSettled = runtime.metrics.x402Settlements;
@@ -4906,31 +4234,7 @@ async function routeRequest(
   }
 
   if (request.method === "POST" && url.pathname === "/mcp") {
-    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
-    return handleMcpPost(
-      request,
-      env,
-      runtime,
-      pricing,
-      () => computeFleetStats(env),
-      activeBurn,
-      {
-        getArenaSnapshot: async (forceFresh?: boolean) => {
-          const { snap } = await getLiveArenaSnapshot(env, Boolean(forceFresh));
-          return snap as unknown as Record<string, unknown>;
-        },
-        computeAllocation: async (input) => {
-          const { snap } = await getLiveArenaSnapshot(env, false);
-          return computeArenaAllocation(snap, input) as unknown as Record<string, unknown>;
-        },
-        computeBridgeQuote: async (input) => {
-          const r = await computeCrossChainBridgeQuote(input, fetch, { relayApiKey: env.RELAY_API_KEY });
-          return r.ok
-            ? { ok: true, quote: r.quote as unknown as Record<string, unknown> }
-            : r;
-        },
-      }
-    );
+    return serveMcp(request, env, activeBurn);
   }
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/mcp") {
@@ -4970,8 +4274,7 @@ async function routeRequest(
     return resp;
   }
   if (url.pathname === "/api/mpp/pack" && (request.method === "GET" || request.method === "POST")) {
-    const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
-    const resp = await handleMppPackRequest(request, env, runtime, pricing);
+    const resp = await handleMppPackRequest(request, env, runtime);
     if (resp.status === 200) schedulePersist(true);
     return resp;
   }
@@ -5401,14 +4704,7 @@ async function routeRequest(
         }
       );
     }
-    const stats = await computeFleetStats(env);
-    return new Response(renderHtml(env, stats, { focusKeys: true }), {
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "vary": "Accept",
-        "cache-control": "no-store",
-      },
-    });
+    return renderStart(env, getCurrentPricingSnapshot(runtime, activeBurn), true, request);
   }
 
   if (url.pathname === "/proxy.mjs" || url.pathname === "/proxy.js") {
@@ -5679,8 +4975,11 @@ async function routeRequest(
         }
       );
     }
+    if (!["live", "arena", "dev", "agent"].includes(url.searchParams.get("lens") ?? "")) {
+      return renderStart(env, getCurrentPricingSnapshot(runtime, activeBurn), false, request);
+    }
     const stats = await computeFleetStats(env);
-    return new Response(renderHtml(env, stats), {
+    return new Response(renderDashboard(env, stats), {
       headers: {
         "content-type": "text/html; charset=utf-8",
         "vary": "Accept",

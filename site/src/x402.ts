@@ -926,7 +926,7 @@ export interface FunnelSnapshot {
   x402SharePct: number;
   scraperSharePct: number;
   stacc: FunnelStageSummary;
-  trial: TrialFunnelMetrics;
+  trial: CumulativeRailFunnelCounters["trial"];
   mpp: CumulativeRailFunnelCounters["mpp"];
   stripeCheckout: CumulativeRailFunnelCounters["stripeCheckout"];
   mcp: CumulativeRailFunnelCounters["mcp"];
@@ -1655,6 +1655,7 @@ export function buildFunnelSnapshot(
     scraperSharePct,
     stacc: staccRes.summary,
     trial: {
+      ...runtime.railFunnel.trial,
       trialKeysIssued: Math.max(runtime.trialMetrics.trialKeysIssued, runtime.railFunnel.trial.trialKeysIssued),
       trialCallsServed: Math.max(runtime.trialMetrics.trialCallsServed, runtime.railFunnel.trial.trialCallsServed),
       trialConvertedToPaid: Math.max(runtime.trialMetrics.trialConvertedToPaid, runtime.railFunnel.trial.trialConvertedToPaid),
@@ -2311,6 +2312,7 @@ export interface ClaimSessionInput {
 
 export interface ClaimSessionResult {
   ok: true;
+  txId: string;
   txSig: string;
   txHash: string;
   chain: string;
@@ -2384,9 +2386,30 @@ const CLAIM_CHAIN_ALIASES: Record<string, string> = {
   "eip155:4663": "robinhood",
 };
 
+const EXTRA_CLAIM_CHAIN_ALIASES: Record<string, string> = {
+  "solana-mainnet": "solana",
+  "solana-mainnet-beta": "solana",
+  "mainnet-beta": "solana",
+  "sol-mainnet": "solana",
+  "eth-mainnet": "ethereum",
+  "ethereum-mainnet": "ethereum",
+  "base-mainnet": "base",
+  "arb-one": "arbitrum",
+  "arbitrum-one": "arbitrum",
+  "op-mainnet": "optimism",
+  "optimism-mainnet": "optimism",
+  "polygon-pos": "polygon",
+  "polygon-mainnet": "polygon",
+  "robinhood-chain": "robinhood",
+  "rh": "robinhood",
+  "4663": "robinhood",
+  "99901": "elysium",
+};
+
 export function normalizeClaimChain(raw: string | number | undefined): string | null {
   const clean = String(raw ?? "solana").trim().toLowerCase();
   if (clean === "solana" || clean.startsWith("solana:")) return "solana";
+  if (Object.prototype.hasOwnProperty.call(EXTRA_CLAIM_CHAIN_ALIASES, clean)) return EXTRA_CLAIM_CHAIN_ALIASES[clean];
   if (Object.prototype.hasOwnProperty.call(CLAIM_CHAIN_ALIASES, clean)) return CLAIM_CHAIN_ALIASES[clean];
   if (Object.prototype.hasOwnProperty.call(EVM_CLAIM_CHAINS, clean)) return clean;
   return null;
@@ -2394,25 +2417,31 @@ export function normalizeClaimChain(raw: string | number | undefined): string | 
 
 function extractTxAndChainFromInput(rawTx: string | undefined): { txId?: string; inferredChain?: string } {
   if (!rawTx || typeof rawTx !== "string") return {};
-  const trimmed = rawTx.trim();
+  const trimmed = rawTx.trim().replace(/^[<"'`]+|[>"'`]+$/g, "").trim();
   if (!trimmed) return {};
-  // Support pasting full explorer URLs (solscan.io/tx/..., basescan.org/tx/..., etherscan.io/tx/..., etc.)
-  const urlMatch = trimmed.match(/^https?:\/\/([^/]+)\/tx\/([^/?#]+)/i);
+  // Support pasting full explorer URLs across all 14 chains
+  const urlMatch = trimmed.match(/^https?:\/\/([^/]+)\/(?:.*\/)?tx\/([^/?#]+)/i);
   if (urlMatch) {
     const host = urlMatch[1].toLowerCase();
     const id = urlMatch[2].trim();
     let inferredChain: string | undefined;
-    if (host.includes("solscan") || host.includes("solana.fm") || host.includes("explorer.solana") || host.includes("orb.helius")) inferredChain = "solana";
-    else if (host.includes("basescan")) inferredChain = "base";
-    else if (host.includes("arbiscan")) inferredChain = "arbitrum";
-    else if (host.includes("optimistic.etherscan")) inferredChain = "optimism";
+    if (host.includes("solscan") || host.includes("solana.fm") || host.includes("explorer.solana") || host.includes("orb.helius") || host.includes("solanabeach")) inferredChain = "solana";
+    else if (host.includes("robinhood")) inferredChain = "robinhood";
+    else if (host.includes("basescan") || host.includes("base.blockscout")) inferredChain = "base";
+    else if (host.includes("arbiscan") || host.includes("arbitrum.blockscout")) inferredChain = "arbitrum";
+    else if (host.includes("optimistic.etherscan") || host.includes("optimism.blockscout")) inferredChain = "optimism";
     else if (host.includes("polygonscan")) inferredChain = "polygon";
     else if (host.includes("snowtrace") || host.includes("snowscan")) inferredChain = "avalanche";
     else if (host.includes("bscscan")) inferredChain = "bnb";
+    else if (host.includes("monad")) inferredChain = "monad";
+    else if (host.includes("seitrace") || host.includes("seiscan")) inferredChain = "sei";
+    else if (host.includes("oklink") || host.includes("xlayer")) inferredChain = "xlayer";
+    else if (host.includes("hyperevm") || host.includes("purrsec")) inferredChain = "hyperevm";
+    else if (host.includes("montramarkets") || host.includes("elysium")) inferredChain = "elysium";
     else if (host.includes("etherscan")) inferredChain = "ethereum";
-    return { txId: id, inferredChain };
+    const normalizedId = /^[0-9a-fA-F]{64}$/.test(id) ? `0x${id}` : id;
+    return { txId: normalizedId, inferredChain };
   }
-  // Auto-prefix bare 64-hex EVM hash missing 0x
   if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
     return { txId: `0x${trimmed}` };
   }
@@ -3087,6 +3116,7 @@ export async function claimSession(
 
     return {
       ok: true,
+      txId: canonicalTxId,
       txSig: canonicalTxId,
       txHash: canonicalTxId,
       chain: canonicalChain,
@@ -3124,44 +3154,26 @@ export async function handleClaimPost(
     "access-control-allow-origin": "*",
     "cache-control": "no-store",
   };
-  let body: Record<string, unknown>;
-  try {
-    const parsed = await request.json();
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return new Response(JSON.stringify({ ok: false, error: "JSON object body required" }), {
-        status: 400,
-        headers: cors,
-      });
+  const reqUrl = new URL(request.url);
+  let body: Record<string, unknown> = {};
+  if (request.body !== null || !(reqUrl.searchParams.has("txSig") || reqUrl.searchParams.has("txHash"))) {
+    try {
+      const parsed = await request.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return new Response(JSON.stringify({ ok: false, error: "JSON object body required" }), { status: 400, headers: cors });
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return new Response(JSON.stringify({ ok: false, error: "invalid JSON body" }), { status: 400, headers: cors });
     }
-    body = parsed as Record<string, unknown>;
-  } catch {
-    return new Response(JSON.stringify({ ok: false, error: "invalid JSON body" }), {
-      status: 400,
-      headers: cors,
-    });
   }
 
-  const rawChainField = body.chain ?? body.network ?? body.chainId;
-  const rawTxField =
-    typeof body.txHash === "string"
-      ? body.txHash
-      : typeof body.txSig === "string"
-        ? body.txSig
-        : typeof body.signature === "string"
-          ? body.signature
-          : typeof body.tx === "string"
-            ? body.tx
-            : typeof body.hash === "string"
-              ? body.hash
-              : typeof body.tx_hash === "string"
-                ? body.tx_hash
-                : typeof body.tx_sig === "string"
-                  ? body.tx_sig
-                  : typeof body.txid === "string"
-                    ? body.txid
-                    : typeof body.transaction === "string"
-                      ? body.transaction
-                      : undefined;
+  const rawChainField = body.chain ?? body.network ?? body.chainId ?? reqUrl.searchParams.get("chain") ?? undefined;
+  const rawTxField = [
+    body.txSignature, body.tx_signature, body.sig, body.txId, body.txHash, body.txSig, body.signature,
+    body.tx, body.hash, body.tx_hash, body.tx_sig, body.txid, body.transaction,
+    reqUrl.searchParams.get("txSig"), reqUrl.searchParams.get("txHash"),
+  ].find((value): value is string => typeof value === "string");
   const extracted = extractTxAndChainFromInput(rawTxField);
   const explicitChain = rawChainField !== undefined && rawChainField !== null && String(rawChainField).trim() !== ""
     ? String(rawChainField)
@@ -3179,9 +3191,10 @@ export async function handleClaimPost(
   const resolvedChain = explicitChain ?? extracted.inferredChain ?? "solana";
 
   const origin = new URL(request.url).origin;
+  const isHexTx = Boolean(extracted.txId && /^0x[0-9a-fA-F]{64}$/.test(extracted.txId));
   const res = await claimSession(env, runtime, activeBurnUsdPerHr, {
     chain: resolvedChain,
-    txHash: extracted.txId && /^0x[0-9a-fA-F]{64}$/.test(extracted.txId) ? extracted.txId : typeof body.txHash === "string" ? body.txHash : undefined,
+    txHash: isHexTx ? extracted.txId : undefined,
     txSig: extracted.txId,
     topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
     origin,
@@ -5906,6 +5919,19 @@ function isRpcBodyTransientFailure(bodyTxt: string): boolean {
   }
 }
 
+// An HTTP 200 can contain a JSON-RPC error. Count a successful request once,
+// including a batch that returned at least one usable result.
+function trialRpcSucceeded(body: string, preview: boolean): boolean {
+  try {
+    const rpc = JSON.parse(body);
+    if (preview) return !rpc?.error && Number.isSafeInteger(rpc?.result) && rpc.result > 0;
+    const results = Array.isArray(rpc) ? rpc : [rpc];
+    return results.some((r) => r && typeof r === "object" && !r.error && "result" in r);
+  } catch {
+    return false;
+  }
+}
+
 export async function handleRpcPost(
   request: Request,
   env: GatewayEnv,
@@ -6035,6 +6061,23 @@ export async function handleRpcPost(
 
   const nowMs = Date.now();
   const firstId = reqs[0].id ?? null;
+  // The homepage demo must never spend paid credit or present a payment.
+  // Reject mixed credentials and alternate routes before the free-probe shortcuts.
+  const preview = request.headers.has("x-holosol-preview");
+  if (preview && (
+    request.headers.get("x-holosol-preview") !== "1" || request.method !== "POST" ||
+    url.pathname !== "/rpc" || isEvmRoute || upstreamOverride?.sessionTokenOverride ||
+    !request.headers.get("x-holosol-session") || extractApiKey(request, url) ||
+    request.headers.has("authorization") || request.headers.has(HEADER_PAYMENT_SIGNATURE) ||
+    request.headers.has("x-payment") || request.headers.has(HEADER_TRIAL_OPT_IN) ||
+    isBatch || reqs[0].jsonrpc !== "2.0" || reqs[0].method !== "getSlot" ||
+    (reqs[0].params !== undefined && (!Array.isArray(reqs[0].params) || reqs[0].params.length !== 0))
+  )) {
+    return Response.json(
+      { jsonrpc: "2.0", id: firstId, error: { code: -32600, message: "Preview requires one getSlot call and a free trial key." } },
+      { status: 400, headers: { "cache-control": "no-store" } }
+    );
+  }
 
   // Free healthcheck / Chainlist / x402scan probes (getHealth, getVersion, eth_chainId).
   // Skip on plain-URL /s/:token routes so unknown/expired session tokens are NEVER masked as 200 ok.
@@ -6164,6 +6207,23 @@ export async function handleRpcPost(
     }
   }
 
+  const usingTrialKey = isFreeTrialSession(activeSession);
+  if (preview && !usingTrialKey) {
+    return Response.json(
+      { jsonrpc: "2.0", id: firstId, error: { code: -32001, message: "Preview requires an active free trial key." } },
+      { status: 403, headers: { "cache-control": "no-store" } }
+    );
+  }
+  // Only authenticated free-key previews reach this point. Keep the aggregate
+  // counter write off the response path when the Worker supplies waitUntil.
+  const recordPreview = (succeeded: boolean) => {
+    const update = recordRailFunnelDelta(
+      env, runtime, succeeded ? { "trial.webPreviewSuccess": 1 } : { "trial.webPreviewError": 1 }, request
+    );
+    if (upstreamOverride?.waitUntil) upstreamOverride.waitUntil(update);
+    else return update;
+  };
+
   let classification = classifyCaller(request, env, callerId);
   if (classification.bucket === "stacc") {
     runtime.metrics.stacc.reqs += 1;
@@ -6186,6 +6246,7 @@ export async function handleRpcPost(
     request.headers.get("x-payment");
   const hasExternalPaymentAttempt =
     !authorizedByInternalKey &&
+    !usingTrialKey &&
     Boolean(sigHdr || sessionHeaderToken || plainUrlToken || activeSession);
   const extSubBucket = selectExternalFunnelSubBucket(
     runtime,
@@ -6234,15 +6295,23 @@ export async function handleRpcPost(
   }
 
   if (activeSession && activeSession.credits < quote.totalCredits) {
-    const fState = runtime.funnel[classification.bucket];
-    fState.verifyFailed += 1;
-    recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "insufficient_amount", {
-      method: methodsSummary,
-      path: safePath,
-      status: 402,
-      ua: reqUa,
-      nowMs,
-    });
+    if (preview) {
+      await recordPreview(false);
+      return Response.json(
+        { jsonrpc: "2.0", id: firstId, error: { code: -32002, message: "Not enough free credits for the preview." } },
+        { status: 409, headers: { "cache-control": "no-store", "x-holosol-trial-credits-remaining": String(activeSession.credits) } }
+      );
+    }
+    if (!usingTrialKey) {
+      runtime.funnel[classification.bucket].verifyFailed += 1;
+      recordFunnelDropoff(runtime, classification.bucket, "verify_failed", "insufficient_amount", {
+        method: methodsSummary,
+        path: safePath,
+        status: 402,
+        ua: reqUa,
+        nowMs,
+      });
+    }
     return build402Response(
       env,
       runtime,
@@ -6252,7 +6321,9 @@ export async function handleRpcPost(
       resourceUrl,
       methodsSummary,
       activeSession.credits,
-      `Session credits exhausted (${activeSession.credits} < ${quote.totalCredits}). Top up at https://holosol.xyz/x402/claim or pay per-call via x402 v2`,
+      usingTrialKey
+        ? "Free trial credits exhausted. Upgrade at https://holosol.xyz/pricing or pay per call via x402."
+        : `Session credits exhausted (${activeSession.credits} < ${quote.totalCredits}). Top up at https://holosol.xyz/x402/claim or pay per-call via x402 v2`,
       affinityChainSlug,
       classification.bucket
     );
@@ -6762,6 +6833,7 @@ export async function handleRpcPost(
       reservedSessionCredits = 0;
       await saveSessionToKv(env, activeSession);
     }
+    if (preview) await recordPreview(false);
   };
 
   // Execute: cache hit, auto-chunked getMultipleAccounts, batch with auto-chunking, or direct upstream forward
@@ -6819,7 +6891,7 @@ export async function handleRpcPost(
             cacheHit: false,
             upstream429,
           });
-          if (!authorizedByInternalKey) {
+          if (!authorizedByInternalKey && !isTrialSession && !isDevTrial) {
             runtime.funnel[classification.bucket].settleFailed += 1;
             recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
               method: methodsSummary,
@@ -6993,7 +7065,7 @@ export async function handleRpcPost(
               upstream429,
             });
           }
-          if (!authorizedByInternalKey) {
+          if (!authorizedByInternalKey && !isTrialSession && !isDevTrial) {
             runtime.funnel[classification.bucket].settleFailed += 1;
             recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
               method: methodsSummary,
@@ -7040,7 +7112,7 @@ export async function handleRpcPost(
         (err instanceof Error ? err.message : String(err)).split(env.HOLOSOL_FLEET_TOKEN || "\0").join("[redacted]"),
         upstreamUrl
       );
-      if (!authorizedByInternalKey) {
+      if (!authorizedByInternalKey && !isTrialSession && !isDevTrial) {
         runtime.funnel[classification.bucket].settleFailed += 1;
         recordFunnelDropoff(runtime, classification.bucket, "settle_failed", "upstream_rpc_err", {
           method: methodsSummary,
@@ -7179,12 +7251,26 @@ export async function handleRpcPost(
   } else if (activeSession && isTrialSession) {
     // Free starter trial key (hs_trial_*): debit trial credits cleanly and track strictly in trial metrics.
     // NEVER count inside settled_200 / paidCalls and NEVER emit PAYMENT-RESPONSE!
+    const succeeded = trialRpcSucceeded(responseBody, preview);
+    if (preview && !succeeded) {
+      await refundReservedCredits();
+      return Response.json(
+        { jsonrpc: "2.0", id: firstId, error: { code: -32005, message: "Could not load a live Solana slot. Try again." } },
+        { status: 502, headers: { "cache-control": "no-store", "x-holosol-trial-credits-remaining": String(activeSession.credits) } }
+      );
+    }
     if (reservedSessionCredits === 0) {
       activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
       await saveSessionToKv(env, activeSession);
     }
     creditsRemaining = activeSession.credits;
-    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
+    if (preview) {
+      await recordPreview(true);
+    } else {
+      await recordRailFunnelDelta(
+        env, runtime, { "trial.trialCallsServed": 1, ...(succeeded ? { "trial.keyCallsServed": 1 } : {}) }, request
+      );
+    }
   } else if (activeSession) {
     // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
     if (reservedSessionCredits === 0) {
@@ -7554,7 +7640,7 @@ export async function handleArenaAllocatePost(
   } else if (activeSession && isArenaTrialSession) {
     activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
     await saveSessionToKv(env, activeSession);
-    const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
+    const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1, "trial.keyCallsServed": 1 }, request);
     if (waitUntil) waitUntil(trP);
     else await trP;
   } else if (activeSession) {
@@ -7918,7 +8004,7 @@ export async function handleBridgeQuotePost(
   } else if (activeSession && isBridgeTrialSession) {
     activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
     await saveSessionToKv(env, activeSession);
-    const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
+    const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1, "trial.keyCallsServed": 1 }, request);
     if (waitUntil) waitUntil(trP);
     else await trP;
   } else if (activeSession) {

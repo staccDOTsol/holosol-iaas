@@ -1,4 +1,6 @@
-import { DynamicPricingSnapshot, METHOD_CREDIT_WEIGHTS } from "./pricing";
+import { DynamicPricingSnapshot, METHOD_CREDIT_WEIGHTS, PREPAID_KEY_TTL_DAYS, buildPrepaidUsdcPacks } from "./pricing";
+import { MPP_MICRO_PACK, STRIPE_PREPAID_PACKS } from "./stripe-commerce";
+import type { FreeTrial402Offer } from "./trial-keys";
 import { readX402T22Mint } from "./t22-x402";
 import { recordRailFunnelDelta } from "./funnel-do";
 import {
@@ -7,6 +9,9 @@ import {
   EdgeRuntime,
   FREE_TRIAL_LIMIT,
   GatewayEnv,
+  HEADER_PAYMENT_REQUIRED,
+  HEADER_PAYMENT_RESPONSE,
+  HEADER_TRIAL_OPT_IN,
   JsonRpcRequest,
   TREASURY_EVM_DEFAULT,
   TREASURY_USDC_ATA,
@@ -15,6 +20,7 @@ import {
   UNCAPPED_METHODS_DISCOVERY,
   buildZeroSdkDiscoveryInfo,
   claimSession,
+  decodeHeaderJson,
   extractWorkUnits,
   getMethodFeesSnapshot,
   getRuntimeTopEvHeader,
@@ -24,11 +30,14 @@ import {
   handleRpcPost,
   probeHeliusEdgeHealth,
   quoteRpcPayload,
+  redactSecrets,
 } from "./x402";
 import {
   A2A_X402_V01_URI,
   A2A_X402_V02_URI,
   buildPricingMcpAppHtml,
+  buildSharedBalanceMarkdown,
+  HOSTED_CHAT,
   HOLOSOL_PRICING_MCP_APP_URI,
   negotiateMcpProtocolVersion,
 } from "./protocols-2026";
@@ -157,6 +166,7 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
             pulseUrl: "https://holosol.xyz/pulse",
             hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
             freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
+            freeTrialHeader: `${HEADER_TRIAL_OPT_IN}: 1`,
             schemes: ["x402-v2", "mpp-payment", "zero-sdk-plain-url", "Bearer"],
             acceptedAssets: [
               "Native gas on all 14 chains (SOL, ETH, POL, AVAX, BNB, MON, SEI, OKB, HYPE, ELS)",
@@ -209,7 +219,7 @@ export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot)
         id: "zero-sdk-plain-url",
         name: "Zero-SDK 14-Chain Plain URLs (/x402/claim -> /s/<token>) + 5 Free Reads/10m",
         description:
-          "Send native gas (SOL/ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS) or verified USDC/USDT/USDG (plus NOFLOWERS on Elysium) on any of 14 chains, POST txSig/txHash to https://holosol.xyz/x402/claim, and receive one universal plain URL (https://holosol.xyz/s/<token> & /s/<token>/evm/<chain>) for unmodified web3.js, viem, ethers, solana-cli, cast, MetaMask, and Rabby. First 5 single read calls per 10m are free.",
+          "Add X-Holosol-Trial: 1 to /rpc or /evm/{chain} for up to 5 eligible single reads per 10m. Prepay at https://holosol.xyz/pricing or claim a confirmed deposit via POST https://holosol.xyz/x402/claim to receive one universal plain URL (https://holosol.xyz/s/<token> & /s/<token>/evm/<chain>).",
         tags: ["zero-sdk", "plain-url", "5-free-trial-reads", "web3.js", "viem", "solana", "evm", "x402"],
         examples: [
           'POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"<confirmed-sig>"} -> {"rpcUrl":"https://holosol.xyz/s/<token>","evmUrls":{"base":"https://holosol.xyz/s/<token>/evm/base"}}',
@@ -357,12 +367,6 @@ export async function handleA2aPost(
   const isV1Send = method === "SendMessage" || method === "SendStreamingMessage";
   if (isV1Send || method === "message/send" || method === "message/stream" || method === "tasks/send") {
     const msg = (params.message && typeof params.message === "object" ? params.message : {}) as Record<string, unknown>;
-    const parts = Array.isArray(msg.parts) ? (msg.parts as Array<Record<string, unknown>>) : [];
-    const userText = parts
-      .map((p) => (typeof p?.text === "string" ? p.text : ""))
-      .filter(Boolean)
-      .join(" ")
-      .slice(0, 240);
     const nowIso = new Date().toISOString();
     const taskId = `holosol-${crypto.randomUUID().slice(0, 12)}`;
     const contextId = typeof msg.contextId === "string" && msg.contextId.trim() ? msg.contextId.trim() : `ctx-${taskId}`;
@@ -371,8 +375,7 @@ export async function handleA2aPost(
     const summaryText =
       `Holosol x402 v2 SuperRPC LIVE: 14 chains (Solana + 13 EVM), $${pricing.effectiveCostPer1k.toFixed(2)}/1k reads ` +
       `($${pricing.liveUsdPerCredit.toFixed(6)}/cr), Solana slot #${fb.slot || "live"}, toroSOL NAV ${navStr}, ` +
-      `Stripe/USDC keys (/pricing), MPP packs (POST /api/mpp/pack, Base/Tempo first), ACP (/acp/checkout_sessions), UCP (/.well-known/ucp), OpenRPC (rpc.discover), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
-      (userText ? ` Query: ${userText}` : "");
+      "Try getSlot on https://holosol.xyz/rpc with X-Holosol-Trial: 1. Prepaid keys start at $1 on https://holosol.xyz/pricing.";
 
     const taskObj: Record<string, unknown> = {
       kind: "task",
@@ -401,6 +404,15 @@ export async function handleA2aPost(
                 mcpEndpoint: "https://holosol.xyz/mcp",
                 claimEndpoint: "https://holosol.xyz/x402/claim",
                 pricingUrl: "https://holosol.xyz/pricing",
+                hostedChat: { ...HOSTED_CHAT, sharedPrepaidBalance: true, thirdPartyCreditsIncluded: false },
+                trialRequest: {
+                  url: "https://holosol.xyz/rpc",
+                  method: "POST",
+                  headers: { "Content-Type": "application/json", [HEADER_TRIAL_OPT_IN]: "1" },
+                  body: { jsonrpc: "2.0", id: 1, method: "getSlot", params: [] },
+                  maxReadsPer10m: FREE_TRIAL_LIMIT,
+                },
+                mppPackEndpoint: "https://holosol.xyz/api/mpp/pack",
                 ucpProfile: "https://holosol.xyz/.well-known/ucp",
                 pulseUrl: "https://holosol.xyz/pulse",
                 hx402Mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
@@ -465,11 +477,11 @@ export function buildMcpManifest() {
       },
       {
         name: "holosol_rpc_call",
-        description: "Execute free probe JSON-RPC calls (getHealth, getVersion, eth_chainId) directly or return an exact live x402 v2 payment quote for any paid method across 14 chains.",
+        description: "Run JSON-RPC with trial reads, prepaid credits or x402 v2. Unpaid metered calls return a signable accepts[] challenge.",
       },
       {
         name: "holosol_pricing",
-        description: "Fetch live real-time dynamic break-even usdPerCredit, 3-tier promotion progress, and per-method dynamic fees.",
+        description: "Get prepaid packs for 14-chain RPC and hosted Qwen on a shared balance, live per-call rates and the purchase URL.",
       },
       {
         name: "holosol_fleet_stats",
@@ -508,6 +520,8 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 
 > Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G snapshot gateway with Zero-SDK Plain URLs (/x402/claim -> /s/<token>), 5 free read calls/10m, real-time dynamic break-even pricing, and 100x+ limits (auto-chunked, paid per chunk) over x402 v2.
 
+${buildSharedBalanceMarkdown()}
+
 ## Zero-SDK Plain URL (Unmodified web3.js / viem / ethers / solana-cli / cast / MetaMask)
 1. **5 Free Read Calls / 10m (Opt-In)**: Call https://holosol.xyz/rpc or https://holosol.xyz/evm/{chain} with header \`X-Holosol-Trial: 1\` and getSlot, getBlockHeight, getLatestBlockhash, getBalance, getAccountInfo, eth_blockNumber, eth_gasPrice, eth_getBalance, or eth_call -> instant HTTP 200 (X-Holosol-Trial-Remaining: 4..0), then HTTP 402 on call #6. Bare unpaid POSTs deterministically return fast HTTP 402 + PAYMENT-REQUIRED.
 2. **Claim Universal Plain URL (All 14 Chains: Native Gas OR USDC / USDbC / USDC.e / USDT / USDG / toroSOL / NOFLOWERS)**:
@@ -524,7 +538,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - Live 4-Vector SSE Pulse Stream: https://holosol.xyz/pulse (SSE: https://holosol.xyz/pulse/sse)
 - Zero-SDK Claim Info / Mint: GET/POST https://holosol.xyz/x402/claim
 - MPP Prepaid Packs (WWW-Authenticate: Payment, Base USDC & Tempo first, $0.01 micro to $99 scale, Solana >= $5, Stripe SPT >= $1 -> /s/<token>): POST https://holosol.xyz/api/mpp/pack
-- Prepaid Monthly Card/USDC API Keys (365d TTL, 0 signup): https://holosol.xyz/pricing (and https://holosol.xyz/#keys)
+- Prepaid Card/USDC API Keys (one-time purchase, 365d sliding TTL): https://holosol.xyz/pricing
 - Full Agent Guide: https://holosol.xyz/llms-full.txt
 - A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
 - MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (GET/POST https://holosol.xyz/mcp, incl. holosol_claim_session)
@@ -565,8 +579,10 @@ export function buildLlmsFullTxt(env: GatewayEnv, pricing: DynamicPricingSnapsho
 
   return `# Holosol x402 v2 Full Agent Integration Guide (https://holosol.xyz)
 
+${buildSharedBalanceMarkdown()}
+
 ## 1. Zero-SDK Plain URL (Works in Unmodified web3.js, viem, ethers, solana-cli, cast, MetaMask, Rabby)
-1. **5 Free First-Contact Read Calls / 10m**: Call \`POST https://holosol.xyz/rpc\` or \`POST https://holosol.xyz/evm/{chain}\` with any lightweight read (\`getSlot\`, \`getBlockHeight\`, \`getLatestBlockhash\`, \`getBalance\`, \`getAccountInfo\`, \`eth_blockNumber\`, \`eth_gasPrice\`, \`eth_getBalance\`, \`eth_call\`) for instant HTTP \`200\` (\`X-Holosol-Trial-Remaining: 4..0\`). Call #6 transitions cleanly to HTTP \`402\`.
+1. **5 Free First-Contact Read Calls / 10m**: Include \`X-Holosol-Trial: 1\` on a single eligible read at \`POST https://holosol.xyz/rpc\` (e.g. \`getSlot\`) or \`POST https://holosol.xyz/evm/{chain}\` (e.g. \`eth_blockNumber\`). Check \`X-Holosol-Trial-Remaining\` on success. Without opt-in or after the quota runs out, unpaid metered requests return HTTP \`402\`. Prepaid keys are available at https://holosol.xyz/pricing.
 2. **Send Native Gas OR USDC / USDT / USDG / NOFLOWERS on ANY of 14 Chains**:
    - **Solana**: \`${env.TREASURY_SOL}\` (native \`SOL\`, \`USDC\` ATA \`${TREASURY_USDC_ATA}\`, \`USDT\` ATA \`${TREASURY_USDT_ATA}\`, \`USDG\` ATA \`${TREASURY_USDG_ATA}\`)
    - **All 13 EVM Chains** (\`ethereum\`, \`base\`, \`arbitrum\`, \`optimism\`, \`polygon\`, \`avalanche\`, \`bnb\`, \`monad\`, \`sei\`, \`xlayer\`, \`hyperevm\`, \`elysium\`, \`robinhood\`): \`${payToEvm}\` (native gas \`ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS\` or verified \`USDC/USDT/USDG/NOFLOWERS\`)
@@ -584,10 +600,10 @@ export function buildLlmsFullTxt(env: GatewayEnv, pricing: DynamicPricingSnapsho
    - 14 Language/Framework Adapters: \`https://github.com/staccDOTsol/holosol-adapters\`
 
 ## 2. Pay-Per-Call x402 v2 (Zero Signup, 2-Step HTTP 402)
-1. Send any JSON-RPC 2.0 request to \`https://holosol.xyz/rpc\` (Solana) or \`https://holosol.xyz/evm/{chain}\` (13 EVM chains). Pass \`X-Holosol-Force-402: 1\` if you want an immediate 402 quote without consuming your 5-call dev trial.
+1. Send a metered JSON-RPC 2.0 request to \`https://holosol.xyz/rpc\` (Solana) or \`https://holosol.xyz/evm/{chain}\` (13 EVM chains) without trial or payment headers to request a quote.
 2. Free probes (\`getHealth\`, \`getVersion\`, \`eth_chainId\`) return HTTP \`200\` immediately at \`0\` credits.
-3. Paid methods return HTTP \`402\` with base64-encoded JSON in the \`PAYMENT-REQUIRED\` header (always \`<= 12 KiB\` for stock Node v24 \`fetch()\`) and full \`agentGuide\` + \`dynamicPricing\` in the JSON body.
-4. Pick any rail from \`accepts[]\` (e.g. Solana USDC via PayAI/Kobaru/Ultravioleta at \`100\` micro-USDC = \`$0.0001\`, or EVM USDC on Base/Ethereum/Arbitrum/Optimism/Polygon/Avalanche/BNB/Monad/Sei/X Layer, or Elysium NOFLOWERS).
+3. HTTP \`402\` includes a base64 JSON \`PAYMENT-REQUIRED\` header. MCP \`holosol_rpc_call\` returns the same challenge in \`result.structuredContent\` with \`paymentRequired: true\` and HTTP 200 on the MCP transport.
+4. Select an option from the current \`accepts[]\`. Check the network, asset, amount, recipient, and fees before approval. The amounts below are illustrative.
 5. Retry the exact same request with \`PAYMENT-SIGNATURE: <base64(JSON)>\` where JSON is:
    \`\`\`json
    {
@@ -645,7 +661,15 @@ ${chainLines}
 
 export function buildOpenApiSpec() {
   const evmChains = ALL_14_CHAINS.filter((c) => c.family === "evm");
-  const evmSlugs = Object.keys(DEFAULT_EVM_UPSTREAMS);
+  const evmSlugs = evmChains.map((c) => c.slug);
+  const trialHeader = {
+    in: "header",
+    name: HEADER_TRIAL_OPT_IN,
+    required: false,
+    schema: { type: "string", enum: ["1"] },
+    description: "Opt in to up to 5 eligible single reads per 10 minutes. Omit to request a payment quote.",
+  };
+  const trialInfo = { freeTrialReadsPer10m: FREE_TRIAL_LIMIT, freeTrialHeader: `${HEADER_TRIAL_OPT_IN}: 1` };
   const dynamicPaymentInfo = {
     protocols: ["x402"],
     price: { mode: "dynamic", currency: "USD", min: "0.00001", max: "0.01" },
@@ -656,7 +680,8 @@ export function buildOpenApiSpec() {
       post: {
         summary: `Query ${chain.name} JSON-RPC 2.0 (x402 v2)`,
         "x-payment-info": dynamicPaymentInfo,
-        "x-x402": { paid: true, freeMethods: ["eth_chainId"], freeTrialReadsPer10m: FREE_TRIAL_LIMIT, network: chain.caip2 },
+        "x-x402": { paid: true, freeMethods: ["eth_chainId"], ...trialInfo, network: chain.caip2 },
+        parameters: [trialHeader],
         requestBody: {
           required: true,
           content: {
@@ -675,7 +700,7 @@ export function buildOpenApiSpec() {
           },
         },
         responses: {
-          "200": { description: `${chain.name} JSON-RPC 2.0 result (eth_chainId free; 5 trial reads/10m)` },
+          "200": { description: `${chain.name} JSON-RPC 2.0 result (eth_chainId free, eligible trial reads require X-Holosol-Trial: 1)` },
           "402": {
             description: "x402 v2 Payment Required with base64 PAYMENT-REQUIRED header",
             headers: { "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" } },
@@ -698,12 +723,12 @@ export function buildOpenApiSpec() {
         "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, Yellowstone gRPC, and 10G compact snapshot gateway with Zero-SDK plain URLs (/x402/claim -> /s/<token>), 5 free read calls/10m, real-time break-even pricing, and 100x+ limits (auto-chunked, paid per chunk).",
       contact: { url: "https://holosol.xyz" },
       "x-guidance":
-        "Zero-SDK Plain URL (unmodified web3.js/viem/ethers/solana-cli/cast/MetaMask): send native gas (SOL/ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS) or USDC/USDT/USDG/NOFLOWERS on any of 14 chains, then POST /x402/claim {chain, txSig/txHash} -> universal plain URLs /s/{token} (Solana) & /s/{token}/evm/{chain} (13 EVM chains). First 5 lightweight read calls per 10m return HTTP 200 (X-Holosol-Trial-Remaining: 4..0); call #6 returns HTTP 402. Or pay per-call via x402 v2 (PAYMENT-REQUIRED -> PAYMENT-SIGNATURE).",
+        "Use X-Holosol-Trial: 1 for up to 5 eligible single reads per 10m at /rpc or /evm/{chain}. Check X-Holosol-Trial-Remaining. Prepay at /pricing or POST /x402/claim {chain, txSig/txHash} after a supported deposit for /s/{token} (Solana) and /s/{token}/evm/{chain} (13 EVM chains). Per-call x402 v2 uses PAYMENT-REQUIRED and PAYMENT-SIGNATURE.",
       "x-x402": {
         version: 2,
         discoveryUrl: DISCOVERY_URL,
         claimEndpoint: "https://holosol.xyz/x402/claim",
-        freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
+        ...trialInfo,
         facilitators: ["PayAI", "Kobaru", "Ultravioleta", "Dexter", "holosol-native"],
         chains: ALL_14_CHAINS.map((c) => ({ slug: c.slug, caip2: c.caip2, endpoint: c.rpcEndpoint })),
       },
@@ -736,6 +761,11 @@ export function buildOpenApiSpec() {
           properties: {
             jsonrpc: { type: "string", const: "2.0" },
             id: {},
+            x402Version: { type: "integer", const: 2 },
+            resource: { type: "object" },
+            accepts: { type: "array", items: { type: "object" } },
+            extensions: { type: "object" },
+            freeTrial: { type: "object" },
             error: {
               type: "object",
               properties: {
@@ -747,8 +777,7 @@ export function buildOpenApiSpec() {
                     x402Version: { type: "integer", const: 2 },
                     creditsRequired: { type: "integer" },
                     feePerCallUsd: { type: "number" },
-                    accepts: { type: "array", items: { type: "object" } },
-                    agentGuide: { type: "object" },
+                    creditsRemaining: { type: "integer" },
                   },
                 },
               },
@@ -762,9 +791,10 @@ export function buildOpenApiSpec() {
         post: {
           summary: "Query Solana Mainnet JSON-RPC 2.0 (x402 v2)",
           "x-payment-info": dynamicPaymentInfo,
-          "x-x402": { paid: true, freeMethods: ["getHealth", "getVersion"], freeTrialReadsPer10m: FREE_TRIAL_LIMIT, network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
+          "x-x402": { paid: true, freeMethods: ["getHealth", "getVersion"], ...trialInfo, network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" },
+          parameters: [trialHeader],
           description:
-            "Free for getHealth and getVersion plus 5 first-contact lightweight reads per 10m. Paid calls return HTTP 402 PAYMENT-REQUIRED with live dynamic pricing + Zero-SDK /x402/claim instructions, or execute via PAYMENT-SIGNATURE / /s/{token}.",
+            "getHealth and getVersion are free. Include X-Holosol-Trial: 1 for up to 5 eligible single reads per 10m. A metered call without payment or trial returns HTTP 402 with PAYMENT-REQUIRED.",
           requestBody: {
             required: true,
             content: {
@@ -831,12 +861,12 @@ export function buildOpenApiSpec() {
         post: {
           summary: "Purchase Prepaid 14-Chain SuperRPC Pack via MPP (Base/Tempo first, $0.01 to $99)",
           "x-payment-info": {
-            protocols: ["mpp", "x402"],
+            protocols: ["mpp"],
             price: { mode: "tiered", currency: "USD", min: "0.01", max: "99.00" },
             methods: ["base", "tempo", "solana", "stripe"],
           },
           description:
-            "Machine Payments Protocol (draft-ryan-httpauth-payment-01) prepaid pack purchase minting a universal 365d /s/{token} key. Unpaid POST creates a fresh per-intent deposit challenge ordering Base USDC (eip155:8453) and Tempo USDC.e (eip155:4217) first ($0 rent), adding Solana on packs >= $5 and Stripe SPT on packs >= $1. Retry with Authorization: Payment <b64url> after settlement for HTTP 200 + Payment-Receipt + /s/{token}.",
+            "MPP only. Unpaid POST creates or reuses a pack challenge in WWW-Authenticate. Use an offered method (Base USDC or Tempo USDC.e, Solana for packs >= $5, Stripe SPT for packs >= $1). Retry with Authorization: Payment <base64url credential> for a verified Payment-Receipt and prepaid /s/{token} key.",
           requestBody: {
             required: true,
             content: {
@@ -858,10 +888,9 @@ export function buildOpenApiSpec() {
               headers: { "Payment-Receipt": { $ref: "#/components/headers/Payment-Receipt" } },
             },
             "402": {
-              description: "MPP Payment Required with fresh per-intent WWW-Authenticate: Payment challenge",
+              description: "MPP Payment Required with a WWW-Authenticate: Payment challenge",
               headers: {
                 "WWW-Authenticate": { $ref: "#/components/headers/WWW-Authenticate" },
-                "PAYMENT-REQUIRED": { $ref: "#/components/headers/PAYMENT-REQUIRED" },
               },
             },
             "400": { description: "Missing or unsupported pack parameter" },
@@ -901,8 +930,9 @@ export function buildOpenApiSpec() {
         post: {
           summary: "Query 13-Chain EVM JSON-RPC 2.0 (x402 v2)",
           "x-payment-info": dynamicPaymentInfo,
-          "x-x402": { paid: true, freeMethods: ["eth_chainId"], chains: evmSlugs },
+          "x-x402": { paid: true, freeMethods: ["eth_chainId"], ...trialInfo, chains: evmSlugs },
           parameters: [
+            trialHeader,
             {
               name: "chain",
               in: "path",
@@ -1243,7 +1273,7 @@ export function getHolosolMcpToolsList() {
     {
       name: "holosol_rpc_call",
       title: "Execute 14-Chain JSON-RPC Call",
-      description: "Run free probe methods (getHealth, getVersion, eth_chainId, rpc.discover) directly or return live x402 v2 payment quote for any paid RPC method across 14 chains.",
+      description: "Run JSON-RPC across 14 chains. Eligible unauthenticated reads use up to 5 free trials per 10m. A configured X-Holosol-Session spends prepaid credits. A payment challenge returns accepts[] for an approved PAYMENT-SIGNATURE retry.",
       annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
@@ -1258,7 +1288,7 @@ export function getHolosolMcpToolsList() {
     {
       name: "holosol_pricing",
       title: "Get Live RPC Pricing & API Keys",
-      description: "Get live real-time dynamic break-even pricing, Stripe/USDC $1/$9/$29/$99 prepaid key packs, per-method multipliers, and uncapped method specs.",
+      description: "Get prepaid card and USDC packs for 14-chain RPC and hosted Qwen, the MPP micro pack, live per-call rates and the purchase URL. No payment is initiated.",
       annotations: readOnlyLocal,
       _meta: pricingAppMeta,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -1355,6 +1385,14 @@ export function getHolosolMcpToolsList() {
       ...tool.annotations,
     },
   }));
+}
+
+// The MCP transport remains HTTP 200. Relay payment headers from the metered
+// endpoint, keeping receipts (which can contain session keys) out of tool text.
+function mcpPaymentHeaders(response: Response, cors: Record<string, string>) {
+  const header = response.status === 402 ? HEADER_PAYMENT_REQUIRED : HEADER_PAYMENT_RESPONSE;
+  const value = response.headers.get(header);
+  return value && (response.status === 402 || response.ok) ? { ...cors, [header]: value } : cors;
 }
 
 export async function handleMcpPost(
@@ -1657,7 +1695,7 @@ export async function handleMcpPost(
             structuredContent: out,
           },
         },
-        { headers: cors }
+        { headers: mcpPaymentHeaders(brResp, cors) }
       );
     }
 
@@ -1720,14 +1758,18 @@ export async function handleMcpPost(
       const out =
         allocResp.status === 200
           ? { ok: true, ...allocJson, waresPointer }
-          : { paymentRequired: true, httpStatus: allocResp.status, ...allocJson, waresPointer };
+          : { ok: false, paymentRequired: allocResp.status === 402, httpStatus: allocResp.status, ...allocJson, waresPointer };
       return Response.json(
         {
           jsonrpc: "2.0",
           id,
-          result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out },
+          result: {
+            ...(!allocResp.ok && allocResp.status !== 402 ? { isError: true } : {}),
+            content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+            structuredContent: out,
+          },
         },
-        { headers: cors }
+        { headers: mcpPaymentHeaders(allocResp, cors) }
       );
     }
 
@@ -1784,6 +1826,20 @@ export async function handleMcpPost(
     if (name === "holosol_pricing") {
       await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       const payload = {
+        pricingUrl: "https://holosol.xyz/pricing",
+        ttlDays: PREPAID_KEY_TTL_DAYS,
+        hostedChat: { ...HOSTED_CHAT, sharedPrepaidBalance: true, thirdPartyCreditsIncluded: false },
+        cardPacks: STRIPE_PREPAID_PACKS.map(({ id, usd, credits, standardReads }) => ({ id, usd, credits, standardReads })),
+        usdcPacks: buildPrepaidUsdcPacks(pricing.liveUsdPerCredit).map(({ id, usd, credits, standardReads }) => ({ id, usd, credits, standardReads })),
+        mpp: {
+          endpoint: "https://holosol.xyz/api/mpp/pack",
+          method: "POST",
+          body: { pack: MPP_MICRO_PACK.id },
+          usd: MPP_MICRO_PACK.usd,
+          credits: MPP_MICRO_PACK.credits,
+          standardReads: MPP_MICRO_PACK.standardReads,
+          rails: ["base", "tempo"],
+        },
         pricing,
         methodWeights: METHOD_CREDIT_WEIGHTS,
         methodFees: getMethodFeesSnapshot(runtime, pricing),
@@ -1940,20 +1996,54 @@ export async function handleMcpPost(
         ...(evmUrl ? { url: evmUrl, planeLabel: `evm-${evmCanonical}` } : {}),
         ...(sessionTokenArg ? { sessionTokenOverride: sessionTokenArg } : {}),
       });
-      await recordRailFunnelDelta(
-        env,
-        runtime,
-        rpcResp.status === 402
-          ? { "mcp.toolsCall402": 1 }
-          : rpcResp.status === 200 && Boolean(rpcResp.headers.get("payment-response"))
-            ? { "mcp.toolsCallPaid": 1 }
-            : { "mcp.toolsCallFree": 1 },
-        request
-      );
+      const rawRpc = await rpcResp.json().catch(() => null);
+      const rpcJson = (rawRpc && typeof rawRpc === "object" ? rawRpc : {}) as {
+        result?: unknown;
+        error?: {
+          code?: number;
+          message?: string;
+          data?: {
+            creditsRequired: number;
+            creditsRemaining: number;
+            liveUsdPerCredit: number;
+            feePerCallUsd: number;
+            methodUsageMult: number;
+            callerTierMult: number;
+          };
+        };
+        freeTrial?: FreeTrial402Offer;
+      };
+      const headers = mcpPaymentHeaders(rpcResp, cors);
+      const receipt = rpcResp.ok && rpcResp.headers.has(HEADER_PAYMENT_RESPONSE);
+      const isError = rpcResp.status !== 402 && (!rpcResp.ok || Boolean(rpcJson.error) || !("result" in rpcJson));
+      if (receipt || !isError) {
+        await recordRailFunnelDelta(
+          env, runtime,
+          rpcResp.status === 402 ? { "mcp.toolsCall402": 1 } : receipt ? { "mcp.toolsCallPaid": 1 } : { "mcp.toolsCallFree": 1 },
+          request
+        );
+      }
 
-      if (rpcResp.status === 200) {
-        const rpcJson = (await rpcResp.json().catch(() => ({}))) as { result?: unknown; error?: unknown };
+      if (isError) {
+        const out = {
+          ok: false,
+          paymentRequired: false,
+          httpStatus: rpcResp.status,
+          endpoint,
+          rpcError: {
+            code: rpcJson.error?.code ?? -32603,
+            message: redactSecrets(typeof rpcJson.error?.message === "string" ? rpcJson.error.message : "Invalid upstream RPC response").slice(0, 300),
+          },
+        };
+        return Response.json(
+          { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out } },
+          { headers }
+        );
+      }
+
+      if (rpcResp.ok) {
         const trialRem = rpcResp.headers.get("x-holosol-trial-remaining");
+        const trialCredits = rpcResp.headers.get("x-holosol-trial-credits-remaining");
         const creditsRem = rpcResp.headers.get("x-holosol-credits-remaining");
         const plane = rpcResp.headers.get("x-holosol-plane") ?? "live";
         const upstream = rpcResp.headers.get("x-holosol-upstream") ?? plane;
@@ -1966,36 +2056,57 @@ export async function handleMcpPost(
           ...(trialRem !== null ? { trialRemaining: Number(trialRem), trialLimit: FREE_TRIAL_LIMIT } : {}),
           ...(creditsRem !== null ? { creditsRemaining: Number(creditsRem) } : {}),
           result: rpcJson.result ?? null,
-          ...(rpcJson.error ? { rpcError: rpcJson.error } : {}),
-          ...(trialRem !== null
+          ...(trialCredits !== null ? { trialCreditsRemaining: Number(trialCredits) } : {}),
+          ...(trialRem !== null || trialCredits !== null
             ? {
-                zeroSdkUnlock:
-                  "Free first-contact trial active. Unlock unlimited calls: send native gas or USDC/USDT/USDG on any of 14 chains, call MCP tool holosol_claim_session or POST https://holosol.xyz/x402/claim -> /s/<token>.",
+                upgradeUrl: rpcResp.headers.get("x-holosol-upgrade-url") ?? "https://holosol.xyz/pricing",
+                zeroSdkUnlock: "Prepay from $1 at https://holosol.xyz/pricing. Configure X-Holosol-Session on /mcp to use the credits.",
               }
             : {}),
           waresPointer,
         };
         return Response.json(
           { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], structuredContent: payload } },
-          { headers: cors }
+          { headers }
         );
       }
 
-      const quote = quoteRpcPayload([rpcReq], false, runtime, pricing);
+      // Use the issued challenge verbatim. Repricing here loses cache discounts
+      // and caller tiers. The raw body may include a reusable trial key or URL.
+      const challenge = decodeHeaderJson<Record<string, unknown>>(rpcResp.headers.get(HEADER_PAYMENT_REQUIRED)!);
+      const data = rpcJson.error?.data;
+      const trial = rpcJson.freeTrial;
       const res = {
         paymentRequired: true,
         httpStatus: rpcResp.status,
         endpoint,
+        ...challenge,
+        quote: data && {
+          totalCredits: data.creditsRequired,
+          feePerCallUsd: data.feePerCallUsd,
+          liveUsdPerCredit: data.liveUsdPerCredit,
+          methodUsageMult: data.methodUsageMult,
+          callerTierMult: data.callerTierMult,
+        },
+        creditsRemaining: data?.creditsRemaining,
+        upgradeUrl: trial?.upgradeUrl ?? "https://holosol.xyz/pricing",
+        freeTrial: trial && {
+          claimUrl: trial.claimUrl,
+          credits: trial.credits,
+          standardCalls: trial.standardCalls,
+          creditsRemaining: trial.creditsRemaining,
+          expiresAt: trial.expiresAt,
+          upgradeUrl: trial.upgradeUrl,
+          mppUrl: trial.mppUrl,
+        },
         x402Manifest: DISCOVERY_URL,
-        quote,
         zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
-        wares: getRuntimeWaresFor402(runtime, pricing),
         waresPointer,
-        nextStep: `Zero-SDK unlock (all 14 chains): send native gas or USDC/USDT/USDG to ${env.TREASURY_SOL} (Solana) or ${env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT} (EVM) -> call MCP tool holosol_claim_session or POST https://holosol.xyz/x402/claim -> pass sessionToken or use /s/<token>. Or pay per-call via x402 v2 PAYMENT-SIGNATURE.`,
+        nextStep: "After approval, retry the same call on /mcp with PAYMENT-SIGNATURE from one accepts[] option and no session token. For prepaid access, configure X-Holosol-Session after checkout or holosol_claim_session.",
       };
       return Response.json(
-        { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], structuredContent: res } },
-        { headers: cors }
+        { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },
+        { headers }
       );
     }
 

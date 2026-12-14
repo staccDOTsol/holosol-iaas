@@ -1,20 +1,16 @@
 import {
-  buildPaymentRequired,
   buildSessionUrls,
   EdgeRuntime,
-  encodeHeaderJson,
   GatewayEnv,
-  HEADER_PAYMENT_REQUIRED,
+  HEADER_PAYMENT_SIGNATURE,
   loadSessionByToken,
-  quoteRpcPayload,
   redactSecrets,
   saveSessionToKv,
   SESSION_KV_TTL_SECS,
   SessionLedgerEntry,
-  TREASURY_EVM_DEFAULT,
   USDC_MAINNET_MINT,
 } from "./x402";
-import { PREPAID_KEY_TTL_DAYS, type DynamicPricingSnapshot } from "./pricing";
+import { PREPAID_KEY_TTL_DAYS } from "./pricing";
 import { recordTrialConversionIfApplicable } from "./trial-keys";
 import { recordRailFunnelDelta } from "./funnel-do";
 
@@ -359,7 +355,6 @@ export interface MppChallengeRecord {
 interface MppOpenIntentCache {
   paymentIntentId: string;
   wwwAuth: string;
-  encodedPr: string;
   bodyText: string;
   expiresAtMs: number;
   createdAtMs: number;
@@ -383,7 +378,7 @@ const MPP_RL_GLOBAL_LIMIT = 30;
 const MPP_RL_GLOBAL_WINDOW_SECS = 300; // 30 anon fresh PIs / 5 min
 const STRIPE_CS_RL_IP_LIMIT = 6;
 const STRIPE_CS_RL_IP_WINDOW_SECS = 900; // 6 checkout sessions / IP / 15 min
-const STRIPE_CHECKOUT_EXPIRES_SECS = 1800; // 30 min (Stripe minimum)
+const STRIPE_CHECKOUT_EXPIRES_SECS = 1800 + 15; // Stripe measures its 30 min minimum at creation, after transit.
 const MPP_UNPAID_CANCEL_AGE_MS = 30 * 60_000; // 30 min auto-cancel threshold
 
 const MPP_OPEN_KV_PREFIX = "mpp_open_v2:";
@@ -527,7 +522,16 @@ async function loadOpenMppIntent(env: GatewayEnv, openKey: string): Promise<MppO
     try {
       const raw = await env.HOLOSOL_TELEMETRY_KV.get(openKey);
       if (raw === "") return null;
-      if (raw) return JSON.parse(raw) as MppOpenIntentCache;
+      if (raw) {
+        const cached = JSON.parse(raw) as MppOpenIntentCache;
+        // Keep in-flight deposits usable across rollout without replaying legacy x402 offers.
+        const body = JSON.parse(cached.bodyText);
+        delete body.x402Version;
+        delete body.accepts;
+        body.protocol = "mpp";
+        cached.bodyText = JSON.stringify(body, null, 2);
+        return cached;
+      }
     } catch {
       // fall through
     }
@@ -887,7 +891,7 @@ function safeStripeErrMsg(data: Record<string, unknown>, fallback: string): stri
 export async function handleStripeCheckoutPost(
   request: Request,
   env: GatewayEnv,
-  runtime?: EdgeRuntime
+  runtime: EdgeRuntime
 ): Promise<Response> {
   const cors = {
     "content-type": "application/json; charset=utf-8",
@@ -968,8 +972,10 @@ export async function handleStripeCheckoutPost(
     ...(customerEmail ? { customer_email: customerEmail } : {}),
   };
 
-  const res = await stripeApiRequest(env, "POST", "/v1/checkout/sessions", form);
-  if (!res.ok || typeof res.data.url !== "string") {
+  const res = await stripeApiRequest(env, "POST", "/v1/checkout/sessions", form)
+    .catch(() => ({ ok: false, status: 502, data: {} as Record<string, unknown> }));
+  if (!res.ok || typeof res.data?.url !== "string" || !res.data.url.trim()) {
+    await recordRailFunnelDelta(env, runtime, { "stripeCheckout.sessionsFailed": 1 }, request);
     return new Response(
       JSON.stringify({ ok: false, error: safeStripeErrMsg(res.data, "Stripe checkout session failed") }),
       { status: res.status >= 400 && res.status < 600 ? res.status : 502, headers: cors }
@@ -1173,8 +1179,7 @@ async function saveSettledStripePi(
 export async function handleMppPackRequest(
   request: Request,
   env: GatewayEnv,
-  runtime: EdgeRuntime,
-  pricing: DynamicPricingSnapshot
+  runtime: EdgeRuntime
 ): Promise<Response> {
   const url = new URL(request.url);
   let body: Record<string, unknown> = {};
@@ -1186,12 +1191,10 @@ export async function handleMppPackRequest(
       body = {};
     }
   }
-  const exposeHdr =
-    "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares";
   const baseHeaders: Record<string, string> = {
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
-    "access-control-expose-headers": exposeHdr,
+    "access-control-expose-headers": "WWW-Authenticate, Payment-Receipt, X-Mpp-Intent-Reused, Retry-After",
     "cache-control": "no-store",
   };
 
@@ -1470,6 +1473,17 @@ export async function handleMppPackRequest(
     );
   }
 
+  // Legacy x402 clients may retry an old offer. Never start a new Stripe
+  // deposit or consume a rate-limit slot for an unsupported credential.
+  if (request.headers.has(HEADER_PAYMENT_SIGNATURE) || request.headers.has("x-payment")) {
+    return Response.json({
+      ok: false,
+      protocol: "mpp",
+      error: "This endpoint accepts only MPP Authorization: Payment. Use /rpc or /evm/{chain} for x402 calls. For an existing direct treasury transfer, use /x402/claim.",
+      code: "unsupported_payment_protocol",
+    }, { status: 400, headers: baseHeaders });
+  }
+
   const resolved = resolveStripePackStrict(
     {
       packId: body.packId ?? body.pack ?? url.searchParams.get("pack") ?? url.searchParams.get("packId"),
@@ -1528,7 +1542,6 @@ export async function handleMppPackRequest(
           headers: {
             ...baseHeaders,
             "www-authenticate": openCached.wwwAuth,
-            [HEADER_PAYMENT_REQUIRED]: openCached.encodedPr,
             "x-mpp-intent-reused": "1",
           },
         });
@@ -1736,42 +1749,11 @@ export async function handleMppPackRequest(
   }
 
   const wwwAuth = challengeParts.join(", ");
-  const quote = quoteRpcPayload(
-    [{ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }],
-    false,
-    runtime,
-    pricing
-  );
-  const pr = buildPaymentRequired(
-    env,
-    runtime,
-    pricing,
-    {
-      ...quote,
-      totalCredits: pack.credits,
-      feePerCallUsd: pack.usd,
-      usdcMicroAmount: Math.round(pack.usd * 1_000_000),
-    },
-    `https://holosol.xyz/api/mpp/pack?pack=${pack.id}`,
-    `mpp_pack_${pack.id}`,
-    undefined,
-    undefined,
-    request.method === "GET" ? "GET" : "POST"
-  );
-  const compactAccepts = pr.accepts
-    .filter((a) => !(a.scheme === "batch-settlement" && a.extra?.facilitator === "holosol-native"))
-    .slice(0, 6);
-  const encodedPr = encodeHeaderJson({
-    x402Version: 2,
-    resource: pr.resource,
-    accepts: compactAccepts,
-    extensions: { bazaar: pr.extensions.bazaar },
-  });
 
   const bodyText = JSON.stringify(
     {
       ok: false,
-      protocol: "mpp+x402",
+      protocol: "mpp",
       error: `Payment Required: ${pack.label} ($${pack.usd} = ${pack.credits.toLocaleString()} credits, 365d TTL)`,
       selectedPack: pack,
       paymentIntentId,
@@ -1784,8 +1766,6 @@ export async function handleMppPackRequest(
       },
       stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
       acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",
-      x402Version: 2,
-      accepts: compactAccepts,
     },
     null,
     2
@@ -1796,7 +1776,6 @@ export async function handleMppPackRequest(
     await saveOpenMppIntent(env, openKey, {
       paymentIntentId,
       wwwAuth,
-      encodedPr,
       bodyText,
       expiresAtMs: Math.min(minDepositExpMs, nowMs + MPP_OPEN_TTL_SECS * 1000),
       createdAtMs: nowMs,
@@ -1818,7 +1797,6 @@ export async function handleMppPackRequest(
     headers: {
       ...baseHeaders,
       "www-authenticate": wwwAuth,
-      [HEADER_PAYMENT_REQUIRED]: encodedPr,
     },
   });
 }

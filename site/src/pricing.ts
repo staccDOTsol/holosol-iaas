@@ -573,9 +573,9 @@ export function buildPrepaidUsdcPacks(liveUsdPerCredit: number): PrepaidUsdcPack
     recommended: boolean;
   }> = [
     { id: "try", label: "$1 Try", shortLabel: "$1 Try", badge: "TRY", usd: 1, recommended: false },
-    { id: "starter", label: "$9 Starter (30d)", shortLabel: "$9 Starter", badge: "STARTER", usd: 9, recommended: false },
-    { id: "pro", label: "$29 Pro (30d)", shortLabel: "$29 Pro", badge: "PRO · DEFAULT", usd: 29, recommended: true },
-    { id: "scale", label: "$99 Scale (30d)", shortLabel: "$99 Scale", badge: "SCALE", usd: 99, recommended: false },
+    { id: "starter", label: "$9 Starter", shortLabel: "$9 Starter", badge: "STARTER", usd: 9, recommended: false },
+    { id: "pro", label: "$29 Pro", shortLabel: "$29 Pro", badge: "PRO · DEFAULT", usd: 29, recommended: true },
+    { id: "scale", label: "$99 Scale", shortLabel: "$99 Scale", badge: "SCALE", usd: 99, recommended: false },
   ];
   return defs.map((d) => {
     const credits = Math.max(1, Math.floor(d.usd / rate));

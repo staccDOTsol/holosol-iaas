@@ -29,6 +29,11 @@ export interface CumulativeRailFunnelCounters {
   trial: {
     trialKeysIssued: number;
     trialCallsServed: number;
+    // Unmarked, successful trial-key requests are a subset of trialCallsServed.
+    // The built-in getSlot preview is recorded separately from both.
+    keyCallsServed: number;
+    webPreviewSuccess: number;
+    webPreviewError: number;
     trialConvertedToPaid: number;
   };
   mpp: {
@@ -41,6 +46,7 @@ export interface CumulativeRailFunnelCounters {
   };
   stripeCheckout: {
     sessionsCreated: number;
+    sessionsFailed: number;
     sessionsClaimed: number;
     usdSettled: number;
     creditsMinted: number;
@@ -77,6 +83,9 @@ export interface CumulativeRailFunnelSnapshot extends CumulativeRailFunnelCounte
 export type RailCounterKey =
   | "trial.trialKeysIssued"
   | "trial.trialCallsServed"
+  | "trial.keyCallsServed"
+  | "trial.webPreviewSuccess"
+  | "trial.webPreviewError"
   | "trial.trialConvertedToPaid"
   | "mpp.challengesIssued"
   | "mpp.intentsCreated"
@@ -85,6 +94,7 @@ export type RailCounterKey =
   | "mpp.usdSettled"
   | "mpp.creditsMinted"
   | "stripeCheckout.sessionsCreated"
+  | "stripeCheckout.sessionsFailed"
   | "stripeCheckout.sessionsClaimed"
   | "stripeCheckout.usdSettled"
   | "stripeCheckout.creditsMinted"
@@ -107,6 +117,9 @@ export type RailCounterKey =
 export const ALL_RAIL_COUNTER_KEYS: readonly RailCounterKey[] = [
   "trial.trialKeysIssued",
   "trial.trialCallsServed",
+  "trial.keyCallsServed",
+  "trial.webPreviewSuccess",
+  "trial.webPreviewError",
   "trial.trialConvertedToPaid",
   "mpp.challengesIssued",
   "mpp.intentsCreated",
@@ -115,6 +128,7 @@ export const ALL_RAIL_COUNTER_KEYS: readonly RailCounterKey[] = [
   "mpp.usdSettled",
   "mpp.creditsMinted",
   "stripeCheckout.sessionsCreated",
+  "stripeCheckout.sessionsFailed",
   "stripeCheckout.sessionsClaimed",
   "stripeCheckout.usdSettled",
   "stripeCheckout.creditsMinted",
@@ -176,6 +190,9 @@ export function createEmptyRailFunnelCounters(): CumulativeRailFunnelCounters {
     trial: {
       trialKeysIssued: 0,
       trialCallsServed: 0,
+      keyCallsServed: 0,
+      webPreviewSuccess: 0,
+      webPreviewError: 0,
       trialConvertedToPaid: 0,
     },
     mpp: {
@@ -188,6 +205,7 @@ export function createEmptyRailFunnelCounters(): CumulativeRailFunnelCounters {
     },
     stripeCheckout: {
       sessionsCreated: 0,
+      sessionsFailed: 0,
       sessionsClaimed: 0,
       usdSettled: 0,
       creditsMinted: 0,
@@ -228,6 +246,9 @@ function flatMapToCounters(map: Record<string, number>): CumulativeRailFunnelCou
     trial: {
       trialKeysIssued: g("trial.trialKeysIssued"),
       trialCallsServed: g("trial.trialCallsServed"),
+      keyCallsServed: g("trial.keyCallsServed"),
+      webPreviewSuccess: g("trial.webPreviewSuccess"),
+      webPreviewError: g("trial.webPreviewError"),
       trialConvertedToPaid: g("trial.trialConvertedToPaid"),
     },
     mpp: {
@@ -240,6 +261,7 @@ function flatMapToCounters(map: Record<string, number>): CumulativeRailFunnelCou
     },
     stripeCheckout: {
       sessionsCreated: g("stripeCheckout.sessionsCreated"),
+      sessionsFailed: g("stripeCheckout.sessionsFailed"),
       sessionsClaimed: g("stripeCheckout.sessionsClaimed"),
       usdSettled: g("stripeCheckout.usdSettled"),
       creditsMinted: g("stripeCheckout.creditsMinted"),
@@ -272,6 +294,9 @@ function countersToFlatMap(c: CumulativeRailFunnelCounters): Record<RailCounterK
   return {
     "trial.trialKeysIssued": c.trial.trialKeysIssued,
     "trial.trialCallsServed": c.trial.trialCallsServed,
+    "trial.keyCallsServed": c.trial.keyCallsServed ?? 0,
+    "trial.webPreviewSuccess": c.trial.webPreviewSuccess ?? 0,
+    "trial.webPreviewError": c.trial.webPreviewError ?? 0,
     "trial.trialConvertedToPaid": c.trial.trialConvertedToPaid,
     "mpp.challengesIssued": c.mpp.challengesIssued,
     "mpp.intentsCreated": c.mpp.intentsCreated,
@@ -280,6 +305,7 @@ function countersToFlatMap(c: CumulativeRailFunnelCounters): Record<RailCounterK
     "mpp.usdSettled": c.mpp.usdSettled,
     "mpp.creditsMinted": c.mpp.creditsMinted,
     "stripeCheckout.sessionsCreated": c.stripeCheckout.sessionsCreated,
+    "stripeCheckout.sessionsFailed": c.stripeCheckout.sessionsFailed ?? 0,
     "stripeCheckout.sessionsClaimed": c.stripeCheckout.sessionsClaimed,
     "stripeCheckout.usdSettled": c.stripeCheckout.usdSettled,
     "stripeCheckout.creditsMinted": c.stripeCheckout.creditsMinted,

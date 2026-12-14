@@ -251,6 +251,27 @@ export function buildOpenRpcDocument(chainSlug?: string) {
   };
 }
 
+export const HOSTED_CHAT = {
+  endpoint: "https://aichat.fyi/v1/chat/completions",
+  model: "staccs/Qwen3.5-9B-Ablit-Qwencoin-GGUF",
+  creditsPerCall: 2,
+} as const;
+
+export function buildSharedBalanceMarkdown(): string {
+  return `## One prepaid key for 14-chain RPC and hosted Qwen
+
+**$1 by card buys 20,000 credits for 10,000 standard calls total.** Your \`hs_\` key shares one balance across Holosol RPC and aichat.fyi. Each standard RPC read or hosted Qwen chat call uses 2 credits. Heavier RPC methods cost more. Third-party provider credits are excluded.
+
+Get a key at https://holosol.xyz/pricing and set \`HOLOSOL_KEY\` privately. This example spends 2 credits.
+
+\`\`\`bash
+curl -fsS ${HOSTED_CHAT.endpoint} \\
+  -H "X-Holosol-Session: $HOLOSOL_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${HOSTED_CHAT.model}","messages":[{"role":"user","content":"What is a Solana slot?"}],"max_tokens":128}'
+\`\`\``;
+}
+
 export function buildPricingMarkdown(pricing: DynamicPricingSnapshot, treasurySol: string, treasuryEvm?: string): string {
   const payToEvm = treasuryEvm || TREASURY_EVM_DEFAULT;
   const rows = STRIPE_PREPAID_PACKS.map(
@@ -260,11 +281,13 @@ export function buildPricingMarkdown(pricing: DynamicPricingSnapshot, treasurySo
 
 > Universal 14-chain plain RPC URL (\`https://holosol.xyz/s/<token>\` + \`/s/<token>/evm/<chain>\`), 365d sliding TTL, zero sign-up.
 
-## Prepaid Packs (Card / Apple Pay / Link / MPP / Solana USDC / Base USDC / ACP)
+${buildSharedBalanceMarkdown()}
+
+## Prepaid card packs (Card / Apple Pay / Link)
 ${rows}
 
 ## Endpoints
-- **Stripe Card / Apple Pay / Link Checkout**: \`POST https://holosol.xyz/api/stripe/checkout {"packId":"pro"}\` -> \`GET https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}\`
+- **Stripe Card / Apple Pay / Link Checkout**: \`POST https://holosol.xyz/api/stripe/checkout {"packId":"try"}\` -> \`GET https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}\`
 - **MPP Prepaid Packs (Base USDC & Tempo first, $0.01 micro to $99 scale; Solana >= $5; Stripe SPT >= $1)**: \`POST https://holosol.xyz/api/mpp/pack {"pack":"micro"}\` (\`WWW-Authenticate: Payment\` -> \`Payment-Receipt\` + \`/s/<token>\`)
 - **ACP 2026-04-17 Checkout**: \`POST https://holosol.xyz/acp/checkout_sessions\` -> \`POST /acp/checkout_sessions/{id}/complete\`
 - **UCP Discovery**: \`GET https://holosol.xyz/.well-known/ucp\`
@@ -274,9 +297,10 @@ ${rows}
 }
 
 export function buildPricingMcpAppHtml(): string {
+  const starter = STRIPE_PREPAID_PACKS.find((p) => p.id === "try")!;
   const packBtns = STRIPE_PREPAID_PACKS.map(
     (p) =>
-      `<button type="button" class="pk${p.popular ? " on" : ""}" data-id="${p.id}" data-usd="${p.usd}" data-cr="${p.credits}">${p.label} · ${(p.credits / 1000).toFixed(0)}k cr</button>`
+      `<button type="button" class="pk" aria-pressed="${p.id === starter.id}" data-id="${p.id}" data-usd="${p.usd}" data-cr="${p.credits}">${p.label} · ${p.standardReads.toLocaleString("en-US")} calls</button>`
   ).join("");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -290,57 +314,75 @@ body{background:#070b14;color:#edf2f7;font-family:system-ui,-apple-system,sans-s
 .sub{font:700 12px ui-monospace,monospace;color:#94a3b8}
 .pks{display:grid;grid-template-columns:repeat(2,1fr);gap:7px}
 .pk{appearance:none;cursor:pointer;padding:9px;border-radius:10px;border:1px solid #24395e;background:#111c33;color:#cbd5e1;font:800 12px ui-monospace,monospace}
-.pk.on{border-color:#22f59a;background:#0b231b;color:#22f59a}
+.pk[aria-pressed=true]{border-color:#22f59a;background:#0b231b;color:#22f59a}
+button:disabled{opacity:.65;cursor:progress}
 .ctas{display:grid;gap:8px}
 .btn{appearance:none;border:none;cursor:pointer;padding:12px;border-radius:10px;font:900 13px system-ui,sans-serif;text-align:center;text-decoration:none}
 .btn-card{background:linear-gradient(90deg,#22f59a,#38bdf8);color:#041014}
-.btn-usdc{background:#111c33;border:1px solid #2b4166;color:#e2e8f0}
+.btn-usdc{text-align:center;color:#cbd5e1;font:600 12px system-ui,sans-serif}
 .note{font:600 11px ui-monospace,monospace;color:#94a3b8;line-height:1.4}
 .out{font:700 11px ui-monospace,monospace;color:#38bdf8;word-break:break-all}
+.out:empty{display:none}
 </style></head><body>
 <div class="card">
-  <div class="hdr"><span>HOLOSOL 14-CHAIN API KEY</span><span>365D TTL · 0 SIGN-UP</span></div>
-  <div><div class="amt" id="amt">$29</div><div class="sub" id="cr">580,000 credits · Solana + 13 EVMs</div></div>
+  <div class="hdr"><span>14-CHAIN RPC + HOSTED QWEN</span><span>ONE KEY</span></div>
+  <div aria-live="polite"><div class="amt" id="amt">${starter.standardReads.toLocaleString("en-US")} calls</div><div class="sub" id="cr">${starter.credits.toLocaleString("en-US")} shared credits · $${starter.usd} once</div></div>
   <div class="pks" id="pks">${packBtns}</div>
+  <div class="note">2 credits per standard RPC read or hosted Qwen call on aichat.fyi. Heavier RPC methods cost more. No third-party provider credits. Key expires after 365 days of inactivity.</div>
   <div class="ctas">
-    <button type="button" class="btn btn-card" id="cardBtn">Pay $29 with Card / Apple Pay / Link</button>
-    <a class="btn btn-usdc" id="usdcLink" href="https://holosol.xyz/pricing" target="_blank" rel="noopener">Pay with Solana / Base USDC Wallet</a>
+    <button type="button" class="btn btn-card" id="cardBtn">Continue to Stripe · $${starter.usd}</button>
+    <a class="btn-usdc" id="usdcLink" href="https://holosol.xyz/pricing" target="_blank" rel="noopener">View USDC options on Holosol</a>
   </div>
-  <div class="out" id="out"></div>
-  <div class="note">Instant drop-in https://holosol.xyz/s/&lt;key&gt; · Zero custody · Stripe Checkout or non-custodial USDC.</div>
+  <div class="out" role="status" id="out"></div>
 </div>
 <script>
 (function(){
-  var sel = { id: "pro", usd: 29, cr: 580000 };
+  var sel = { id: "${starter.id}", usd: ${starter.usd}, cr: ${starter.credits} };
   var pks = document.querySelectorAll(".pk");
+  var cardBtn = document.getElementById("cardBtn");
+  var out = document.getElementById("out");
   function sync(){
-    document.getElementById("amt").textContent = "$" + sel.usd;
-    document.getElementById("cr").textContent = sel.cr.toLocaleString() + " credits · Solana + 13 EVMs";
-    document.getElementById("cardBtn").textContent = "Pay $" + sel.usd + " with Card / Apple Pay / Link";
+    document.getElementById("amt").textContent = (sel.cr / 2).toLocaleString("en-US") + " calls";
+    document.getElementById("cr").textContent = sel.cr.toLocaleString("en-US") + " shared credits · $" + sel.usd + " once";
+    cardBtn.textContent = "Continue to Stripe · $" + sel.usd;
   }
   for (var i = 0; i < pks.length; i++){
     pks[i].addEventListener("click", function(){
-      for (var j = 0; j < pks.length; j++) pks[j].classList.remove("on");
-      this.classList.add("on");
+      for (var j = 0; j < pks.length; j++) pks[j].setAttribute("aria-pressed", String(pks[j] === this));
+      out.textContent = "";
       sel = { id: this.getAttribute("data-id"), usd: Number(this.getAttribute("data-usd")), cr: Number(this.getAttribute("data-cr")) };
       sync();
     });
   }
-  document.getElementById("cardBtn").addEventListener("click", async function(){
-    var out = document.getElementById("out");
-    out.textContent = "Creating live Stripe Checkout session...";
+  cardBtn.addEventListener("click", async function(){
+    if (cardBtn.disabled) return;
+    cardBtn.disabled = true;
+    for (var i = 0; i < pks.length; i++) pks[i].disabled = true;
+    cardBtn.textContent = "Opening Stripe…";
+    out.textContent = "";
     try {
       var r = await fetch("https://holosol.xyz/api/stripe/checkout", {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal: AbortSignal.timeout(15000),
         body: JSON.stringify({ packId: sel.id })
       });
       var j = await r.json();
-      if (!r.ok || !j.url) throw new Error(j.error || "Checkout error");
-      out.innerHTML = 'Checkout ready: <a href="' + j.url + '" target="_blank" rel="noopener" style="color:#22f59a">Open Stripe Checkout</a>';
+      if (!r.ok || !j.url || j.packId !== sel.id || j.usd !== sel.usd || new URL(j.url).origin !== "https://checkout.stripe.com") throw new Error("Checkout unavailable");
+      var link = document.createElement("a");
+      link.href = j.url;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.style.color = "#22f59a";
+      link.textContent = "If blocked, open Stripe Checkout · $" + sel.usd;
+      out.appendChild(link);
       window.open(j.url, "_blank", "noopener");
     } catch (e) {
-      out.textContent = "Error: " + (e && e.message ? e.message : String(e));
+      out.textContent = "Couldn’t open Stripe. Retry or use the Holosol pricing page.";
+    } finally {
+      cardBtn.disabled = false;
+      for (var i = 0; i < pks.length; i++) pks[i].disabled = false;
+      sync();
     }
   });
 })();

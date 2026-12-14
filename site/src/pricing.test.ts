@@ -787,7 +787,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(rt.metrics.stacc.reqs).toBe(1);
   });
 
-  test("SSR GET / emits exactly 1 valid inline <script> with 0 JS syntax errors and no leaked JS after </footer>", async () => {
+  test("SSR GET /?lens=live emits exactly 1 valid inline <script> with 0 JS syntax errors and no leaked JS after </footer>", async () => {
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async () =>
       new Response(JSON.stringify({ status: "ok", result: 480872000 }), {
@@ -796,7 +796,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       })) as typeof fetch;
 
     try {
-      const resp = await worker.fetch(new Request("https://holosol.xyz/"), {
+      const resp = await worker.fetch(new Request("https://holosol.xyz/?lens=live"), {
         ...TEST_ENV,
         HELIUS_RPC_URL: "https://mock.upstream/?api-key=secret",
       });
@@ -2370,7 +2370,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         headers: { "content-type": "application/json" },
       })) as typeof fetch;
     try {
-      const html = await (await worker.fetch(new Request("https://holosol.xyz/"), TEST_ENV)).text();
+      const html = await (await worker.fetch(new Request("https://holosol.xyz/?lens=dev"), TEST_ENV)).text();
       expect(html).toContain("curl -fsSL https://holosol.xyz/proxy.mjs | node");
       expect(html).toContain("https://holosol.xyz/fetch.mjs");
       expect(html).not.toContain("npx holosol-x402-proxy");
@@ -3638,7 +3638,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     }) as typeof fetch;
 
     try {
-      const rAr = await worker.fetch(new Request("https://holosol.xyz/api/x402/arena?fresh=1"), TEST_ENV);
+      const rAr = await worker.fetch(new Request("https://holosol.xyz/api/x402/arena?fresh=1", { headers: { "x-holosol-fleet-token": "fixture" } }), { ...TEST_ENV, HOLOSOL_FLEET_TOKEN: "fixture" });
       expect(rAr.status).toBe(200);
       const ar = (await rAr.json()) as {
         topPlayableGame: { gameId: string; playClass: string };
@@ -3925,10 +3925,11 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(ogSvgTxt).toContain("3-WAY SYNC");
       expect(ogSvgTxt).toContain("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
 
-      const rRootHtml = await worker.fetch(new Request("https://holosol.xyz/", { headers: { accept: "text/html" } }), envFull);
+      const rRootHtml = await worker.fetch(new Request("https://holosol.xyz/?lens=live", { headers: { accept: "text/html" } }), envFull);
       expect(rRootHtml.status).toBe(200);
       const rootHtmlTxt = await rRootHtml.text();
-      expect(rootHtmlTxt).toContain("wallet-unlock-btn");
+      expect(rootHtmlTxt).toContain('href="/pricing"');
+      expect(rootHtmlTxt).not.toContain("wallet-unlock-btn");
       expect(rootHtmlTxt).toContain("sync-loop-bar");
       expect(rootHtmlTxt).toContain("social-tape-bar");
       expect(rootHtmlTxt).toContain("SHARE FLEX");
@@ -4214,13 +4215,13 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(rPricingHtml.status).toBe(200);
       const html = await rPricingHtml.text();
       expect(html).toContain('id="keys"');
-      expect(html).toContain("PLAIN MONTHLY / PREPAID USDC API KEY");
+      expect(html).toContain("One-time payment");
       expect(html).toContain('data-pack-usd="1"');
       expect(html).toContain('data-pack-usd="9"');
       expect(html).toContain('data-pack-usd="29"');
       expect(html).toContain('data-pack-usd="99"');
-      expect(html).toContain("Get API Key with USDC ($29)");
-      expect(html).toContain("x402 PAY-PER-CALL");
+      expect(html).toContain("Pay $1 by card");
+      expect(html).toContain("Pay per call");
       const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi)).map((m) => m[1]);
       expect(scripts.length).toBe(1);
       expect(() => new Function(scripts[0])).not.toThrow();
@@ -5352,7 +5353,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(rMppBypass.status).toBe(402);
 
-      // 5. Stripe Checkout per-IP rate limit (6 / 15m, expires_at = now + 1800, ZERO global lockout, session bypass)
+      // 5. Stripe Checkout per-IP rate limit (6 / 15m, expires_at = now + 1815, ZERO global lockout, session bypass)
       for (let i = 0; i < 6; i++) {
         const r = await worker.fetch(
           new Request("https://holosol.xyz/api/stripe/checkout", {
@@ -5368,7 +5369,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const expMatch = createdCheckoutBodies[0].match(/expires_at=(\d+)/);
       const expUnix = Number(expMatch?.[1] ?? 0);
       const nowUnix = Math.floor(Date.now() / 1000);
-      expect(expUnix - nowUnix).toBeGreaterThanOrEqual(1780);
+      expect(expUnix - nowUnix).toBeGreaterThanOrEqual(1800);
       expect(expUnix - nowUnix).toBeLessThanOrEqual(1820);
 
       const rCs429 = await worker.fetch(
@@ -5805,12 +5806,13 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rSitemap = await worker.fetch(new Request("https://holosol.xyz/sitemap.xml"), envTrial);
       expect(await rSitemap.text()).toContain("https://holosol.xyz/privacy");
 
-      // 9. SSR /pricing contains #claim-trial-key-btn ("Claim 50 Free Calls")
+      // 9. /pricing links to a working opt-in trial on the start page.
       const rPricing = await worker.fetch(new Request("https://holosol.xyz/pricing"), envTrial);
       expect(rPricing.status).toBe(200);
       const pricingHtml = await rPricing.text();
-      expect(pricingHtml).toContain('id="claim-trial-key-btn"');
-      expect(pricingHtml).toContain("Claim 50 Free Calls");
+      expect(pricingHtml).toContain('href="/"');
+      const landing = await worker.fetch(new Request("https://holosol.xyz/"), envTrial);
+      expect(await landing.text()).toContain('id="claim-trial-key-btn"');
 
       // 10. #1306: All 12/12 MCP tools carry standard annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
       const rMcpTools = await worker.fetch(
@@ -6394,6 +6396,102 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       globalThis.fetch = origFetch;
       resetTrialKeyStateForTest();
       resetFunnelDoSeedFlagForTest();
+    }
+  });
+
+  test("POST /x402/claim handles txHash explorer URLs, chain aliases, and query params", async () => {
+    const origFetch = globalThis.fetch;
+    const solSig = "5k8N2mP9qR3tV7wX1yZ4aB6cD8eF2gH4jK6mN8pQ1rS3tU5vW7xY9zA2bC4dE6fG8hJ1kL3mN5pQ7rS9tU1vW3xY";
+    const evmHash = "0x14dd140b7135abf1fa3b88446ea2885a3dc62f41a7560e0efc33d216c762adb1";
+    const seenSolSigs: string[] = [];
+    const seenEvmHashes: string[] = [];
+    const kvMap = new Map<string, string>();
+    const kvStub = {
+      async get(k: string, type?: string) { const v = kvMap.get(k) ?? null; return type === "json" && v ? JSON.parse(v) : v; },
+      async put(k: string, v: string) { kvMap.set(k, v); },
+      async delete(k: string) { kvMap.delete(k); },
+      async list() { return { keys: [...kvMap.keys()].map((name) => ({ name })), list_complete: true, cacheStatus: null }; },
+    };
+    const env = { ...TEST_ENV, HOLOSOL_TELEMETRY_KV: kvStub as unknown as KVNamespace };
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        let rpc: any = null;
+        try { rpc = bodyText ? JSON.parse(bodyText) : null; } catch {}
+        if (rpc?.method === "getTransaction") {
+          seenSolSigs.push(String(rpc.params?.[0] ?? ""));
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id ?? 1,
+            result: {
+              slot: 481350000,
+              blockTime: Math.floor(Date.now() / 1000) - 10,
+              meta: {
+                err: null,
+                preBalances: [5_000_000_000, 100_000_000],
+                postBalances: [4_995_000_000, 105_000_000],
+                preTokenBalances: [],
+                postTokenBalances: [],
+              },
+              transaction: {
+                message: {
+                  accountKeys: [
+                    { pubkey: "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth", signer: true, writable: true },
+                    { pubkey: "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv", signer: false, writable: true },
+                  ],
+                  instructions: [],
+                },
+              },
+            },
+          });
+        }
+        if (rpc?.method === "eth_getTransactionReceipt") {
+          seenEvmHashes.push(String(rpc.params?.[0] ?? ""));
+          return Response.json({ jsonrpc: "2.0", id: rpc.id ?? 1, result: null });
+        }
+        if (url.includes("coingecko") || url.includes("jup.ag") || url.includes("binance")) {
+          return Response.json({ solana: { usd: 150 }, ethereum: { usd: 3000 } });
+        }
+        return Response.json({ ok: true });
+      }) as typeof fetch;
+
+      // 1) Explorer URL passed in txHash + alias chain "solana-mainnet" must extract base58 sig and mint 200 session!
+      const rSol = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chain: "solana-mainnet", txHash: `https://solscan.io/tx/${solSig}?cluster=mainnet` }),
+        }),
+        env
+      );
+      expect(rSol.status).toBe(200);
+      const jSol = await rSol.json() as any;
+      expect(jSol.ok).toBe(true);
+      expect(jSol.chain).toBe("solana");
+      expect(jSol.txId).toBe(solSig);
+      expect(seenSolSigs).toContain(solSig);
+
+      // 2) Robinhood Blockscout explorer URL infers chain="robinhood" (404 when tx not found, NOT 400 invalid chain!)
+      const rRh = await worker.fetch(
+        new Request("https://holosol.xyz/x402/claim", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tx: `https://robinhoodchain.blockscout.com/tx/${evmHash}` }),
+        }),
+        env
+      );
+      expect(rRh.status).toBe(404);
+      expect(seenEvmHashes).toContain(evmHash);
+
+      // 3) Query-param fallback (?chain=4663&txHash=...) resolves chain="robinhood"
+      const rQuery = await worker.fetch(
+        new Request(`https://holosol.xyz/x402/claim?chain=4663&txHash=${evmHash}`, { method: "POST" }),
+        env
+      );
+      expect(rQuery.status).toBe(404);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });
