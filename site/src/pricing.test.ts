@@ -1552,7 +1552,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
         x402ManifestUrl: string;
       };
       expect(body402.x402Version).toBe(2);
-      expect(body402.accepts.length).toBe(15);
+      expect(body402.accepts.length).toBe(14);
       expect(body402.extensions.bazaar).toBeTruthy();
       expect(body402.outputSchema.input).toBeTruthy();
       expect(body402.x402ManifestUrl).toBe("https://holosol.xyz/.well-known/x402.json");
@@ -4587,7 +4587,14 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
 
     try {
       // 1. Stripe Direct Checkout fuzz fail-closed (400) + valid checkout + idempotent claim -> 365d /s/<token>
-      for (const badBody of [{ packId: "evil_pack" }, { usd: -5 }, { priceId: "price_fake_123" }]) {
+      for (const badBody of [
+        {},
+        { pack: "nonexistent_pack" },
+        { packId: "evil_pack" },
+        { amount: -100, amountUsd: -10 },
+        { usd: -5 },
+        { priceId: "price_123forgedArbitrary" },
+      ]) {
         const rBad = await worker.fetch(
           new Request("https://holosol.xyz/api/stripe/checkout", {
             method: "POST",

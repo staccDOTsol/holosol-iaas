@@ -93,36 +93,72 @@ export const STRIPE_PREPAID_PACKS: readonly StripePackSpec[] = [
 export const MPP_ALL_PACKS: readonly StripePackSpec[] = [MPP_MICRO_PACK, ...STRIPE_PREPAID_PACKS] as const;
 
 export function resolveStripePackStrict(
-  input?: { packId?: unknown; usd?: unknown; priceId?: unknown },
-  opts?: { allowMicro?: boolean }
+  input?: {
+    packId?: unknown;
+    usd?: unknown;
+    amount?: unknown;
+    amountUsd?: unknown;
+    priceId?: unknown;
+    price?: unknown;
+    quantity?: unknown;
+  },
+  opts?: { allowMicro?: boolean; requireExplicit?: boolean }
 ): { ok: true; pack: StripePackSpec } | { ok: false; error: string } {
   const pool = opts?.allowMicro ? MPP_ALL_PACKS : STRIPE_PREPAID_PACKS;
-  const hasPackId = input?.packId !== undefined && input?.packId !== null && String(input.packId).trim() !== "";
-  const hasPriceId = input?.priceId !== undefined && input?.priceId !== null && String(input.priceId).trim() !== "";
-  const hasUsd = input?.usd !== undefined && input?.usd !== null && String(input.usd).trim() !== "";
+  const hasVal = (v: unknown) => v !== undefined && v !== null && String(v).trim() !== "";
+
+  // Reject any negative/invalid numeric overrides immediately (fail-closed)
+  if (hasVal(input?.quantity)) {
+    const q = Number(input!.quantity);
+    if (!Number.isInteger(q) || q < 1 || q > 10) {
+      return { ok: false, error: "Invalid quantity (must be integer 1..10)" };
+    }
+  }
+  for (const [label, raw] of [
+    ["amount", input?.amount],
+    ["amountUsd", input?.amountUsd],
+    ["usd", input?.usd],
+  ] as const) {
+    if (hasVal(raw)) {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) {
+        return { ok: false, error: `Invalid ${label} (must be positive)` };
+      }
+    }
+  }
+
+  const hasPackId = hasVal(input?.packId);
+  const rawPrice = hasVal(input?.priceId) ? input!.priceId : input?.price;
+  const hasPriceId = hasVal(rawPrice);
+  const rawUsd = hasVal(input?.usd) ? input!.usd : hasVal(input?.amountUsd) ? input!.amountUsd : input?.amount;
+  const hasUsd = hasVal(rawUsd);
 
   if (!hasPackId && !hasPriceId && !hasUsd) {
-    return { ok: true, pack: STRIPE_PREPAID_PACKS[2] }; // default $29 Pro when unspecified
+    if (opts?.requireExplicit) {
+      return {
+        ok: false,
+        error: `packId (${pool.map((p) => p.id).join("|")}) is required`,
+      };
+    }
+    return { ok: true, pack: STRIPE_PREPAID_PACKS[2] };
   }
   if (hasPriceId) {
-    const priceId = String(input!.priceId).trim();
+    const priceId = String(rawPrice).trim();
     const byPrice = pool.find((p) => p.stripePriceId && p.stripePriceId === priceId);
     if (!byPrice) return { ok: false, error: "Invalid Stripe priceId" };
     return { ok: true, pack: byPrice };
   }
   if (hasPackId) {
     const pid = String(input!.packId).trim().toLowerCase();
-    const byId = pool.find((p) => p.id === pid || `holosol_${p.id}` === pid || `pack_${p.id}` === pid);
+    const normalized = opts?.allowMicro && (pid === "test" || pid === "0.01" || pid === "micro_test") ? "micro" : pid;
+    const byId = pool.find((p) => p.id === normalized || `holosol_${p.id}` === normalized || `pack_${p.id}` === normalized);
     if (!byId) return { ok: false, error: `Invalid packId '${pid.slice(0, 32)}'` };
     return { ok: true, pack: byId };
   }
-  const usd = Number(input!.usd);
-  if (!Number.isFinite(usd) || usd <= 0) {
-    return { ok: false, error: "Invalid usd amount (must be a positive pack amount)" };
-  }
+  const usd = Number(rawUsd);
   const byUsd = pool.find((p) => Math.abs(p.usd - usd) < 1e-6);
   if (!byUsd) {
-    return { ok: false, error: `Unsupported pack usd amount (${usd})` };
+    return { ok: false, error: `Unsupported pack amount (${usd})` };
   }
   return { ok: true, pack: byUsd };
 }
@@ -543,8 +579,16 @@ export async function handleStripeCheckoutPost(
     body = {};
   }
   const resolved = resolveStripePackStrict(
-    { packId: body.packId ?? body.pack, usd: body.usd, priceId: body.priceId },
-    { allowMicro: false }
+    {
+      packId: body.packId ?? body.pack,
+      usd: body.usd,
+      amount: body.amount,
+      amountUsd: body.amountUsd,
+      priceId: body.priceId,
+      price: body.price,
+      quantity: body.quantity,
+    },
+    { allowMicro: false, requireExplicit: true }
   );
   if (!resolved.ok) {
     return new Response(
@@ -780,9 +824,13 @@ export async function handleMppPackRequest(
     {
       packId: body.packId ?? body.pack ?? url.searchParams.get("pack") ?? url.searchParams.get("packId"),
       usd: body.usd ?? url.searchParams.get("usd"),
+      amount: body.amount ?? url.searchParams.get("amount"),
+      amountUsd: body.amountUsd ?? url.searchParams.get("amountUsd"),
       priceId: body.priceId,
+      price: body.price,
+      quantity: body.quantity,
     },
-    { allowMicro: true }
+    { allowMicro: true, requireExplicit: true }
   );
   if (!resolved.ok) {
     return new Response(

@@ -4456,7 +4456,7 @@ export function build402Response(
     },
     x402Version: X402_VERSION,
     resource: pr.resource,
-    accepts: pr.accepts,
+    accepts: compactAccepts,
     extensions: leanExtensions,
     outputSchema: {
       input: pr.extensions.bazaar.info.input,
