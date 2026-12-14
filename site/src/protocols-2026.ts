@@ -24,7 +24,7 @@ export function negotiateMcpProtocolVersion(requested?: unknown): string {
 export function buildHolosolSkillMd(): string {
   return `---
 name: holosol-superrpc
-description: Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G snapshots paid via Stripe Checkout, MPP, ACP, USDC keys, or x402 v2.
+description: Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G snapshots paid via Stripe Checkout, ACP, USDC keys, or x402 v2.
 ---
 
 # Holosol SuperRPC (https://holosol.xyz)
@@ -35,8 +35,8 @@ description: Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G snap
    - Mints universal drop-in \`https://holosol.xyz/s/<token>\` (Solana) and \`https://holosol.xyz/s/<token>/evm/<chain>\` (13 EVMs).
 2. **Free Opt-In Trial (5 reads / 10m)**:
    - \`curl -s -X POST https://holosol.xyz/rpc -H 'Content-Type: application/json' -H 'X-Holosol-Trial: 1' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[]}'\`
-3. **Pay Per-Call via x402 v2 OR MPP (\`WWW-Authenticate: Payment\`)**:
-   - Supports Solana USDC, Base USDC, X Layer USDt0 (\`eip155:196\`), Tempo USDC.e MPP sessions, and Stripe SPTs.
+3. **Pay Per-Call via x402 v2**:
+   - Supports Solana USDC, Base USDC, X Layer USDt0 (\`eip155:196\`), and 11 additional EVM chains via PayAI / Kobaru / Ultravioleta.
 4. **OpenRPC Introspection (FREE)**:
    - \`POST https://holosol.xyz/rpc {"jsonrpc":"2.0","id":1,"method":"rpc.discover","params":[]}\` or \`GET https://holosol.xyz/.well-known/openrpc.json\`.
 5. **Streamable HTTP MCP & A2A**:
@@ -54,7 +54,7 @@ export function buildAgentSkillsIndex() {
       {
         name: "holosol-superrpc",
         description:
-          "Zero-signup 14-chain Solana + EVM SuperRPC with 100x uncapped limits, Stripe/USDC prepaid keys, MPP, ACP, and x402 v2.",
+          "Zero-signup 14-chain Solana + EVM SuperRPC with 100x uncapped limits, Stripe/USDC prepaid keys, ACP, and x402 v2.",
         type: "skill-md",
         url: "https://holosol.xyz/.well-known/agent-skills/holosol-superrpc/SKILL.md",
         digest,
@@ -73,7 +73,6 @@ export function buildApiCatalog() {
           { href: "https://holosol.xyz/evm/base", type: "application/json" },
           { href: "https://holosol.xyz/mcp", type: "application/json" },
           { href: "https://holosol.xyz/a2a", type: "application/json" },
-          { href: "https://holosol.xyz/api/mpp/pack", type: "application/json" },
           { href: "https://holosol.xyz/acp/checkout_sessions", type: "application/json" },
         ],
         "service-desc": [
@@ -127,7 +126,7 @@ export function buildErc8004Registration() {
     type: "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
     name: "Holosol SuperRPC",
     description:
-      "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G compact snapshot gateway with 100x uncapped limits over x402 v2, MPP, ACP, and UCP.",
+      "Zero-signup 14-chain Solana + EVM JSON-RPC, WSS, gRPC, and 10G compact snapshot gateway with 100x uncapped limits over x402 v2, ACP, and UCP.",
     image: "https://holosol.xyz/hx402-logo.png",
     active: true,
     x402Support: true,
@@ -235,7 +234,7 @@ export function buildOpenRpcDocument(chainSlug?: string) {
       title: isEvm ? `Holosol EVM SuperRPC (${slug})` : "Holosol 14-Chain SuperRPC (Solana + 13 EVM)",
       version: "2.1.0",
       description:
-        "Zero-signup JSON-RPC with 100x uncapped auto-chunked limits over x402 v2, MPP, Stripe/USDC prepaid keys (/s/<token>), and 5 free reads/10m via X-Holosol-Trial: 1.",
+        "Zero-signup JSON-RPC with 100x uncapped auto-chunked limits over x402 v2, Stripe/USDC prepaid keys (/s/<token>), and 5 free reads/10m via X-Holosol-Trial: 1.",
     },
     servers: [
       { name: slug, url: serverUrl },
@@ -256,12 +255,11 @@ export function buildPricingMarkdown(pricing: DynamicPricingSnapshot, treasurySo
 
 > Universal 14-chain plain RPC URL (\`https://holosol.xyz/s/<token>\` + \`/s/<token>/evm/<chain>\`), 365d sliding TTL, zero sign-up.
 
-## Prepaid Packs (Card / Apple Pay / Link / Solana USDC / Base USDC / MPP / ACP)
+## Prepaid Packs (Card / Apple Pay / Link / Solana USDC / Base USDC / ACP)
 ${rows}
 
 ## Endpoints
 - **Stripe Card / Apple Pay / Link Checkout**: \`POST https://holosol.xyz/api/stripe/checkout {"packId":"pro"}\` -> \`GET https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}\`
-- **MPP (Stripe SPT / Tempo USDC.e / Solana USDC)**: \`GET/POST https://holosol.xyz/api/mpp/pack?pack=pro\` (\`WWW-Authenticate: Payment\`)
 - **ACP 2026-04-17 Checkout**: \`POST https://holosol.xyz/acp/checkout_sessions\` -> \`POST /acp/checkout_sessions/{id}/complete\`
 - **UCP Discovery**: \`GET https://holosol.xyz/.well-known/ucp\`
 - **Zero-SDK Crypto Claim**: send USDC/SOL/ETH to Solana \`${treasurySol}\` (USDC ATA \`${TREASURY_USDC_ATA}\`) or EVM \`${payToEvm}\` -> \`POST https://holosol.xyz/x402/claim\`

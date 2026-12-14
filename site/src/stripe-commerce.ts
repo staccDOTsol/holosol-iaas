@@ -17,16 +17,14 @@ import {
 import { PREPAID_KEY_TTL_DAYS, type DynamicPricingSnapshot } from "./pricing";
 
 export const DEFAULT_STRIPE_PROFILE_ID = "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm";
-export const DEFAULT_TEMPO_DEPOSIT_ADDRESS = "0x496bbc96b4859ad9824849f0de8a23a28ff73a3c";
-export const DEFAULT_STRIPE_SOLANA_DEPOSIT_ADDRESS = "FwsFqzjWC7orL3pJ2GvsZz6EYEVm43zY613pGzByy2GB";
-export const DEFAULT_STRIPE_BASE_DEPOSIT_ADDRESS = "0xe0cbfebb17e1749476055a74a2d54c6d998b062b";
 export const TEMPO_USDCE_ADDRESS = "0x20c000000000000000000000b9537d11c60e8b50";
 export const TEMPO_CHAIN_ID = 4217;
+export const STRIPE_CRYPTO_PREVIEW_VERSION = "2026-05-27.preview";
 export const ACP_API_VERSION = "2026-04-17";
 export const UCP_SPEC_VERSION = "2026-08-25";
 
 export interface StripePackSpec {
-  id: "try" | "starter" | "pro" | "scale";
+  id: "micro" | "try" | "starter" | "pro" | "scale";
   label: string;
   name: string;
   usd: number;
@@ -36,6 +34,17 @@ export interface StripePackSpec {
   stripePriceId: string;
   popular?: boolean;
 }
+
+export const MPP_MICRO_PACK: StripePackSpec = {
+  id: "micro",
+  label: "$0.01 Micro",
+  name: "Holosol SuperRPC Micro Pack (200 credits)",
+  usd: 0.01,
+  cents: 1,
+  credits: 200,
+  standardReads: 100,
+  stripePriceId: "",
+};
 
 export const STRIPE_PREPAID_PACKS: readonly StripePackSpec[] = [
   {
@@ -81,27 +90,50 @@ export const STRIPE_PREPAID_PACKS: readonly StripePackSpec[] = [
   },
 ] as const;
 
+export const MPP_ALL_PACKS: readonly StripePackSpec[] = [MPP_MICRO_PACK, ...STRIPE_PREPAID_PACKS] as const;
+
+export function resolveStripePackStrict(
+  input?: { packId?: unknown; usd?: unknown; priceId?: unknown },
+  opts?: { allowMicro?: boolean }
+): { ok: true; pack: StripePackSpec } | { ok: false; error: string } {
+  const pool = opts?.allowMicro ? MPP_ALL_PACKS : STRIPE_PREPAID_PACKS;
+  const hasPackId = input?.packId !== undefined && input?.packId !== null && String(input.packId).trim() !== "";
+  const hasPriceId = input?.priceId !== undefined && input?.priceId !== null && String(input.priceId).trim() !== "";
+  const hasUsd = input?.usd !== undefined && input?.usd !== null && String(input.usd).trim() !== "";
+
+  if (!hasPackId && !hasPriceId && !hasUsd) {
+    return { ok: true, pack: STRIPE_PREPAID_PACKS[2] }; // default $29 Pro when unspecified
+  }
+  if (hasPriceId) {
+    const priceId = String(input!.priceId).trim();
+    const byPrice = pool.find((p) => p.stripePriceId && p.stripePriceId === priceId);
+    if (!byPrice) return { ok: false, error: "Invalid Stripe priceId" };
+    return { ok: true, pack: byPrice };
+  }
+  if (hasPackId) {
+    const pid = String(input!.packId).trim().toLowerCase();
+    const byId = pool.find((p) => p.id === pid || `holosol_${p.id}` === pid || `pack_${p.id}` === pid);
+    if (!byId) return { ok: false, error: `Invalid packId '${pid.slice(0, 32)}'` };
+    return { ok: true, pack: byId };
+  }
+  const usd = Number(input!.usd);
+  if (!Number.isFinite(usd) || usd <= 0) {
+    return { ok: false, error: "Invalid usd amount (must be a positive pack amount)" };
+  }
+  const byUsd = pool.find((p) => Math.abs(p.usd - usd) < 1e-6);
+  if (!byUsd) {
+    return { ok: false, error: `Unsupported pack usd amount (${usd})` };
+  }
+  return { ok: true, pack: byUsd };
+}
+
 export function resolveStripePack(input?: {
   packId?: unknown;
   usd?: unknown;
   priceId?: unknown;
 }): StripePackSpec {
-  const pid = String(input?.packId ?? "").trim().toLowerCase();
-  const priceId = String(input?.priceId ?? "").trim();
-  const usd = Number(input?.usd);
-  if (priceId) {
-    const byPrice = STRIPE_PREPAID_PACKS.find((p) => p.stripePriceId === priceId);
-    if (byPrice) return byPrice;
-  }
-  if (pid) {
-    const byId = STRIPE_PREPAID_PACKS.find((p) => p.id === pid || `holosol_${p.id}` === pid || `pack_${p.id}` === pid);
-    if (byId) return byId;
-  }
-  if (Number.isFinite(usd) && usd > 0) {
-    const byUsd = STRIPE_PREPAID_PACKS.find((p) => p.usd === usd);
-    if (byUsd) return byUsd;
-  }
-  return STRIPE_PREPAID_PACKS[2]; // default $29 Pro
+  const res = resolveStripePackStrict(input, { allowMicro: false });
+  return res.ok ? res.pack : STRIPE_PREPAID_PACKS[2];
 }
 
 // ============================================================================
@@ -253,104 +285,122 @@ export function hmacSha256B64UrlSync(secret: string, message: string): string {
 
 // ============================================================================
 // MPP (Machine Payments Protocol, draft-ryan-httpauth-payment-01)
-// Stripe cda_* deposit addresses are ONLY advertised inside MPP >= $0.01 challenges!
+// STRICT P0 SAFETY (#1223 / #1229):
+// - NEVER emit static cda_* deposit addresses.
+// - Every crypto deposit challenge MUST originate from a fresh confirmed Stripe
+//   PaymentIntent (mode: "deposit", amount >= 1 cent / 10000 atomic USDC).
 // ============================================================================
-export interface MppChallengeOptions {
-  env: GatewayEnv;
-  realm?: string;
-  pack?: StripePackSpec | null;
-  includeStripeSpt?: boolean;
-  description?: string;
-  nowMs?: number;
+export interface FreshDepositAddress {
+  method: "solana" | "tempo" | "base" | "crypto";
+  network: string;
+  address: string;
+  currency: string;
+  amountAtomic: string;
+  expiresIso: string;
 }
 
-export function buildMppWwwAuthenticateHeader(opts: MppChallengeOptions): string {
-  const realm = opts.realm || "holosol.xyz";
-  const nowMs = opts.nowMs ?? Date.now();
-  const expires = new Date(nowMs + 10 * 60_000).toISOString();
-  const profileId = opts.env.STRIPE_PROFILE_ID || DEFAULT_STRIPE_PROFILE_ID;
-  const tempoRecipient = opts.env.TEMPO_DEPOSIT_ADDRESS || DEFAULT_TEMPO_DEPOSIT_ADDRESS;
-  const solRecipient = opts.env.STRIPE_SOLANA_DEPOSIT_ADDRESS || DEFAULT_STRIPE_SOLANA_DEPOSIT_ADDRESS;
-  const secret = opts.env.MPP_SECRET_KEY || "holosol-mpp-public-stateless-v1";
+export interface MppChallengeRecord {
+  challengeId: string;
+  paymentIntentId: string;
+  packId: StripePackSpec["id"];
+  credits: number;
+  usd: number;
+  cents: number;
+  method: string;
+  depositAddress: string;
+  expiresAt: string;
+}
 
-  const makeEntry = (method: string, intent: string, reqObj: Record<string, unknown>, desc: string): string => {
-    const reqB64 = encodeB64UrlJson(reqObj);
-    const id = hmacSha256B64UrlSync(secret, [realm, method, intent, reqB64, expires].join("|"));
-    const safeDesc = desc.replace(/"/g, "'").slice(0, 120);
-    return `Payment id="${id}", realm="${realm}", method="${method}", intent="${intent}", expires="${expires}", description="${safeDesc}", request="${reqB64}"`;
+const mppMemoryChallenges = new Map<string, MppChallengeRecord>();
+const mppMemorySettled = new Map<string, { receiptHeader: string; body: Record<string, unknown> }>();
+
+export function buildMppChallengeEntry(opts: {
+  secret: string;
+  realm: string;
+  method: string;
+  intent: string;
+  expires: string;
+  description: string;
+  requestObj: Record<string, unknown>;
+}): { header: string; id: string; reqB64: string } {
+  const reqB64 = encodeB64UrlJson(opts.requestObj);
+  const id = hmacSha256B64UrlSync(
+    opts.secret,
+    [opts.realm, opts.method, opts.intent, reqB64, opts.expires].join("|")
+  );
+  const safeDesc = opts.description.replace(/"/g, "'").slice(0, 120);
+  const header = `Payment id="${id}", realm="${opts.realm}", method="${opts.method}", intent="${opts.intent}", expires="${opts.expires}", description="${safeDesc}", request="${reqB64}"`;
+  return { header, id, reqB64 };
+}
+
+function extractFreshStripeDeposits(
+  piData: Record<string, unknown>,
+  pack: StripePackSpec
+): FreshDepositAddress[] {
+  const nextAction =
+    piData.next_action && typeof piData.next_action === "object"
+      ? (piData.next_action as Record<string, unknown>)
+      : null;
+  if (!nextAction) return [];
+  const details = (nextAction.crypto_display_details ?? nextAction.deposit_details ?? nextAction) as Record<
+    string,
+    unknown
+  >;
+  const rawExp = Number(details.expires_at ?? nextAction.expires_at ?? 0);
+  const expiresIso =
+    Number.isFinite(rawExp) && rawExp > 1_700_000_000
+      ? new Date(rawExp * 1000).toISOString()
+      : new Date(Date.now() + 10 * 60_000).toISOString();
+  const minAtomic = String(Math.max(10_000, Math.round(pack.usd * 1_000_000)));
+  const out: FreshDepositAddress[] = [];
+  const addrMap =
+    details.deposit_addresses && typeof details.deposit_addresses === "object"
+      ? (details.deposit_addresses as Record<string, unknown>)
+      : null;
+
+  const pushChain = (chainKey: string, entry: unknown) => {
+    const obj = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : null;
+    const addr = typeof entry === "string" ? entry.trim() : typeof obj?.address === "string" ? obj.address.trim() : "";
+    if (!addr || addr.length < 20) return;
+    const k = chainKey.toLowerCase();
+    if (k.includes("solana")) {
+      out.push({
+        method: "solana",
+        network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        address: addr,
+        currency: USDC_MAINNET_MINT,
+        amountAtomic: typeof obj?.amount === "string" && Number(obj.amount) >= 10_000 ? obj.amount : minAtomic,
+        expiresIso,
+      });
+    } else if (k.includes("tempo")) {
+      out.push({
+        method: "tempo",
+        network: "eip155:4217",
+        address: addr,
+        currency: TEMPO_USDCE_ADDRESS,
+        amountAtomic: typeof obj?.amount === "string" && Number(obj.amount) >= 10_000 ? obj.amount : minAtomic,
+        expiresIso,
+      });
+    } else if (k.includes("base")) {
+      out.push({
+        method: "base",
+        network: "eip155:8453",
+        address: addr,
+        currency: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        amountAtomic: typeof obj?.amount === "string" && Number(obj.amount) >= 10_000 ? obj.amount : minAtomic,
+        expiresIso,
+      });
+    }
   };
 
-  const parts: string[] = [];
-  if (opts.pack && opts.includeStripeSpt && opts.pack.cents >= 50) {
-    parts.push(
-      makeEntry(
-        "stripe",
-        "charge",
-        {
-          amount: String(opts.pack.cents),
-          currency: "usd",
-          methodDetails: {
-            networkId: "stripe",
-            businessProfile: profileId,
-            paymentMethodTypes: ["card", "link", "crypto"],
-            packId: opts.pack.id,
-            credits: opts.pack.credits,
-          },
-        },
-        opts.description || `${opts.pack.name} (${opts.pack.credits.toLocaleString()} cr)`
-      )
-    );
+  if (addrMap) {
+    for (const [k, v] of Object.entries(addrMap)) pushChain(k, v);
   }
-
-  const atomicUsdc = opts.pack ? String(opts.pack.usd * 1_000_000) : "10000"; // >= $0.01 floor
-  const tempoIntent = opts.pack ? "charge" : "session";
-  parts.push(
-    makeEntry(
-      "tempo",
-      tempoIntent,
-      {
-        amount: atomicUsdc,
-        currency: TEMPO_USDCE_ADDRESS,
-        recipient: tempoRecipient,
-        ...(tempoIntent === "session" ? { unitType: "credit", suggestedDeposit: "100000" } : {}),
-        methodDetails: {
-          chainId: TEMPO_CHAIN_ID,
-          feePayer: true,
-          hostedFeePayer: true,
-          stripeProfileId: profileId,
-          ...(opts.pack ? { packId: opts.pack.id, credits: opts.pack.credits } : {}),
-        },
-      },
-      opts.description ||
-        (opts.pack
-          ? `${opts.pack.name} via Tempo USDC.e`
-          : "Holosol 14-chain SuperRPC MPP Session ($0.01 min batch settle)")
-    )
-  );
-
-  parts.push(
-    makeEntry(
-      "solana",
-      "charge",
-      {
-        amount: atomicUsdc,
-        currency: USDC_MAINNET_MINT,
-        recipient: solRecipient,
-        methodDetails: {
-          network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-          minUsd: opts.pack ? opts.pack.usd : 0.01,
-          creditsGranted: opts.pack ? opts.pack.credits : 200,
-          stripeProfileId: profileId,
-        },
-      },
-      opts.description ||
-        (opts.pack
-          ? `${opts.pack.name} via Solana USDC`
-          : "Holosol SuperRPC Solana USDC charge ($0.01 min = 200 cr)")
-    )
-  );
-
-  return parts.join(", ");
+  if (out.length === 0 && typeof details.address === "string" && details.address.trim().length >= 20) {
+    const net = String(details.network ?? "solana").toLowerCase();
+    pushChain(net, details);
+  }
+  return out;
 }
 
 // ============================================================================
@@ -421,7 +471,8 @@ async function stripeApiRequest(
   env: GatewayEnv,
   method: "GET" | "POST",
   path: string,
-  formParams?: Record<string, string>
+  formParams?: Record<string, string>,
+  stripeVersion = "2025-02-24.acacia"
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
   const key = env.STRIPE_SECRET_KEY?.trim();
   if (!key) {
@@ -433,7 +484,7 @@ async function stripeApiRequest(
   }
   const headers: Record<string, string> = {
     authorization: `Bearer ${key}`,
-    "stripe-version": "2025-02-24.acacia",
+    "stripe-version": stripeVersion,
   };
   let body: string | undefined;
   if (method === "POST" && formParams) {
@@ -474,7 +525,17 @@ export async function handleStripeCheckoutPost(
   } catch {
     body = {};
   }
-  const pack = resolveStripePack({ packId: body.packId ?? body.pack, usd: body.usd, priceId: body.priceId });
+  const resolved = resolveStripePackStrict(
+    { packId: body.packId ?? body.pack, usd: body.usd, priceId: body.priceId },
+    { allowMicro: false }
+  );
+  if (!resolved.ok) {
+    return new Response(
+      JSON.stringify({ ok: false, error: resolved.error, allowedPacks: STRIPE_PREPAID_PACKS.map((p) => p.id) }),
+      { status: 400, headers: cors }
+    );
+  }
+  const pack = resolved.pack;
   const topUpToken =
     typeof body.topUpToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(body.topUpToken.trim())
       ? body.topUpToken.trim()
@@ -615,8 +676,64 @@ export async function handleStripeClaimGet(
 }
 
 // ============================================================================
-// 2. GET / POST /api/mpp/pack (Dual-Rail MPP + x402 Prepaid Pack Purchase)
+// 2. GET / POST /api/mpp/pack (Fresh per-challenge Stripe PaymentIntent deposit + SPT)
+// STRICT P0 (#1223 / #1229):
+// - Creates a fresh Stripe PaymentIntent (mode: "deposit") BEFORE returning 402.
+// - NEVER emits static cda_* addresses.
+// - Verifies GET /v1/payment_intents/<pi_id> status === "succeeded" + idempotent KV lock.
 // ============================================================================
+const MPP_CHALLENGE_KV_PREFIX = "mpp_ch:";
+const STRIPE_PI_KV_PREFIX = "stripe_pi:";
+
+async function saveMppChallenge(env: GatewayEnv, rec: MppChallengeRecord): Promise<void> {
+  mppMemoryChallenges.set(rec.challengeId, rec);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    await env.HOLOSOL_TELEMETRY_KV
+      .put(MPP_CHALLENGE_KV_PREFIX + rec.challengeId, JSON.stringify(rec), { expirationTtl: 3600 })
+      .catch(() => {});
+  }
+}
+
+async function loadMppChallenge(env: GatewayEnv, challengeId: string): Promise<MppChallengeRecord | null> {
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(MPP_CHALLENGE_KV_PREFIX + challengeId);
+      if (raw) return JSON.parse(raw) as MppChallengeRecord;
+    } catch {
+      // fall through
+    }
+  }
+  return mppMemoryChallenges.get(challengeId) ?? null;
+}
+
+async function loadSettledStripePi(
+  env: GatewayEnv,
+  piId: string
+): Promise<{ receiptHeader: string; body: Record<string, unknown> } | null> {
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(STRIPE_PI_KV_PREFIX + piId);
+      if (raw) return JSON.parse(raw) as { receiptHeader: string; body: Record<string, unknown> };
+    } catch {
+      // fall through
+    }
+  }
+  return mppMemorySettled.get(piId) ?? null;
+}
+
+async function saveSettledStripePi(
+  env: GatewayEnv,
+  piId: string,
+  payload: { receiptHeader: string; body: Record<string, unknown> }
+): Promise<void> {
+  mppMemorySettled.set(piId, payload);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    await env.HOLOSOL_TELEMETRY_KV
+      .put(STRIPE_PI_KV_PREFIX + piId, JSON.stringify(payload), { expirationTtl: SESSION_KV_TTL_SECS })
+      .catch(() => {});
+  }
+}
+
 export async function handleMppPackRequest(
   request: Request,
   env: GatewayEnv,
@@ -633,12 +750,6 @@ export async function handleMppPackRequest(
       body = {};
     }
   }
-  const pack = resolveStripePack({
-    packId: body.packId ?? body.pack ?? url.searchParams.get("pack") ?? url.searchParams.get("packId"),
-    usd: body.usd ?? url.searchParams.get("usd"),
-    priceId: body.priceId,
-  });
-
   const exposeHdr =
     "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares";
   const baseHeaders: Record<string, string> = {
@@ -648,59 +759,91 @@ export async function handleMppPackRequest(
     "cache-control": "no-store",
   };
 
+  const resolved = resolveStripePackStrict(
+    {
+      packId: body.packId ?? body.pack ?? url.searchParams.get("pack") ?? url.searchParams.get("packId"),
+      usd: body.usd ?? url.searchParams.get("usd"),
+      priceId: body.priceId,
+    },
+    { allowMicro: true }
+  );
+  if (!resolved.ok) {
+    return new Response(
+      JSON.stringify({ ok: false, error: resolved.error, allowedPacks: MPP_ALL_PACKS.map((p) => p.id) }),
+      { status: 400, headers: baseHeaders }
+    );
+  }
+  const pack = resolved.pack;
+  const secret = env.MPP_SECRET_KEY?.trim() || "holosol-mpp-public-stateless-v1";
+  const profileId = env.STRIPE_PROFILE_ID || DEFAULT_STRIPE_PROFILE_ID;
+
+  // Retry path: Authorization: Payment <b64url>
   const authHdr = request.headers.get("authorization") ?? "";
-  const mppMatch = authHdr.match(/^Payment\s+([A-Za-z0-9\-_]+=*)$/i);
-  if (request.method === "POST" && mppMatch) {
+  if (/^Payment\b/i.test(authHdr)) {
+    const mppMatch = authHdr.match(/^Payment\s+([A-Za-z0-9\-_]+=*)$/i);
+    if (!mppMatch) {
+      return new Response(
+        JSON.stringify({ ok: false, error: "Malformed Authorization: Payment credential" }),
+        { status: 402, headers: baseHeaders }
+      );
+    }
     const cred = decodeB64UrlJson<{
       challenge?: { id?: string; method?: string; intent?: string; realm?: string; request?: string; expires?: string };
       payload?: { spt?: string; shared_payment_granted_token?: string; token?: string; txHash?: string; txSig?: string };
     }>(mppMatch[1]);
     if (!cred || !cred.challenge || !cred.payload) {
       return new Response(
-        JSON.stringify({ ok: false, error: "Malformed MPP Payment credential" }),
-        { status: 400, headers: baseHeaders }
+        JSON.stringify({ ok: false, error: "Malformed MPP Payment credential payload" }),
+        { status: 402, headers: baseHeaders }
       );
     }
     const ch = cred.challenge;
     const method = String(ch.method ?? "").toLowerCase();
-    const secret = env.MPP_SECRET_KEY || "holosol-mpp-public-stateless-v1";
-    if (ch.id && ch.request && ch.expires) {
-      const expectedId = hmacSha256B64UrlSync(
-        secret,
-        [ch.realm || "holosol.xyz", method, ch.intent || "charge", ch.request, ch.expires].join("|")
+    if (!ch.id || !ch.request || !ch.expires) {
+      return new Response(
+        JSON.stringify({ ok: false, error: "Incomplete MPP challenge fields" }),
+        { status: 402, headers: baseHeaders }
       );
-      if (ch.id !== expectedId) {
-        return new Response(
-          JSON.stringify({ ok: false, error: "Invalid MPP challenge HMAC" }),
-          { status: 402, headers: { ...baseHeaders, "www-authenticate": buildMppWwwAuthenticateHeader({ env, pack, includeStripeSpt: true }) } }
-        );
-      }
-      if (Date.parse(ch.expires) < Date.now()) {
-        return new Response(
-          JSON.stringify({ ok: false, error: "Expired MPP challenge" }),
-          { status: 402, headers: { ...baseHeaders, "www-authenticate": buildMppWwwAuthenticateHeader({ env, pack, includeStripeSpt: true }) } }
-        );
-      }
+    }
+    const expectedId = hmacSha256B64UrlSync(
+      secret,
+      [ch.realm || "holosol.xyz", method, ch.intent || "charge", ch.request, ch.expires].join("|")
+    );
+    if (ch.id !== expectedId) {
+      return new Response(
+        JSON.stringify({ ok: false, error: "Invalid MPP challenge HMAC" }),
+        { status: 402, headers: baseHeaders }
+      );
+    }
+    if (!Number.isFinite(Date.parse(ch.expires)) || Date.parse(ch.expires) < Date.now()) {
+      return new Response(
+        JSON.stringify({ ok: false, error: "Expired MPP challenge" }),
+        { status: 402, headers: baseHeaders }
+      );
     }
 
+    // Path A: Stripe SPT (>= $0.50 packs)
     if (method === "stripe") {
+      if (pack.cents < 50) {
+        return new Response(
+          JSON.stringify({ ok: false, error: "Stripe SPT requires amount >= $0.50" }),
+          { status: 400, headers: baseHeaders }
+        );
+      }
       const spt = String(cred.payload.spt ?? cred.payload.shared_payment_granted_token ?? cred.payload.token ?? "").trim();
       if (!spt || spt.length < 8) {
         return new Response(
           JSON.stringify({ ok: false, error: "Missing Stripe shared_payment_granted_token (spt)" }),
-          { status: 400, headers: baseHeaders }
+          { status: 402, headers: baseHeaders }
         );
       }
-      const idempKey = `mpp_spt:${sha256HexSync(`${pack.id}:${spt}`).slice(0, 24)}`;
-      if (env.HOLOSOL_TELEMETRY_KV) {
-        const cached = await env.HOLOSOL_TELEMETRY_KV.get(idempKey).catch(() => null);
-        if (cached) {
-          const parsed = JSON.parse(cached) as { receiptHeader: string; body: Record<string, unknown> };
-          return new Response(JSON.stringify(parsed.body), {
-            status: 200,
-            headers: { ...baseHeaders, "payment-receipt": parsed.receiptHeader },
-          });
-        }
+      const idempKey = `spt_${sha256HexSync(`${pack.id}:${spt}`).slice(0, 24)}`;
+      const existing = await loadSettledStripePi(env, idempKey);
+      if (existing) {
+        return new Response(JSON.stringify({ ...existing.body, idempotent: true }), {
+          status: 200,
+          headers: { ...baseHeaders, "payment-receipt": existing.receiptHeader },
+        });
       }
       const piRes = await stripeApiRequest(env, "POST", "/v1/payment_intents", {
         amount: String(pack.cents),
@@ -716,7 +859,7 @@ export async function handleMppPackRequest(
       if (!piRes.ok || piRes.data.status !== "succeeded") {
         return new Response(
           JSON.stringify({ ok: false, error: safeStripeErrMsg(piRes.data, "Stripe SPT charge failed") }),
-          { status: 402, headers: { ...baseHeaders, "www-authenticate": buildMppWwwAuthenticateHeader({ env, pack, includeStripeSpt: true }) } }
+          { status: 402, headers: baseHeaders }
         );
       }
       const piId = String(piRes.data.id ?? `pi_${crypto.randomUUID().slice(0, 12)}`);
@@ -738,12 +881,88 @@ export async function handleMppPackRequest(
         currency: "usd",
       };
       const receiptHeader = encodeB64UrlJson(receiptObj);
-      const outBody = { ok: true, protocol: "mpp", packId: pack.id, receipt: receiptObj, ...minted };
-      if (env.HOLOSOL_TELEMETRY_KV) {
-        await env.HOLOSOL_TELEMETRY_KV
-          .put(idempKey, JSON.stringify({ receiptHeader, body: outBody }), { expirationTtl: SESSION_KV_TTL_SECS })
-          .catch(() => {});
+      const outBody = { ok: true, protocol: "mpp", packId: pack.id, paymentIntentId: piId, receipt: receiptObj, ...minted };
+      await saveSettledStripePi(env, idempKey, { receiptHeader, body: outBody });
+      await saveSettledStripePi(env, piId, { receiptHeader, body: outBody });
+      return new Response(JSON.stringify(outBody), {
+        status: 200,
+        headers: { ...baseHeaders, "payment-receipt": receiptHeader },
+      });
+    }
+
+    // Path B: Fresh Stripe Deposit-Mode PaymentIntent verification (solana / tempo / base)
+    if (method === "solana" || method === "tempo" || method === "base" || method === "crypto") {
+      const rec = await loadMppChallenge(env, ch.id);
+      if (!rec) {
+        return new Response(
+          JSON.stringify({ ok: false, error: "Unknown or expired MPP deposit challenge" }),
+          { status: 402, headers: baseHeaders }
+        );
       }
+      const existing = await loadSettledStripePi(env, rec.paymentIntentId);
+      if (existing) {
+        return new Response(JSON.stringify({ ...existing.body, idempotent: true }), {
+          status: 200,
+          headers: { ...baseHeaders, "payment-receipt": existing.receiptHeader },
+        });
+      }
+      const piCheck = await stripeApiRequest(
+        env,
+        "GET",
+        `/v1/payment_intents/${encodeURIComponent(rec.paymentIntentId)}`,
+        undefined,
+        STRIPE_CRYPTO_PREVIEW_VERSION
+      );
+      if (!piCheck.ok) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: safeStripeErrMsg(piCheck.data, "Unable to verify Stripe PaymentIntent"),
+            paymentIntentId: rec.paymentIntentId,
+          }),
+          { status: 402, headers: baseHeaders }
+        );
+      }
+      const piStatus = String(piCheck.data.status ?? "");
+      const amtReceived = Number(piCheck.data.amount_received ?? piCheck.data.amount ?? 0);
+      if (piStatus !== "succeeded" || !Number.isFinite(amtReceived) || amtReceived < rec.cents) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: `Stripe PaymentIntent not yet succeeded (status=${piStatus})`,
+            paymentIntentId: rec.paymentIntentId,
+            status: piStatus,
+          }),
+          { status: 402, headers: baseHeaders }
+        );
+      }
+      const minted = await mintPrepaidSessionKey({
+        env,
+        runtime,
+        credits: rec.credits,
+        usd: rec.usd,
+        sourceChain: `mpp-${method}`,
+        payerLabel: `mpp:${rec.paymentIntentId}`,
+        topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
+      });
+      const receiptObj = {
+        status: "success",
+        method,
+        reference: rec.paymentIntentId,
+        timestamp: new Date().toISOString(),
+        amount: String(Math.round(rec.usd * 1_000_000)),
+        currency: method === "tempo" ? TEMPO_USDCE_ADDRESS : USDC_MAINNET_MINT,
+      };
+      const receiptHeader = encodeB64UrlJson(receiptObj);
+      const outBody = {
+        ok: true,
+        protocol: "mpp",
+        packId: rec.packId,
+        paymentIntentId: rec.paymentIntentId,
+        receipt: receiptObj,
+        ...minted,
+      };
+      await saveSettledStripePi(env, rec.paymentIntentId, { receiptHeader, body: outBody });
       return new Response(JSON.stringify(outBody), {
         status: 200,
         headers: { ...baseHeaders, "payment-receipt": receiptHeader },
@@ -751,28 +970,134 @@ export async function handleMppPackRequest(
     }
 
     return new Response(
-      JSON.stringify({
-        ok: false,
-        error: `MPP method '${method}' settlement requires on-chain tx proof via /x402/claim or Stripe SPT on /api/mpp/pack`,
-      }),
-      {
-        status: 402,
-        headers: {
-          ...baseHeaders,
-          "www-authenticate": buildMppWwwAuthenticateHeader({ env, pack, includeStripeSpt: true }),
-        },
-      }
+      JSON.stringify({ ok: false, error: `Unsupported MPP method '${method}'` }),
+      { status: 402, headers: baseHeaders }
     );
   }
 
-  // Unpaid GET/POST /api/mpp/pack -> emit BOTH WWW-Authenticate: Payment (MPP) AND PAYMENT-REQUIRED (x402)
-  const wwwAuth = buildMppWwwAuthenticateHeader({
+  // Unpaid GET/POST /api/mpp/pack -> Create & confirm fresh Stripe PaymentIntent (mode: "deposit") FIRST!
+  const depositPiRes = await stripeApiRequest(
     env,
-    realm: "holosol.xyz",
-    pack,
-    includeStripeSpt: true,
-    description: `${pack.name} (365d sliding TTL, 14 chains)`,
-  });
+    "POST",
+    "/v1/payment_intents",
+    {
+      amount: String(pack.cents),
+      currency: "usd",
+      confirm: "true",
+      "payment_method_types[0]": "crypto",
+      "payment_method_data[type]": "crypto",
+      "payment_method_options[crypto][mode]": "deposit",
+      "metadata[mpp_pack_id]": pack.id,
+      "metadata[credits]": String(pack.credits),
+    },
+    STRIPE_CRYPTO_PREVIEW_VERSION
+  );
+
+  const challengeParts: string[] = [];
+  const issuedDeposits: Array<{ method: string; network: string; address: string; amountAtomic: string; expires: string; challengeId: string }> = [];
+  let stripeDepositError: string | null = null;
+  let paymentIntentId: string | null = null;
+
+  if (depositPiRes.ok && typeof depositPiRes.data.id === "string") {
+    paymentIntentId = depositPiRes.data.id;
+    const deposits = extractFreshStripeDeposits(depositPiRes.data, pack);
+    for (const dep of deposits) {
+      const built = buildMppChallengeEntry({
+        secret,
+        realm: "holosol.xyz",
+        method: dep.method,
+        intent: "charge",
+        expires: dep.expiresIso,
+        description: `${pack.name} via ${dep.method} deposit`,
+        requestObj: {
+          amount: dep.amountAtomic,
+          currency: dep.currency,
+          recipient: dep.address,
+          methodDetails: {
+            network: dep.network,
+            paymentIntentId,
+            stripeProfileId: profileId,
+            packId: pack.id,
+            credits: pack.credits,
+          },
+        },
+      });
+      await saveMppChallenge(env, {
+        challengeId: built.id,
+        paymentIntentId,
+        packId: pack.id,
+        credits: pack.credits,
+        usd: pack.usd,
+        cents: pack.cents,
+        method: dep.method,
+        depositAddress: dep.address,
+        expiresAt: dep.expiresIso,
+      });
+      challengeParts.push(built.header);
+      issuedDeposits.push({
+        method: dep.method,
+        network: dep.network,
+        address: dep.address,
+        amountAtomic: dep.amountAtomic,
+        expires: dep.expiresIso,
+        challengeId: built.id,
+      });
+    }
+    if (deposits.length === 0) {
+      stripeDepositError = "Stripe PaymentIntent created without next_action deposit addresses (fail-closed: zero static fallback)";
+    }
+  } else {
+    stripeDepositError = safeStripeErrMsg(
+      depositPiRes.data,
+      `Stripe crypto deposit PaymentIntent failed (HTTP ${depositPiRes.status})`
+    );
+  }
+
+  // Also include Stripe SPT challenge when pack >= $0.50
+  if (pack.cents >= 50) {
+    const sptExp = new Date(Date.now() + 10 * 60_000).toISOString();
+    const sptChallenge = buildMppChallengeEntry({
+      secret,
+      realm: "holosol.xyz",
+      method: "stripe",
+      intent: "charge",
+      expires: sptExp,
+      description: `${pack.name} via Stripe SPT`,
+      requestObj: {
+        amount: String(pack.cents),
+        currency: "usd",
+        methodDetails: {
+          networkId: "stripe",
+          businessProfile: profileId,
+          paymentMethodTypes: ["card", "link", "crypto"],
+          packId: pack.id,
+          credits: pack.credits,
+        },
+      },
+    });
+    challengeParts.unshift(sptChallenge.header);
+  }
+
+  // FAIL-CLOSED: if neither a fresh Stripe deposit address nor SPT is available, return 503 cleanly!
+  if (challengeParts.length === 0) {
+    return new Response(
+      JSON.stringify(
+        {
+          ok: false,
+          protocol: "mpp",
+          error: stripeDepositError || "Fresh Stripe deposit PaymentIntent unavailable (fail-closed)",
+          selectedPack: pack,
+          paymentIntentId,
+          stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
+        },
+        null,
+        2
+      ),
+      { status: 503, headers: baseHeaders }
+    );
+  }
+
+  const wwwAuth = challengeParts.join(", ");
   const quote = quoteRpcPayload(
     [{ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }],
     false,
@@ -787,7 +1112,7 @@ export async function handleMppPackRequest(
       ...quote,
       totalCredits: pack.credits,
       feePerCallUsd: pack.usd,
-      usdcMicroAmount: pack.usd * 1_000_000,
+      usdcMicroAmount: Math.round(pack.usd * 1_000_000),
     },
     `https://holosol.xyz/api/mpp/pack?pack=${pack.id}`,
     `mpp_pack_${pack.id}`,
@@ -812,13 +1137,13 @@ export async function handleMppPackRequest(
         protocol: "mpp+x402",
         error: `Payment Required: ${pack.label} ($${pack.usd} = ${pack.credits.toLocaleString()} credits, 365d TTL)`,
         selectedPack: pack,
-        packs: STRIPE_PREPAID_PACKS,
+        paymentIntentId,
+        deposits: issuedDeposits,
+        ...(stripeDepositError ? { stripeDepositError } : {}),
         mpp: {
           spec: "draft-ryan-httpauth-payment-01",
-          methods: ["stripe", "tempo", "solana"],
-          businessProfile: env.STRIPE_PROFILE_ID || DEFAULT_STRIPE_PROFILE_ID,
-          tempoDepositAddress: env.TEMPO_DEPOSIT_ADDRESS || DEFAULT_TEMPO_DEPOSIT_ADDRESS,
-          solanaDepositAddress: env.STRIPE_SOLANA_DEPOSIT_ADDRESS || DEFAULT_STRIPE_SOLANA_DEPOSIT_ADDRESS,
+          mode: "fresh-payment-intent-deposit",
+          businessProfile: profileId,
         },
         stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
         acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",

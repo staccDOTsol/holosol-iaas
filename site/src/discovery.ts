@@ -106,7 +106,7 @@ export function withDiscoveryHeaders(
 
 export function buildAgentCard(env: GatewayEnv, pricing: DynamicPricingSnapshot) {
   return {
-    protocolVersion: "0.3.0",
+    protocolVersion: "1.0.0",
     preferredTransport: "HTTP+JSON",
     supportedInterfaces: [
       { url: "https://holosol.xyz/a2a", protocolBinding: "JSONRPC", protocolVersion: "1.0" },
@@ -362,7 +362,7 @@ export async function handleA2aPost(
     const summaryText =
       `Holosol x402 v2 SuperRPC LIVE: 14 chains (Solana + 13 EVM), $${pricing.effectiveCostPer1k.toFixed(2)}/1k reads ` +
       `($${pricing.liveUsdPerCredit.toFixed(6)}/cr), Solana slot #${fb.slot || "live"}, toroSOL NAV ${navStr}, ` +
-      `Stripe/USDC keys (/pricing), MPP (/api/mpp/pack), ACP (/acp/checkout_sessions), UCP (/.well-known/ucp), OpenRPC (rpc.discover), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
+      `Stripe/USDC keys (/pricing), ACP (/acp/checkout_sessions), UCP (/.well-known/ucp), OpenRPC (rpc.discover), Zero-SDK claim (/x402/claim -> /s/<token>), MCP (/mcp), Pulse (/pulse), HX402 CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D.` +
       (userText ? ` Query: ${userText}` : "");
 
     const taskObj: Record<string, unknown> = {

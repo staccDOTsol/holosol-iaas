@@ -30,9 +30,6 @@
     "TREASURY_SOL": "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
     "TREASURY_EVM": "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
     "STRIPE_PROFILE_ID": "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm",
-    "TEMPO_DEPOSIT_ADDRESS": "0x496bbc96b4859ad9824849f0de8a23a28ff73a3c",
-    "STRIPE_SOLANA_DEPOSIT_ADDRESS": "FwsFqzjWC7orL3pJ2GvsZz6EYEVm43zY613pGzByy2GB",
-    "STRIPE_BASE_DEPOSIT_ADDRESS": "0xe0cbfebb17e1749476055a74a2d54c6d998b062b",
     "REPO_AGAVE": "https://github.com/staccDOTsol/agave",
     "REPO_IAAS": "https://github.com/staccDOTsol/holosol-iaas",
     "FLEET_NODES": "[{\"name\":\"holosol-lt-1\",\"region\":\"LT-Siauliai\",\"url\":\"https://lt1.holosol.xyz\",\"hourlyBurnEur\":0.2652,\"mode\":\"active\"},{\"name\":\"holosol-chi-1\",\"region\":\"US-Chicago\",\"url\":\"https://chi1.holosol.xyz\",\"hourlyBurnEur\":0.3264,\"mode\":\"active\"},{\"name\":\"holosol-fra-1\",\"region\":\"DE-Frankfurt\",\"url\":\"https://holosol.xyz\",\"hourlyBurnEur\":2.567,\"mode\":\"standby\"}]"

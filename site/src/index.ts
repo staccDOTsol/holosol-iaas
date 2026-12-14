@@ -2354,7 +2354,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
         <span class="pill mut-p">$${p.liveUsdPerCredit.toFixed(5)} / cr</span>
         <span class="pill">5 FREE READS / 10M</span>
       </div>
-      <div class="key-rails">HTTP 402 v2 + MPP (<code>WWW-Authenticate: Payment</code>) on Solana + Base + X Layer USDt0 + Tempo. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + OpenRPC + MCP &amp; A2A.</div>
+      <div class="key-rails">HTTP 402 v2 on Solana + Base + X Layer USDt0 + 11 EVM chains. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + OpenRPC + MCP &amp; A2A.</div>
       <div class="key-cta-row">
         <button id="x402-probe-card-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
         <a class="d-link" href="${escHtml(ideLinks.cursorUrl)}">+ Cursor MCP</a>
@@ -4179,6 +4179,8 @@ async function routeRequest(
       "x-holosol-source",
       "mcp-session-id",
       "mcp-protocol-version",
+      "a2a-version",
+      "x-a2a-extensions",
     ]) {
       const val = request.headers.get(hName);
       if (val) fwdHeaders.set(hName, val);
@@ -5264,7 +5266,6 @@ async function routeRequest(
             claimEndpoint: "https://holosol.xyz/x402/claim",
             stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
             stripeClaimEndpoint: "https://holosol.xyz/api/stripe/claim",
-            mppPackEndpoint: "https://holosol.xyz/api/mpp/pack",
             acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",
             ucpProfile: "https://holosol.xyz/.well-known/ucp",
             sessionUrlTemplate: "https://holosol.xyz/s/<token>",

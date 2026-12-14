@@ -3921,7 +3921,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rCard = await worker.fetch(new Request("https://holosol.xyz/.well-known/agent-card.json"), envFull);
       expect(rCard.status).toBe(200);
       const card = (await rCard.json()) as Record<string, unknown>;
-      expect(card.protocolVersion).toBe("0.3.0");
+      expect(card.protocolVersion).toBe("1.0.0");
       expect(card.preferredTransport).toBe("HTTP+JSON");
       expect(card.securitySchemes).toBeTruthy();
       expect(Array.isArray(card.additionalInterfaces)).toBe(true);
@@ -4528,12 +4528,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       STRIPE_SECRET_KEY: "rk_test_mock_holosol_1234567890",
       MPP_SECRET_KEY: "mpp_test_secret_hmac_key_123456",
       STRIPE_PROFILE_ID: "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm",
-      TEMPO_DEPOSIT_ADDRESS: "0x496bbc96b4859ad9824849f0de8a23a28ff73a3c",
-      STRIPE_SOLANA_DEPOSIT_ADDRESS: "FwsFqzjWC7orL3pJ2GvsZz6EYEVm43zY613pGzByy2GB",
     };
 
     const origFetch = globalThis.fetch;
     let stripePiCalls = 0;
+    let mockDepositPiShouldFail = false;
+    let mockDepositPiSucceeded = false;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://api.stripe.com/v1/checkout/sessions" && init?.method === "POST") {
@@ -4548,14 +4548,57 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         });
       }
       if (url === "https://api.stripe.com/v1/payment_intents" && init?.method === "POST") {
+        const bodyStr = typeof init.body === "string" ? init.body : "";
         stripePiCalls += 1;
+        if (bodyStr.includes("payment_method_options%5Bcrypto%5D%5Bmode%5D=deposit")) {
+          if (mockDepositPiShouldFail) {
+            return Response.json({ error: { message: "crypto deposit preview disabled" } }, { status: 400 });
+          }
+          const isMicro = bodyStr.includes("amount=1&");
+          return Response.json({
+            id: `pi_dep_holosol_${stripePiCalls}`,
+            status: "requires_action",
+            amount: isMicro ? 1 : 2900,
+            currency: "usd",
+            next_action: {
+              type: "crypto_display_details",
+              crypto_display_details: {
+                expires_at: Math.floor(Date.now() / 1000) + 600,
+                deposit_addresses: {
+                  solana: { address: `FreshSolPiAddr${stripePiCalls}11111111111111111111111111` },
+                },
+              },
+            },
+          });
+        }
         return Response.json({ id: `pi_test_holosol_${stripePiCalls}`, status: "succeeded", amount: 2900, currency: "usd" });
+      }
+      if (url.startsWith("https://api.stripe.com/v1/payment_intents/pi_dep_holosol_") && init?.method === "GET") {
+        return Response.json({
+          id: url.split("/").pop(),
+          status: mockDepositPiSucceeded ? "succeeded" : "requires_action",
+          amount: 1,
+          amount_received: mockDepositPiSucceeded ? 1 : 0,
+          currency: "usd",
+        });
       }
       return Response.json({ ok: true });
     }) as typeof fetch;
 
     try {
-      // 1. Stripe Direct Checkout + idempotent claim -> 365d universal /s/<token>
+      // 1. Stripe Direct Checkout fuzz fail-closed (400) + valid checkout + idempotent claim -> 365d /s/<token>
+      for (const badBody of [{ packId: "evil_pack" }, { usd: -5 }, { priceId: "price_fake_123" }]) {
+        const rBad = await worker.fetch(
+          new Request("https://holosol.xyz/api/stripe/checkout", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(badBody),
+          }),
+          stripeEnv
+        );
+        expect(rBad.status).toBe(400);
+      }
+
       const rCs = await worker.fetch(
         new Request("https://holosol.xyz/api/stripe/checkout", {
           method: "POST",
@@ -4593,7 +4636,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jClaim2.idempotent).toBe(true);
       expect(jClaim2.sessionToken).toBe(jClaim1.sessionToken);
 
-      // 2. Dual-Rail MPP + x402 on /rpc and /api/mpp/pack (PayAI payTo NEVER uses Stripe cda_*)
+      // 2. P0 #1223/#1229: /rpc is clean x402 v2 (NO unverified WWW-Authenticate, NO static cda_* addresses, X Layer USDt0 present)
       const rRpc402 = await worker.fetch(
         new Request("https://holosol.xyz/rpc", {
           method: "POST",
@@ -4603,26 +4646,82 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         stripeEnv
       );
       expect(rRpc402.status).toBe(402);
-      const wwwAuth = rRpc402.headers.get("www-authenticate") ?? "";
-      expect(wwwAuth).toContain('Payment id="');
-      expect(wwwAuth).toContain('method="tempo"');
-      expect(wwwAuth).toContain('method="solana"');
-      expect(rRpc402.headers.get("access-control-expose-headers")).toContain("WWW-Authenticate");
-      expect(rRpc402.headers.get("access-control-expose-headers")).toContain("Payment-Receipt");
+      expect(rRpc402.headers.get("www-authenticate")).toBeNull();
       const prHdr = rRpc402.headers.get(HEADER_PAYMENT_REQUIRED)!;
       expect(prHdr.length).toBeLessThanOrEqual(8192);
       const decodedPr = decodeHeaderJson<{ accepts: Array<{ network: string; asset: string; payTo: string }> }>(prHdr);
-      expect(decodedPr.accepts.some((a) => a.payTo === stripeEnv.STRIPE_SOLANA_DEPOSIT_ADDRESS)).toBe(false);
-      expect(decodedPr.accepts.some((a) => a.payTo === stripeEnv.TEMPO_DEPOSIT_ADDRESS)).toBe(false);
+      expect(decodedPr.accepts.some((a) => a.payTo === "FwsFqzjWC7orL3pJ2GvsZz6EYEVm43zY613pGzByy2GB")).toBe(false);
+      expect(decodedPr.accepts.some((a) => a.payTo === "0x496bbc96b4859ad9824849f0de8a23a28ff73a3c")).toBe(false);
       expect(
         decodedPr.accepts.some((a) => a.network === "eip155:196" && a.asset === "0x779Ded0c9e1022225f8E0630b35a9b54bE713736")
       ).toBe(true);
 
+      // 2b. Fresh PaymentIntent (mode: "deposit") on /api/mpp/pack ($0.01 micro + $29 pro) & fail-closed on Stripe error
+      mockDepositPiShouldFail = true;
+      const rMicroFailClosed = await worker.fetch(new Request("https://holosol.xyz/api/mpp/pack?pack=micro"), stripeEnv);
+      expect(rMicroFailClosed.status).toBe(503);
+      expect(rMicroFailClosed.headers.get("www-authenticate")).toBeNull();
+      const failBody = await rMicroFailClosed.text();
+      expect(failBody).not.toContain("FwsFqzjW");
+      expect(failBody).not.toContain("0x496bbc96");
+
+      mockDepositPiShouldFail = false;
+      const rMicro402 = await worker.fetch(new Request("https://holosol.xyz/api/mpp/pack?pack=micro"), stripeEnv);
+      expect(rMicro402.status).toBe(402);
+      const microWww = rMicro402.headers.get("www-authenticate") ?? "";
+      expect(microWww).toContain('method="solana"');
+      expect(microWww).not.toContain("FwsFqzjW");
+      const mMicro = microWww.match(/Payment id="([^"]+)", realm="([^"]+)", method="solana", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      expect(mMicro).toBeTruthy();
+      const microCred = btoa(
+        JSON.stringify({
+          challenge: { id: mMicro![1], realm: mMicro![2], method: "solana", intent: mMicro![3], expires: mMicro![4], request: mMicro![5] },
+          payload: { txSig: "sig_pending" },
+        })
+      ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      // Before PaymentIntent succeeds -> MUST fail closed 402!
+      mockDepositPiSucceeded = false;
+      const rMicroPending = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Payment ${microCred}` },
+          body: JSON.stringify({ packId: "micro" }),
+        }),
+        stripeEnv
+      );
+      expect(rMicroPending.status).toBe(402);
+      // After PaymentIntent succeeds -> mints /s/<token> + idempotent on replay!
+      mockDepositPiSucceeded = true;
+      const rMicroPaid = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Payment ${microCred}` },
+          body: JSON.stringify({ packId: "micro" }),
+        }),
+        stripeEnv
+      );
+      expect(rMicroPaid.status).toBe(200);
+      expect(rMicroPaid.headers.get("payment-receipt")).toBeTruthy();
+      const jMicroPaid = (await rMicroPaid.json()) as { ok: boolean; sessionToken: string; creditsGranted: number };
+      expect(jMicroPaid.ok).toBe(true);
+      expect(jMicroPaid.creditsGranted).toBe(200);
+
+      // Forged Authorization: Payment MUST fail closed 402!
+      const rForgedMpp = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Payment garbage_not_valid" },
+          body: JSON.stringify({ packId: "pro" }),
+        }),
+        stripeEnv
+      );
+      expect(rForgedMpp.status).toBe(402);
+
+      // Pro pack SPT flow
       const rMppPack402 = await worker.fetch(new Request("https://holosol.xyz/api/mpp/pack?pack=pro"), stripeEnv);
       expect(rMppPack402.status).toBe(402);
       const mppWww = rMppPack402.headers.get("www-authenticate") ?? "";
       expect(mppWww).toContain('method="stripe"');
-      expect(mppWww).toContain('method="tempo"');
       expect(mppWww).toContain('method="solana"');
 
       // Extract stripe challenge & pay via Authorization: Payment <b64url>
