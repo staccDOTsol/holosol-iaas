@@ -7,15 +7,17 @@ import {
   SessionLedgerEntry,
 } from "./x402";
 import { sha256HexSync } from "./stripe-commerce";
-import { recordRailFunnelDelta } from "./funnel-do";
+import { claimTrialKeyInDo, recordRailFunnelDelta } from "./funnel-do";
 
 export const TRIAL_KEY_CREDITS = 100; // $0.005 value = 50 standard Solana/EVM RPC or aichat.fyi calls
 export const TRIAL_KEY_STANDARD_CALLS = 50;
 export const TRIAL_KEY_TTL_SECS = 86_400; // 24h TTL
-export const TRIAL_KEY_GLOBAL_HOURLY_CAP = 500;
+export const TRIAL_KEY_GLOBAL_HOURLY_CAP = 100;
+export const TRIAL_KEY_ASN_HOURLY_CAP = 10;
 
 const TRIAL_KEY_IP_KV_PREFIX = "trial_key_ip:";
 const TRIAL_KEY_GLOBAL_HR_PREFIX = "trial_key_global_hr:";
+const TRIAL_KEY_ASN_HR_PREFIX = "trial_key_asn_hr:";
 
 const PREVIEW_CRAWLER_UA_RE =
   /whatsapp|facebookexternalhit|facebot|twitterbot|discordbot|slackbot|telegrambot|linkedinbot|googlebot|bingbot|baiduspider|yandexbot|duckduckbot|applebot|bytespider|gptbot|claudebot|ccbot|semrushbot|ahrefsbot|mj12bot|pinterestbot|embedly|vkshare|outbrain|quora link preview/i;
@@ -32,10 +34,12 @@ interface TrialIpRecord {
 
 const memTrialByIp = new Map<string, TrialIpRecord>();
 const memGlobalHourly = new Map<number, number>();
+const memAsnHourly = new Map<string, number>();
 
 export function resetTrialKeyStateForTest(): void {
   memTrialByIp.clear();
   memGlobalHourly.clear();
+  memAsnHourly.clear();
 }
 
 export function isBlockedCrawlerOrPreviewUa(ua: string): boolean {
@@ -46,12 +50,59 @@ export function isScannerOrProbeUa(ua: string): boolean {
   return SCANNER_PROBE_UA_RE.test(ua || "");
 }
 
+export function normalizeTrialClientIp(rawIp: string): string {
+  const cleaned = (rawIp || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!cleaned || cleaned === "anon") return "anon";
+  // Strip IPv6 zone index if present
+  const ip = cleaned.split("%")[0];
+  // Handle IPv4-mapped IPv6 (e.g. ::ffff:198.51.100.1)
+  const mapped = ip.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (mapped) return mapped[1];
+  // IPv6: expand compressed form and collapse to /48 prefix (first 3 hextets) to defeat /64 and /56 sybil rotation
+  if (ip.includes(":")) {
+    let work = ip;
+    const v4Tail = work.match(/:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4Tail) {
+      const hi = ((Number(v4Tail[1]) << 8) | Number(v4Tail[2])).toString(16);
+      const lo = ((Number(v4Tail[3]) << 8) | Number(v4Tail[4])).toString(16);
+      work = work.slice(0, v4Tail.index) + `:${hi}:${lo}`;
+    }
+    const parts = work.split("::");
+    if (parts.length <= 2) {
+      const left = parts[0] ? parts[0].split(":").filter(Boolean) : [];
+      const right = parts.length === 2 && parts[1] ? parts[1].split(":").filter(Boolean) : [];
+      const missing = Math.max(0, 8 - left.length - right.length);
+      const full = [...left, ...Array(missing).fill("0"), ...right]
+        .slice(0, 8)
+        .map((h) => h.padStart(4, "0"));
+      if (full.length === 8) {
+        if (full.slice(0, 5).join(":") === "0000:0000:0000:0000:0000" && full[5] === "ffff") {
+          const n1 = parseInt(full[6], 16);
+          const n2 = parseInt(full[7], 16);
+          return `${(n1 >> 8) & 255}.${n1 & 255}.${(n2 >> 8) & 255}.${n2 & 255}`;
+        }
+        return `${full[0]}:${full[1]}:${full[2]}::/48`;
+      }
+    }
+  }
+  return ip.slice(0, 80);
+}
+
 function getTrialClientIp(request: Request): string {
   const cf = request.headers.get("cf-connecting-ip");
-  if (cf && cf.trim()) return cf.trim().slice(0, 80);
+  if (cf && cf.trim()) return normalizeTrialClientIp(cf);
   const xff = request.headers.get("x-forwarded-for");
-  if (xff && xff.trim()) return xff.split(",")[0].trim().slice(0, 80);
+  if (xff && xff.trim()) return normalizeTrialClientIp(xff.split(",")[0]);
   return "anon";
+}
+
+function getTrialClientAsn(request: Request): string {
+  const cfObj = (request as Request & { cf?: { asn?: number | string } }).cf;
+  if (cfObj && cfObj.asn !== undefined && cfObj.asn !== null) {
+    const s = String(cfObj.asn).trim();
+    if (/^\d{1,10}$/.test(s)) return s;
+  }
+  return "";
 }
 
 export interface TrialKeyIssueResult {
@@ -162,6 +213,42 @@ async function checkAndBumpGlobalHourlyTrialCap(
   return { allowed: true, retryAfterSecs: 0, count: next };
 }
 
+async function checkAndBumpAsnHourlyTrialCap(
+  env: GatewayEnv,
+  asn: string,
+  nowMs: number,
+  cap = TRIAL_KEY_ASN_HOURLY_CAP
+): Promise<{ allowed: boolean; retryAfterSecs: number; count: number }> {
+  if (!asn) return { allowed: true, retryAfterSecs: 0, count: 0 };
+  const hourBucket = Math.floor(nowMs / 3_600_000);
+  const memKey = `${asn}:${hourBucket}`;
+  const kvKey = `${TRIAL_KEY_ASN_HR_PREFIX}${asn}:${hourBucket}`;
+  let count = memAsnHourly.get(memKey) ?? 0;
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(kvKey);
+      if (raw) {
+        const kvVal = Number(raw);
+        if (Number.isFinite(kvVal) && kvVal > count) count = kvVal;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const secsLeft = Math.max(1, Math.ceil(((hourBucket + 1) * 3_600_000 - nowMs) / 1000));
+  if (count >= cap) {
+    return { allowed: false, retryAfterSecs: secsLeft, count };
+  }
+  const next = count + 1;
+  memAsnHourly.set(memKey, next);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    await env.HOLOSOL_TELEMETRY_KV
+      .put(kvKey, String(next), { expirationTtl: Math.max(60, secsLeft + 120) })
+      .catch(() => {});
+  }
+  return { allowed: true, retryAfterSecs: 0, count: next };
+}
+
 export async function issueOrReuseTrialKey(params: {
   request: Request;
   env: GatewayEnv;
@@ -169,11 +256,15 @@ export async function issueOrReuseTrialKey(params: {
   affinityChainSlug?: string;
   nowMs?: number;
   globalHourlyCap?: number;
+  asnHourlyCap?: number;
 }): Promise<TrialKeyIssueResult | TrialKeyRateLimitedResult> {
   const { request, env, runtime, affinityChainSlug } = params;
   const nowMs = params.nowMs ?? Date.now();
   const ip = getTrialClientIp(request);
   const ipHash = sha256HexSync(ip).slice(0, 24);
+  const asn = getTrialClientAsn(request);
+  const globalCap = params.globalHourlyCap ?? TRIAL_KEY_GLOBAL_HOURLY_CAP;
+  const asnCap = params.asnHourlyCap ?? TRIAL_KEY_ASN_HOURLY_CAP;
 
   const existingRec = await loadTrialIpRecord(env, ipHash);
   if (existingRec && existingRec.expiresAtMs > nowMs) {
@@ -200,22 +291,82 @@ export async function issueOrReuseTrialKey(params: {
     };
   }
 
-  const capRes = await checkAndBumpGlobalHourlyTrialCap(
-    env,
+  const proposedToken = `hs_trial_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  // Prefer strongly consistent single-writer Durable Object claim gate when FUNNEL_DO is bound
+  const doClaim = await claimTrialKeyInDo(env, {
+    ipHash,
+    asn,
+    proposedToken,
     nowMs,
-    params.globalHourlyCap ?? TRIAL_KEY_GLOBAL_HOURLY_CAP
-  );
-  if (!capRes.allowed) {
-    return {
-      ok: false,
-      rateLimited: true,
-      retryAfterSecs: capRes.retryAfterSecs,
-      error: "Hourly free trial key cap reached; upgrade at https://holosol.xyz/pricing ($1+ card/USDC) or pay per call via x402.",
-    };
+    ttlSecs: TRIAL_KEY_TTL_SECS,
+    globalCap,
+    asnCap,
+  });
+
+  if (doClaim) {
+    if (!doClaim.ok) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterSecs: doClaim.retryAfterSecs,
+        error:
+          doClaim.reason === "asn_hourly_cap"
+            ? "Network hourly free trial key cap reached; upgrade at https://holosol.xyz/pricing ($1+ card/USDC) or pay per call via x402."
+            : "Hourly free trial key cap reached; upgrade at https://holosol.xyz/pricing ($1+ card/USDC) or pay per call via x402.",
+      };
+    }
+    if (doClaim.idempotent) {
+      await saveTrialIpRecord(env, ipHash, {
+        token: doClaim.token,
+        createdAtMs: doClaim.createdAtMs,
+        expiresAtMs: doClaim.expiresAtMs,
+      });
+      const sess = await loadSessionByToken(env, runtime, doClaim.token);
+      const urls = buildSessionUrls(doClaim.token, "https://holosol.xyz");
+      const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
+      const evmSessionUrl = isEvm && affinityChainSlug ? urls.evmUrls[affinityChainSlug] : undefined;
+      return {
+        ok: true,
+        idempotent: true,
+        trialKey: doClaim.token,
+        sessionToken: doClaim.token,
+        sessionUrl: evmSessionUrl ?? urls.rpcUrl,
+        rpcUrl: urls.rpcUrl,
+        ...(evmSessionUrl ? { evmSessionUrl } : {}),
+        evmUrls: urls.evmUrls,
+        credits: TRIAL_KEY_CREDITS,
+        creditsRemaining: sess ? sess.credits : TRIAL_KEY_CREDITS,
+        standardCalls: TRIAL_KEY_STANDARD_CALLS,
+        ttlSecs: Math.max(0, Math.ceil((doClaim.expiresAtMs - nowMs) / 1000)),
+        expiresAt: new Date(doClaim.expiresAtMs).toISOString(),
+        upgradeUrl: "https://holosol.xyz/pricing",
+        mppUrl: "https://holosol.xyz/api/mpp/pack",
+      };
+    }
+  } else {
+    // Fallback when FUNNEL_DO is not bound (unit tests / local dev)
+    const asnRes = await checkAndBumpAsnHourlyTrialCap(env, asn, nowMs, asnCap);
+    if (!asnRes.allowed) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterSecs: asnRes.retryAfterSecs,
+        error: "Network hourly free trial key cap reached; upgrade at https://holosol.xyz/pricing ($1+ card/USDC) or pay per call via x402.",
+      };
+    }
+    const capRes = await checkAndBumpGlobalHourlyTrialCap(env, nowMs, globalCap);
+    if (!capRes.allowed) {
+      return {
+        ok: false,
+        rateLimited: true,
+        retryAfterSecs: capRes.retryAfterSecs,
+        error: "Hourly free trial key cap reached; upgrade at https://holosol.xyz/pricing ($1+ card/USDC) or pay per call via x402.",
+      };
+    }
   }
 
-  const token = `hs_trial_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
-  const expiresAtMs = nowMs + TRIAL_KEY_TTL_SECS * 1000;
+  const token = doClaim && doClaim.ok ? doClaim.token : proposedToken;
+  const expiresAtMs = doClaim && doClaim.ok ? doClaim.expiresAtMs : nowMs + TRIAL_KEY_TTL_SECS * 1000;
   const session: SessionLedgerEntry = {
     token,
     payer: `free-trial:${ipHash.slice(0, 12)}`,
@@ -262,43 +413,56 @@ export async function build402FreeTrialOffer(params: {
   affinityChainSlug?: string;
   nowMs?: number;
 }): Promise<FreeTrial402Offer> {
-  const ua = params.request.headers.get("user-agent") ?? "";
+  const { request, env, runtime, affinityChainSlug } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const ua = request.headers.get("user-agent") ?? "";
   const staticOffer: FreeTrial402Offer = {
     credits: TRIAL_KEY_CREDITS,
     standardCalls: TRIAL_KEY_STANDARD_CALLS,
     claimUrl: "https://holosol.xyz/api/trial-key",
     upgradeUrl: "https://holosol.xyz/pricing",
     mppUrl: "https://holosol.xyz/api/mpp/pack",
-    note: "POST https://holosol.xyz/api/trial-key for 50 free calls (100 cr, 24h TTL); upgrade at /pricing ($1+ card/USDC) or pay per call via x402",
+    note: "POST https://holosol.xyz/api/trial-key for 50 free calls (100 cr, 24h TTL) or send X-Holosol-Trial: 1 for 5 free read calls; upgrade at /pricing ($1+ card/USDC) or pay per call via x402",
   };
-  // Never burn free trial quota on link-preview bots, crawlers, or automated x402/uptime scanners
+  // Never burn free trial quota or KV writes on passive 402s, link-preview bots, crawlers, or automated scanners.
+  // Only surface an already-claimed trial key if this IP previously opted in via POST /api/trial-key.
   if (isBlockedCrawlerOrPreviewUa(ua) || isScannerOrProbeUa(ua)) {
     return staticOffer;
   }
-  const issued = await issueOrReuseTrialKey(params);
-  if (!issued.ok) {
+  const ip = getTrialClientIp(request);
+  if (!ip || ip === "anon") {
     return staticOffer;
   }
-  if (issued.creditsRemaining <= 0) {
+  const ipHash = sha256HexSync(ip).slice(0, 24);
+  const existingRec = await loadTrialIpRecord(env, ipHash);
+  if (!existingRec || existingRec.expiresAtMs <= nowMs) {
+    return staticOffer;
+  }
+  const sess = await loadSessionByToken(env, runtime, existingRec.token);
+  const creditsRemaining = sess ? sess.credits : 0;
+  if (creditsRemaining <= 0) {
     return {
       credits: TRIAL_KEY_CREDITS,
       creditsRemaining: 0,
       standardCalls: TRIAL_KEY_STANDARD_CALLS,
-      trialKey: issued.trialKey,
+      trialKey: existingRec.token,
       claimUrl: "https://holosol.xyz/api/trial-key",
       upgradeUrl: "https://holosol.xyz/pricing",
       mppUrl: "https://holosol.xyz/api/mpp/pack",
       note: "Free 50-call trial credits used; upgrade at /pricing ($1+ card/USDC), POST /api/mpp/pack, or pay per call via x402",
     };
   }
+  const urls = buildSessionUrls(existingRec.token, "https://holosol.xyz");
+  const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
+  const evmSessionUrl = isEvm && affinityChainSlug ? urls.evmUrls[affinityChainSlug] : undefined;
   return {
     credits: TRIAL_KEY_CREDITS,
-    creditsRemaining: issued.creditsRemaining,
+    creditsRemaining,
     standardCalls: TRIAL_KEY_STANDARD_CALLS,
-    trialKey: issued.trialKey,
-    sessionUrl: issued.sessionUrl,
-    ...(issued.evmSessionUrl ? { evmSessionUrl: issued.evmSessionUrl } : {}),
-    expiresAt: issued.expiresAt,
+    trialKey: existingRec.token,
+    sessionUrl: evmSessionUrl ?? urls.rpcUrl,
+    ...(evmSessionUrl ? { evmSessionUrl } : {}),
+    expiresAt: new Date(existingRec.expiresAtMs).toISOString(),
     claimUrl: "https://holosol.xyz/api/trial-key",
     upgradeUrl: "https://holosol.xyz/pricing",
     mppUrl: "https://holosol.xyz/api/mpp/pack",
@@ -359,6 +523,7 @@ export async function handleTrialKeyRequest(
           standardCalls: TRIAL_KEY_STANDARD_CALLS,
           ttlSecs: TRIAL_KEY_TTL_SECS,
           globalHourlyCap: TRIAL_KEY_GLOBAL_HOURLY_CAP,
+          asnHourlyCap: TRIAL_KEY_ASN_HOURLY_CAP,
           usage: {
             mint: "curl -s -X POST https://holosol.xyz/api/trial-key",
             solanaRpc: "https://holosol.xyz/s/<trialKey>",
@@ -382,9 +547,9 @@ export async function handleTrialKeyRequest(
   }
 
   const ua = request.headers.get("user-agent") ?? "";
-  if (isBlockedCrawlerOrPreviewUa(ua)) {
+  if (isBlockedCrawlerOrPreviewUa(ua) || isScannerOrProbeUa(ua)) {
     return new Response(
-      JSON.stringify({ ok: false, error: "Automated link-preview and crawler user-agents cannot claim free trial keys." }),
+      JSON.stringify({ ok: false, error: "Automated link-preview, scanner, and crawler user-agents cannot claim free trial keys." }),
       { status: 403, headers: cors }
     );
   }

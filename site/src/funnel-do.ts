@@ -358,10 +358,26 @@ function syncTrialMetricsFromRailFunnel(runtime: EdgeRuntime): void {
   runtime.railFunnel.trial.trialConvertedToPaid = runtime.trialMetrics.trialConvertedToPaid;
 }
 
+export interface TrialClaimDoRequest {
+  ipHash: string;
+  asn?: string;
+  proposedToken: string;
+  nowMs: number;
+  ttlSecs: number;
+  globalCap: number;
+  asnCap: number;
+}
+
+export type TrialClaimDoResult =
+  | { ok: true; idempotent: boolean; token: string; createdAtMs: number; expiresAtMs: number }
+  | { ok: false; rateLimited: true; reason: "global_hourly_cap" | "asn_hourly_cap"; retryAfterSecs: number };
+
 export class HolosolFunnelDO {
   private readonly state: DurableObjectStateLike;
   private initializedSql = false;
   private memFallback: Record<string, number> = {};
+  private memTrialClaims = new Map<string, { token: string; createdAtMs: number; expiresAtMs: number }>();
+  private memTrialBuckets = new Map<string, { count: number; expiresAtMs: number }>();
   private startedAtIso: string | null = null;
 
   constructor(state: DurableObjectStateLike) {
@@ -378,9 +394,107 @@ export class HolosolFunnelDO {
       sql.exec(
         "CREATE TABLE IF NOT EXISTS rail_meta (key TEXT PRIMARY KEY, val TEXT NOT NULL)"
       );
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS trial_ip_claims (ip_hash TEXT PRIMARY KEY, token TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)"
+      );
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS trial_rate_buckets (bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)"
+      );
       this.initializedSql = true;
     }
     return true;
+  }
+
+  private claimTrialKeyAtomic(req: TrialClaimDoRequest): TrialClaimDoResult {
+    const { ipHash, proposedToken, nowMs, ttlSecs, globalCap, asnCap } = req;
+    const asn = (req.asn ?? "").trim();
+    const hourBucket = Math.floor(nowMs / 3_600_000);
+    const bucketExpiresMs = (hourBucket + 1) * 3_600_000 + 120_000;
+    const secsLeft = Math.max(1, Math.ceil(((hourBucket + 1) * 3_600_000 - nowMs) / 1000));
+    const globalKey = `global:${hourBucket}`;
+    const asnKey = asn ? `asn:${asn}:${hourBucket}` : "";
+    const expiresAtMs = nowMs + ttlSecs * 1000;
+
+    if (this.ensureSqlTables()) {
+      const sql = this.state.storage.sql!;
+      const existing = sql
+        .exec("SELECT token, created_at_ms, expires_at_ms FROM trial_ip_claims WHERE ip_hash = ?", ipHash)
+        .toArray();
+      if (existing.length > 0 && Number(existing[0].expires_at_ms ?? 0) > nowMs) {
+        return {
+          ok: true,
+          idempotent: true,
+          token: String(existing[0].token),
+          createdAtMs: Number(existing[0].created_at_ms),
+          expiresAtMs: Number(existing[0].expires_at_ms),
+        };
+      }
+      const gRows = sql.exec("SELECT count FROM trial_rate_buckets WHERE bucket_key = ?", globalKey).toArray();
+      const gCount = gRows.length > 0 ? Number(gRows[0].count ?? 0) : 0;
+      if (gCount >= globalCap) {
+        return { ok: false, rateLimited: true, reason: "global_hourly_cap", retryAfterSecs: secsLeft };
+      }
+      if (asnKey) {
+        const aRows = sql.exec("SELECT count FROM trial_rate_buckets WHERE bucket_key = ?", asnKey).toArray();
+        const aCount = aRows.length > 0 ? Number(aRows[0].count ?? 0) : 0;
+        if (aCount >= asnCap) {
+          return { ok: false, rateLimited: true, reason: "asn_hourly_cap", retryAfterSecs: secsLeft };
+        }
+      }
+      sql.exec(
+        "INSERT INTO trial_ip_claims (ip_hash, token, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(ip_hash) DO UPDATE SET token = excluded.token, created_at_ms = excluded.created_at_ms, expires_at_ms = excluded.expires_at_ms",
+        ipHash,
+        proposedToken,
+        nowMs,
+        expiresAtMs
+      );
+      sql.exec(
+        "INSERT INTO trial_rate_buckets (bucket_key, count, expires_at_ms) VALUES (?, 1, ?) ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1, expires_at_ms = excluded.expires_at_ms",
+        globalKey,
+        bucketExpiresMs
+      );
+      if (asnKey) {
+        sql.exec(
+          "INSERT INTO trial_rate_buckets (bucket_key, count, expires_at_ms) VALUES (?, 1, ?) ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1, expires_at_ms = excluded.expires_at_ms",
+          asnKey,
+          bucketExpiresMs
+        );
+      }
+      sql.exec("DELETE FROM trial_ip_claims WHERE expires_at_ms <= ?", nowMs);
+      sql.exec("DELETE FROM trial_rate_buckets WHERE expires_at_ms <= ?", nowMs);
+      return { ok: true, idempotent: false, token: proposedToken, createdAtMs: nowMs, expiresAtMs };
+    }
+
+    const existing = this.memTrialClaims.get(ipHash);
+    if (existing && existing.expiresAtMs > nowMs) {
+      return { ok: true, idempotent: true, ...existing };
+    }
+    const gRec = this.memTrialBuckets.get(globalKey);
+    const gCount = gRec && gRec.expiresAtMs > nowMs ? gRec.count : 0;
+    if (gCount >= globalCap) {
+      return { ok: false, rateLimited: true, reason: "global_hourly_cap", retryAfterSecs: secsLeft };
+    }
+    if (asnKey) {
+      const aRec = this.memTrialBuckets.get(asnKey);
+      const aCount = aRec && aRec.expiresAtMs > nowMs ? aRec.count : 0;
+      if (aCount >= asnCap) {
+        return { ok: false, rateLimited: true, reason: "asn_hourly_cap", retryAfterSecs: secsLeft };
+      }
+    }
+    this.memTrialClaims.set(ipHash, { token: proposedToken, createdAtMs: nowMs, expiresAtMs });
+    this.memTrialBuckets.set(globalKey, { count: gCount + 1, expiresAtMs: bucketExpiresMs });
+    if (asnKey) {
+      const aRec = this.memTrialBuckets.get(asnKey);
+      const aCount = aRec && aRec.expiresAtMs > nowMs ? aRec.count : 0;
+      this.memTrialBuckets.set(asnKey, { count: aCount + 1, expiresAtMs: bucketExpiresMs });
+    }
+    for (const [k, v] of this.memTrialClaims) {
+      if (v.expiresAtMs <= nowMs) this.memTrialClaims.delete(k);
+    }
+    for (const [k, v] of this.memTrialBuckets) {
+      if (v.expiresAtMs <= nowMs) this.memTrialBuckets.delete(k);
+    }
+    return { ok: true, idempotent: false, token: proposedToken, createdAtMs: nowMs, expiresAtMs };
   }
 
   private async ensureStartedAt(): Promise<string> {
@@ -518,6 +632,19 @@ export class HolosolFunnelDO {
       const snap = await this.applyOps(body.deltas, body.floors);
       return Response.json(snap, { status: 200 });
     }
+    if (request.method === "POST" && url.pathname === "/trial-claim") {
+      let body: TrialClaimDoRequest | null = null;
+      try {
+        body = (await request.json()) as TrialClaimDoRequest;
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 });
+      }
+      if (!body || typeof body.ipHash !== "string" || typeof body.proposedToken !== "string") {
+        return Response.json({ ok: false, error: "missing ipHash/proposedToken" }, { status: 400 });
+      }
+      const res = this.claimTrialKeyAtomic(body);
+      return Response.json(res, { status: 200 });
+    }
     if (request.method === "GET" && url.pathname === "/snapshot") {
       const [startedAt, flat] = await Promise.all([this.ensureStartedAt(), this.readAllFlat()]);
       const snap: CumulativeRailFunnelSnapshot = {
@@ -534,6 +661,34 @@ export class HolosolFunnelDO {
 
 export function resetFunnelDoSeedFlagForTest(): void {
   // Clean v2 DO baseline does not seed pre-v2 smoke-test KV counts
+}
+
+export async function claimTrialKeyInDo(
+  env: GatewayEnv,
+  req: TrialClaimDoRequest
+): Promise<TrialClaimDoResult | null> {
+  if (!env.FUNNEL_DO) return null;
+  try {
+    const stub = env.FUNNEL_DO.get(env.FUNNEL_DO.idFromName(FUNNEL_DO_GLOBAL_NAME));
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 800);
+    try {
+      const res = await stub.fetch("https://funnel-do/trial-claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(req),
+        signal: ac.signal,
+      });
+      if (res.ok) {
+        return (await res.json()) as TrialClaimDoResult;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Fall back to KV/memory gate if DO transiently unavailable
+  }
+  return null;
 }
 
 export async function recordRailFunnelDelta(

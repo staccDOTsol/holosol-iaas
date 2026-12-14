@@ -63,7 +63,7 @@ import {
   verifyWithFacilitatorPool,
 } from "./facilitators";
 import { cancelExpiredUnpaidMppIntents, resetMppFloodStateForTest } from "./stripe-commerce";
-import { issueOrReuseTrialKey, resetTrialKeyStateForTest } from "./trial-keys";
+import { issueOrReuseTrialKey, normalizeTrialClientIp, resetTrialKeyStateForTest } from "./trial-keys";
 import {
   HolosolFunnelDO,
   readCumulativeRailFunnel,
@@ -3908,7 +3908,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         };
       };
       expect(j402Loop.feedbackLoop.onchain.hx402Mint).toBe("CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D");
-      expect(j402Loop.feedbackLoop.x402.originsCount).toBe(13);
+      expect(j402Loop.feedbackLoop.x402.originsCount).toBe(19);
       expect(j402Loop.feedbackLoop.x402.rails).toContain("base-usdc");
       expect(j402Loop.feedbackLoop.ui.loopUrl).toBe("https://holosol.xyz/pulse/api/loop");
 
@@ -5523,10 +5523,18 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jDocs.credits).toBe(100);
       expect(jDocs.standardCalls).toBe(50);
       expect(jDocs.ttlSecs).toBe(86_400);
-      expect(jDocs.globalHourlyCap).toBe(500);
+      expect(jDocs.globalHourlyCap).toBe(100);
 
-      // 2. Crawler / link-preview UAs rejected with 403 on POST /api/trial-key
-      for (const badUa of ["WhatsApp/2.23.20.0", "Googlebot/2.1", "Discordbot/2.0", "Twitterbot/1.0", "FacebookExternalHit/1.1"]) {
+      // 2. Crawler, link-preview, and scanner UAs rejected with 403 on POST /api/trial-key
+      for (const badUa of [
+        "WhatsApp/2.23.20.0",
+        "Googlebot/2.1",
+        "Discordbot/2.0",
+        "Twitterbot/1.0",
+        "FacebookExternalHit/1.1",
+        "x402scan-crawler/1.0",
+        "holosol-combos/1 (stacc-fleet)",
+      ]) {
         const rBot = await worker.fetch(
           new Request("https://holosol.xyz/api/trial-key", {
             method: "POST",
@@ -5585,9 +5593,10 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jMint2.trialKey).toBe(jMint1.trialKey);
       expect(jMint2.creditsRemaining).toBe(100);
 
-      // 4. Unpaid POST /rpc & /evm/base stay STRICTLY HTTP 402 with @x402 header==body accepts,
-      // auto-minting freeTrial.sessionUrl for normal external UAs and emitting static claimUrl for scanners/crawlers
-      const r402Ext = await worker.fetch(
+      // 4. Unpaid POST /rpc & /evm/base stay STRICTLY HTTP 402 with @x402 header==body accepts.
+      // Passive 402s NEVER auto-mint a new trial key (zero KV burn / zero sybil metric inflation);
+      // they return static claimUrl for fresh IPs and only surface sessionUrl if that IP already opted in via POST /api/trial-key.
+      const r402Fresh = await worker.fetch(
         new Request("https://holosol.xyz/rpc", {
           method: "POST",
           headers: { "content-type": "application/json", "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.202" },
@@ -5595,39 +5604,40 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         }),
         envTrial
       );
-      expect(r402Ext.status).toBe(402);
-      expect(r402Ext.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
-      const prHdrRaw = r402Ext.headers.get(HEADER_PAYMENT_REQUIRED) ?? "";
+      expect(r402Fresh.status).toBe(402);
+      expect(r402Fresh.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
+      const prHdrRaw = r402Fresh.headers.get(HEADER_PAYMENT_REQUIRED) ?? "";
       expect(prHdrRaw.length).toBeGreaterThan(100);
       expect(prHdrRaw.length).toBeLessThanOrEqual(8192);
       const prHdr = decodeHeaderJson(prHdrRaw) as { accepts: unknown[] };
-      const j402Ext = (await r402Ext.json()) as {
+      const j402Fresh = (await r402Fresh.json()) as {
         accepts: unknown[];
         freeTrialHeader: string;
         freeTrial: { credits: number; standardCalls: number; trialKey?: string; sessionUrl?: string; claimUrl: string; upgradeUrl: string; mppUrl: string };
       };
-      expect(j402Ext.accepts).toEqual(prHdr.accepts);
-      expect(j402Ext.freeTrialHeader).toBe("X-Holosol-Trial: 1");
-      expect(j402Ext.freeTrial.credits).toBe(100);
-      expect(j402Ext.freeTrial.standardCalls).toBe(50);
-      expect(j402Ext.freeTrial.trialKey).toMatch(/^hs_trial_[0-9a-f]{24}$/);
-      expect(j402Ext.freeTrial.sessionUrl).toBe(`https://holosol.xyz/s/${j402Ext.freeTrial.trialKey}`);
-      expect(r402Ext.headers.get("x-holosol-trial-url")).toBe(j402Ext.freeTrial.sessionUrl);
-      expect(r402Ext.headers.get("x-holosol-trial-header")).toBe("X-Holosol-Trial: 1");
+      expect(j402Fresh.accepts).toEqual(prHdr.accepts);
+      expect(j402Fresh.freeTrialHeader).toBe("X-Holosol-Trial: 1");
+      expect(j402Fresh.freeTrial.credits).toBe(100);
+      expect(j402Fresh.freeTrial.standardCalls).toBe(50);
+      expect(j402Fresh.freeTrial.trialKey).toBeUndefined();
+      expect(j402Fresh.freeTrial.sessionUrl).toBeUndefined();
+      expect(j402Fresh.freeTrial.claimUrl).toBe("https://holosol.xyz/api/trial-key");
+      expect(r402Fresh.headers.get("x-holosol-trial-url")).toBe("https://holosol.xyz/api/trial-key");
+      expect(r402Fresh.headers.get("x-holosol-trial-header")).toBe("X-Holosol-Trial: 1");
 
-      // EVM /evm/base 402 from same IP reuses the SAME trial key with Base EVM sessionUrl
+      // After explicit opt-in from IP 198.51.100.201 (minted above), subsequent 402s (including /evm/base) surface their existing trial key
       const r402Base = await worker.fetch(
         new Request("https://holosol.xyz/evm/base", {
           method: "POST",
-          headers: { "content-type": "application/json", "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.202" },
+          headers: { "content-type": "application/json", "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.201" },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
         }),
         envTrial
       );
       expect(r402Base.status).toBe(402);
       const j402Base = (await r402Base.json()) as { freeTrial: { trialKey?: string; sessionUrl?: string } };
-      expect(j402Base.freeTrial.trialKey).toBe(j402Ext.freeTrial.trialKey);
-      expect(j402Base.freeTrial.sessionUrl).toBe(`https://holosol.xyz/s/${j402Ext.freeTrial.trialKey}/evm/base`);
+      expect(j402Base.freeTrial.trialKey).toBe(jMint1.trialKey);
+      expect(j402Base.freeTrial.sessionUrl).toBe(`https://holosol.xyz/s/${jMint1.trialKey}/evm/base`);
 
       // Scanner / crawler 402 returns static claimUrl ONLY (does NOT auto-mint a trial key!)
       for (const scanUa of ["x402scan-crawler/1.0", "WhatsApp/2.23", "holosol-combos/1 (stacc-fleet)"]) {
@@ -5676,7 +5686,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         funnel: { external: { settled_200: number }; trial: { trialKeysIssued: number; trialCallsServed: number; trialConvertedToPaid: number } };
       };
       expect(jFunnelAfter.funnel.external.settled_200).toBe(settledBefore);
-      expect(jFunnelAfter.trial.trialKeysIssued).toBeGreaterThanOrEqual(2);
+      // Only the 1 explicit POST /api/trial-key minted a key (passive 402s minted 0!)
+      expect(jFunnelAfter.trial.trialKeysIssued).toBe(1);
       expect(jFunnelAfter.trial.trialCallsServed).toBe(trialCallsBefore + 1);
       expect(jFunnelAfter.funnel.trial).toEqual(jFunnelAfter.trial);
 
@@ -5720,6 +5731,61 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         expect(cap3.rateLimited).toBe(true);
         expect(cap3.retryAfterSecs).toBeGreaterThan(0);
       }
+
+      // 7b. Anti-sybil: IPv6 /48 normalization collapses distinct /64 addresses into ONE key
+      expect(normalizeTrialClientIp("2001:db8:abcd:0001::1")).toBe("2001:0db8:abcd::/48");
+      expect(normalizeTrialClientIp("2001:db8:abcd:ffff::99")).toBe("2001:0db8:abcd::/48");
+      expect(normalizeTrialClientIp("::ffff:198.51.100.7")).toBe("198.51.100.7");
+      const rtSybil = createEdgeRuntime();
+      resetTrialKeyStateForTest();
+      const v6a = await issueOrReuseTrialKey({
+        request: new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": "2001:db8:abcd:1::1" } }),
+        env: TEST_ENV,
+        runtime: rtSybil,
+      });
+      const v6b = await issueOrReuseTrialKey({
+        request: new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": "2001:db8:abcd:ffff::42" } }),
+        env: TEST_ENV,
+        runtime: rtSybil,
+      });
+      expect(v6a.ok && v6b.ok && v6b.idempotent && v6b.trialKey === v6a.trialKey).toBe(true);
+
+      // 7c. Anti-sybil: per-ASN hourly cap blocks multi-IP datacenter farms
+      const reqWithAsn = (ip: string, asn: number) => {
+        const r = new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": ip } });
+        Object.defineProperty(r, "cf", { value: { asn } });
+        return r;
+      };
+      const asn1 = await issueOrReuseTrialKey({ request: reqWithAsn("203.0.113.1", 14061), env: TEST_ENV, runtime: rtSybil, asnHourlyCap: 2 });
+      const asn2 = await issueOrReuseTrialKey({ request: reqWithAsn("203.0.113.2", 14061), env: TEST_ENV, runtime: rtSybil, asnHourlyCap: 2 });
+      const asn3 = await issueOrReuseTrialKey({ request: reqWithAsn("203.0.113.3", 14061), env: TEST_ENV, runtime: rtSybil, asnHourlyCap: 2 });
+      expect(asn1.ok).toBe(true);
+      expect(asn2.ok).toBe(true);
+      expect(asn3.ok).toBe(false);
+
+      // 7d. Anti-sybil: concurrent parallel burst through HolosolFunnelDO returns ONE single token (0 race double-mint)
+      const doInst = new HolosolFunnelDO({ storage: {} });
+      const envDoTrial: GatewayEnv = {
+        ...TEST_ENV,
+        FUNNEL_DO: {
+          idFromName: () => "global",
+          get: () => ({ fetch: (inp, init) => doInst.fetch(new Request(inp, init)) }),
+        },
+      };
+      resetTrialKeyStateForTest();
+      const rtRace = createEdgeRuntime();
+      const burst = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          issueOrReuseTrialKey({
+            request: new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": "198.51.100.77" } }),
+            env: envDoTrial,
+            runtime: rtRace,
+          })
+        )
+      );
+      const tokens = new Set(burst.map((b) => (b.ok ? b.trialKey : "ERR")));
+      expect(tokens.size).toBe(1);
+      expect(burst.filter((b) => b.ok && !b.idempotent).length).toBe(1);
 
       // 8. GET /privacy (200 text/html, Link header, zero dashes, listed in /sitemap.xml)
       const rPriv = await worker.fetch(new Request("https://holosol.xyz/privacy"), envTrial);
