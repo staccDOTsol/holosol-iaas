@@ -31,6 +31,6 @@
     "TREASURY_EVM": "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
     "REPO_AGAVE": "https://github.com/staccDOTsol/agave",
     "REPO_IAAS": "https://github.com/staccDOTsol/holosol-iaas",
-    "FLEET_NODES": "[{\"name\":\"holosol-lt-1\",\"region\":\"LT-Siauliai\",\"url\":\"https://lt1.holosol.xyz\",\"hourlyBurnEur\":0.2652,\"mode\":\"active\"},{\"name\":\"holosol-chi-1\",\"region\":\"US-Chicago\",\"url\":\"https://chi1.holosol.xyz\",\"hourlyBurnEur\":0.3264,\"mode\":\"active\"},{\"name\":\"holosol-fra-1\",\"region\":\"DE-Frankfurt\",\"url\":\"https://fra1.holosol.xyz\",\"hourlyBurnEur\":2.567,\"mode\":\"standby\"}]"
+    "FLEET_NODES": "[{\"name\":\"holosol-lt-1\",\"region\":\"LT-Siauliai\",\"url\":\"https://lt1.holosol.xyz\",\"hourlyBurnEur\":0.2652,\"mode\":\"active\"},{\"name\":\"holosol-chi-1\",\"region\":\"US-Chicago\",\"url\":\"https://chi1.holosol.xyz\",\"hourlyBurnEur\":0.3264,\"mode\":\"active\"},{\"name\":\"holosol-fra-1\",\"region\":\"DE-Frankfurt\",\"url\":\"https://holosol.xyz\",\"hourlyBurnEur\":2.567,\"mode\":\"standby\"}]"
   }
 }

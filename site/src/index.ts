@@ -419,7 +419,7 @@ const DEFAULT_FLEET_NODES: FleetNodeConfig[] = [
   {
     name: "holosol-fra-1",
     region: "DE-Frankfurt",
-    url: "https://fra1.holosol.xyz",
+    url: "https://holosol.xyz",
     hourlyBurnEur: 2.567,
     mode: "standby",
     spec: "Scale Leaf (standby)",
