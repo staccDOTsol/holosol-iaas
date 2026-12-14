@@ -1,5 +1,7 @@
 # Holosol IaaS: Day-1 x402 v2 Solana & 13-Chain EVM SuperRPC, Reth E8 Archive & 1-Click Cherry Bare Metal
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-staccdotsol-holosol-iaas-6913aed7/badge.svg)](https://www.tensorblock.co/mcp/servers/github-staccdotsol-holosol-iaas-6913aed7)
+
 [![Live Site](https://img.shields.io/badge/holosol.xyz-LIVE_x402_RPC-10e5a0?style=flat-square)](https://holosol.xyz)
 [![Live Pulse](https://img.shields.io/badge/holosol.xyz%2Fpulse-LIVE_TELEMETRY-0ea5e9?style=flat-square)](https://holosol.xyz/pulse)
 [![x402 Manifest](https://img.shields.io/badge/holosol.xyz-/.well--known/x402.json-0ea5e9?style=flat-square)](https://holosol.xyz/.well-known/x402.json)
