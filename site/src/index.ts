@@ -4703,6 +4703,12 @@ async function routeRequest(
               revUsdPerHr: stats.pmf.external.revUsdPerHr,
               projected24hUsd: stats.pmf.external.projected24hUsd,
               challenges402PerHr: stats.pmf.external.challenges402PerHr,
+              x402Callers402PerHr: Number(
+                ((stats.pmf.external.challenges402PerHr * (stats.funnel.x402SharePct ?? 0)) / 100).toFixed(1)
+              ),
+              scrapers402PerHr: Number(
+                ((stats.pmf.external.challenges402PerHr * (stats.funnel.scraperSharePct ?? 0)) / 100).toFixed(1)
+              ),
               challenges402Rps: stats.pmf.external.challenges402Rps,
               paidCallsPerHr: stats.pmf.external.paidCallsPerHr,
               activeCallersPerHr: stats.pmf.external.activeCallersPerHr,

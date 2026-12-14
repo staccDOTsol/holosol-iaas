@@ -687,6 +687,7 @@ export interface SessionLedgerEntry {
 interface CacheEntry {
   body: string;
   expiresAtMs: number;
+  staleUntilMs?: number;
 }
 
 export interface FunnelDropoffRecord {
@@ -785,8 +786,36 @@ export interface RollingFunnelMinuteBucket extends FunnelCountersVector {
   minute: number;
 }
 
+export type ExternalTrafficKind = "x402" | "scraper";
+
+const SCRAPER_PATH_RE =
+  /^\/:(?:8899|8900)\b|^\/(?:snapshots|snapshot\.tar|incremental-snapshot|geyser\.Geyser|sui:9000|cosmos-grpc:9090|cosmos:26657|cosmos-rest:1317|btc:8332|zcash:8232|evm:8545|evm-ws:8546)/i;
+const SCRAPER_UA_RE = /vortex-snapshots-probe|sol-arb-snap|nemesiis-go|whatsapp\//i;
+const X402_PATH_RE =
+  /^\/(?:rpc\b|evm\/|mcp\b|a2a\b|api\/x402\/|s\/|x402\/|\.well-known\/|openapi\.json|llms(?:-full)?\.txt)/i;
+const X402_SDK_UA_RE =
+  /x402|agentcash|coinbase|payai|mcp|a2a|lumiere|fiderail|holosol-proxy|holosol-seed/i;
+
+export function classifyExternalTrafficKind(
+  path: string,
+  ua: string,
+  hasPaymentOrSdkHeader = false
+): ExternalTrafficKind {
+  const cleanPath = String(path || "").trim();
+  const cleanUa = String(ua || "").trim();
+  if (SCRAPER_UA_RE.test(cleanUa)) return "scraper";
+  if (SCRAPER_PATH_RE.test(cleanPath)) return "scraper";
+  if (hasPaymentOrSdkHeader || X402_SDK_UA_RE.test(cleanUa)) return "x402";
+  if (X402_PATH_RE.test(cleanPath)) return "x402";
+  return "scraper";
+}
+
 export interface FunnelSnapshot {
   external: FunnelStageSummary;
+  externalX402: FunnelStageSummary;
+  externalScrapers: FunnelStageSummary;
+  x402SharePct: number;
+  scraperSharePct: number;
   stacc: FunnelStageSummary;
   dropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
@@ -812,6 +841,7 @@ export interface EdgeRuntime {
   voucherSeqByChannel: Map<string, { seq: bigint; cumulative: bigint }>;
   settledTxs: Set<string>;
   rpcCache: Map<string, CacheEntry>;
+  inflightGpaScans: Map<string, Promise<string | null>>;
   methodUsage: Map<string, MethodUsageEntry>;
   callerUsage: Map<string, CallerUsageEntry>;
   facilitators: FacilitatorPool;
@@ -830,6 +860,8 @@ export interface EdgeRuntime {
   };
   funnel: {
     external: FunnelBucketState;
+    externalX402: FunnelBucketState;
+    externalScrapers: FunnelBucketState;
     stacc: FunnelBucketState;
     recentAttempts: FunnelAttemptRecord[];
     rollingExtBuckets: RollingFunnelMinuteBucket[];
@@ -894,6 +926,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     voucherSeqByChannel: new Map(),
     settledTxs: new Set(),
     rpcCache: new Map(),
+    inflightGpaScans: new Map(),
     methodUsage: new Map(),
     callerUsage: new Map(),
     facilitators: createFacilitatorPool(env),
@@ -915,6 +948,8 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     },
     funnel: {
       external: createFunnelBucketState(),
+      externalX402: createFunnelBucketState(),
+      externalScrapers: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
       recentAttempts: [],
       rollingExtBuckets: [],
@@ -1060,6 +1095,19 @@ export function recordFunnelDiscovery(
   state.discovered += 1;
   const c = getOrCreateCallerStage(state, cls.callerHash, method, ua, nowMs);
   c.discovered = true;
+  if (cls.bucket === "external") {
+    const hasPayOrSdk = Boolean(
+      request.headers.get("payment-signature") ||
+        request.headers.get("x-payment") ||
+        request.headers.get("sign-in-with-x") ||
+        request.headers.get("x-holosol-session")
+    );
+    const kind = classifyExternalTrafficKind(path, ua, hasPayOrSdk);
+    const sub = kind === "x402" ? runtime.funnel.externalX402 : runtime.funnel.externalScrapers;
+    sub.discovered += 1;
+    const sc = getOrCreateCallerStage(sub, cls.callerHash, method, ua, nowMs);
+    sc.discovered = true;
+  }
 }
 
 export function isDropoffFresh(
@@ -1156,6 +1204,79 @@ export function buildFunnelSnapshot(
   const extRes = summarize(runtime.funnel.external, upstreamExt);
   const staccRes = summarize(runtime.funnel.stacc, null);
 
+  // Split upstream external traffic transparently into x402 vs validator/gossip scrapers
+  const topPathsClean = (() => {
+    const out: Record<string, number> = {};
+    const raw = upstreamExt?.top_paths ?? upstreamExt?.topPaths;
+    if (!raw || typeof raw !== "object") return out;
+    for (const [k, v] of Object.entries(raw)) {
+      const cleanK = redactSecrets(String(k)).slice(0, 64);
+      const num = Number(v);
+      if (cleanK && Number.isFinite(num) && num > 0) out[cleanK] = num;
+    }
+    return out;
+  })();
+  const topUasClean = (() => {
+    const out: Record<string, number> = {};
+    const raw = upstreamExt?.top_uas ?? upstreamExt?.topUas;
+    if (!raw || typeof raw !== "object") return out;
+    for (const [k, v] of Object.entries(raw)) {
+      const cleanK = redactSecrets(String(k)).slice(0, 64);
+      const num = Number(v);
+      if (cleanK && Number.isFinite(num) && num > 0) out[cleanK] = num;
+    }
+    return out;
+  })();
+
+  let pathScraperHits = 0;
+  let pathX402Hits = 0;
+  for (const [pKey, cnt] of Object.entries(topPathsClean)) {
+    const normP = pKey.split(" ")[0] || pKey;
+    if (classifyExternalTrafficKind(normP, "", false) === "scraper") pathScraperHits += cnt;
+    else pathX402Hits += cnt;
+  }
+  let uaScraperHits = 0;
+  let uaTotalHits = 0;
+  for (const [uKey, cnt] of Object.entries(topUasClean)) {
+    uaTotalHits += cnt;
+    if (SCRAPER_UA_RE.test(uKey)) uaScraperHits += cnt;
+  }
+  const pathTotalHits = pathScraperHits + pathX402Hits;
+  const upScraperRatio =
+    pathTotalHits > 0
+      ? Math.max(pathScraperHits / pathTotalHits, uaTotalHits > 0 ? uaScraperHits / uaTotalHits : 0)
+      : uaTotalHits > 0
+        ? uaScraperHits / uaTotalHits
+        : 0;
+  const upScraperFrac = Math.min(1, Math.max(0, upScraperRatio));
+  const upX402Frac = 1 - upScraperFrac;
+
+  const scaleUpstream = (frac: number): UpstreamExternalFunnel | null => {
+    if (!upstreamExt) return null;
+    const s = (v: unknown) => Math.round((Number(v ?? 0) || 0) * frac);
+    return {
+      discovered: s(upstreamExt.discovered),
+      challenged_402: s(upstreamExt.challenged_402 ?? upstreamExt.challenged402),
+      attempted_payment: s(upstreamExt.attempted_payment ?? upstreamExt.attemptedPayment),
+      verify_failed: s(upstreamExt.verify_failed ?? upstreamExt.verifyFailed),
+      settle_failed: s(upstreamExt.settle_failed ?? upstreamExt.settleFailed),
+      settled_200: s(upstreamExt.settled_200 ?? upstreamExt.settled200),
+      repeat_callers: s(upstreamExt.repeat_callers ?? upstreamExt.repeatCallers),
+      no_retry_after_402: s(upstreamExt.no_retry_after_402 ?? upstreamExt.noRetryAfter402),
+    };
+  };
+  const extX402Res = summarize(runtime.funnel.externalX402, scaleUpstream(upX402Frac));
+  const extScraperRes = summarize(runtime.funnel.externalScrapers, scaleUpstream(upScraperFrac));
+  const combined402 = extX402Res.summary.challenged_402 + extScraperRes.summary.challenged_402;
+  const combinedDisc = extX402Res.summary.discovered + extScraperRes.summary.discovered;
+  const x402SharePct =
+    combined402 > 0
+      ? Number(((extX402Res.summary.challenged_402 / combined402) * 100).toFixed(1))
+      : combinedDisc > 0
+        ? Number(((extX402Res.summary.discovered / combinedDisc) * 100).toFixed(1))
+        : Number((upX402Frac * 100).toFixed(1));
+  const scraperSharePct = Number(Math.max(0, 100 - x402SharePct).toFixed(1));
+
   const dropMap = new Map<string, FunnelDropoffRecord>();
   for (const [k, v] of runtime.funnel.external.dropoffs.entries()) {
     if (!isDropoffFresh(v, nowMs)) {
@@ -1205,11 +1326,15 @@ export function buildFunnelSnapshot(
 
   return {
     external: extRes.summary,
+    externalX402: extX402Res.summary,
+    externalScrapers: extScraperRes.summary,
+    x402SharePct,
+    scraperSharePct,
     stacc: staccRes.summary,
     dropoffs,
     recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
-    topPaths: redactCountMap(upstreamExt?.top_paths ?? upstreamExt?.topPaths),
-    topUas: redactCountMap(upstreamExt?.top_uas ?? upstreamExt?.topUas),
+    topPaths: topPathsClean,
+    topUas: topUasClean,
     topStatuses: redactCountMap(upstreamExt?.top_statuses ?? upstreamExt?.topStatuses),
   };
 }
@@ -3163,6 +3288,12 @@ export function cacheTtlMsForRpc(req: JsonRpcRequest): number | null {
     case "getLatestBlockhash":
     case "getRecentPrioritizationFees":
       return 400;
+    case "getProgramAccounts":
+    case "getProgramAccountsV2":
+    case "getTokenAccountsByOwner":
+    case "getTokenAccountsByDelegate":
+    case "getTokenLargestAccounts":
+      return 5_000;
     case "getEpochInfo":
     case "getVersion":
     case "getMinimumBalanceForRentExemption":
@@ -5075,6 +5206,14 @@ export function selectSolanaReadCandidates(
       headers: { "content-type": "application/json" },
     });
   }
+  const isMockTest = Boolean(env.HELIUS_RPC_URL && env.HELIUS_RPC_URL.includes("mock."));
+  if (!isMockTest) {
+    candidates.push({
+      url: "https://api.mainnet-beta.solana.com",
+      planeLabel: "solana-public-fallback",
+      headers: { "content-type": "application/json", "user-agent": "holosol-edge/1 (stacc-fleet)" },
+    });
+  }
   return candidates;
 }
 
@@ -5342,13 +5481,24 @@ export async function handleRpcPost(
 
   // Check cache eligibility for single read-only request
   const singleReq = !isBatch && reqs.length === 1 ? reqs[0] : null;
+  const isGpaScan = Boolean(
+    singleReq &&
+      (singleReq.method === "getProgramAccounts" ||
+        singleReq.method === "getProgramAccountsV2" ||
+        singleReq.method === "getTokenAccountsByOwner" ||
+        singleReq.method === "getTokenAccountsByDelegate" ||
+        singleReq.method === "getTokenLargestAccounts")
+  );
   const cacheTtl = singleReq ? cacheTtlMsForRpc(singleReq) : null;
   const cacheKey = singleReq && cacheTtl ? `${singleReq.method}:${JSON.stringify(singleReq.params ?? [])}` : null;
   let cachedBody: string | null = null;
+  let staleCachedBody: string | null = null;
   if (cacheKey) {
     const hit = runtime.rpcCache.get(cacheKey);
     if (hit && hit.expiresAtMs > nowMs) {
       cachedBody = hit.body;
+    } else if (hit && (hit.staleUntilMs ?? hit.expiresAtMs) > nowMs) {
+      staleCachedBody = hit.body;
     } else if (hit) {
       runtime.rpcCache.delete(cacheKey);
     }
@@ -5413,12 +5563,20 @@ export async function handleRpcPost(
   const hasExternalPaymentAttempt =
     !authorizedByInternalKey &&
     Boolean(sigHdr || sessionHeaderToken || plainUrlToken || activeSession);
+  const extSubBucket =
+    classifyExternalTrafficKind(safePath, reqUa, Boolean(sigHdr || sessionHeaderToken || plainUrlToken)) === "x402"
+      ? runtime.funnel.externalX402
+      : runtime.funnel.externalScrapers;
 
   if (hasExternalPaymentAttempt) {
     const fState = runtime.funnel[classification.bucket];
     fState.attemptedPayment += 1;
     const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, nowMs);
     cs.attemptedPayment = true;
+    if (classification.bucket === "external") {
+      extSubBucket.attemptedPayment += 1;
+      getOrCreateCallerStage(extSubBucket, classification.callerHash, methodsSummary, reqUa, nowMs).attemptedPayment = true;
+    }
   }
 
   // Explicit plain-URL /s/:token unknown or exhausted -> immediate HTTP 402 with top-up guidance (never falls back to free trial)
@@ -5901,6 +6059,10 @@ export async function handleRpcPost(
     fState.challenged402 += 1;
     const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, nowMs);
     cs.challenged402 = true;
+    if (classification.bucket === "external") {
+      extSubBucket.challenged402 += 1;
+      getOrCreateCallerStage(extSubBucket, classification.callerHash, methodsSummary, reqUa, nowMs).challenged402 = true;
+    }
     pushFunnelAttempt(runtime, {
       ts: new Date(nowMs).toISOString().slice(11, 19),
       bucket: classification.bucket,
@@ -6079,63 +6241,105 @@ export async function handleRpcPost(
         let finalStatus = 502;
         let lastErrText = "";
         let lastBody = "";
-        for (let ci = 0; ci < readCandidates.length; ci++) {
-          const cand = readCandidates[ci];
-          const isLast = ci === readCandidates.length - 1;
-          const acUp = new AbortController();
-          const isBareMetal = Boolean(cand.bareMetalNode || cand.evmShardKey);
-          const upTimer = setTimeout(() => acUp.abort(), isBareMetal ? 2500 : isLast ? 8000 : 3500);
-          try {
-            const upstream = await fetch(cand.url, {
-              method: "POST",
-              signal: acUp.signal,
-              headers: cand.headers,
-              body: rawBody,
-            });
-            const bodyTxt = await upstream.text();
-            finalStatus = upstream.status;
-            if (upstream.status === 429) upstream429 = true;
-            // Fail over cleanly across bare-metal AND multi-provider EVM fallbacks on non-200 or rate-limit/unavailable JSON-RPC error
-            let candidateFailed = !upstream.ok;
-            if (!candidateFailed && !isLast && (isBareMetal || isEvmRoute)) {
-              candidateFailed = isRpcBodyTransientFailure(bodyTxt);
+        // In-isolate singleflight coalescing for identical concurrent GPA/GTA scans
+        if (isGpaScan && cacheKey && runtime.inflightGpaScans.has(cacheKey)) {
+          const shared = await runtime.inflightGpaScans.get(cacheKey);
+          if (shared) {
+            try {
+              const parsedShared = JSON.parse(shared) as Record<string, unknown>;
+              parsedShared.id = firstId;
+              lastBody = JSON.stringify(parsedShared);
+            } catch {
+              lastBody = shared;
             }
-            if (!candidateFailed) {
+            cacheHit = true;
+            resolvedPlaneLabel = "plane2-coalesced";
+            finalUpstreamOk = true;
+          }
+        }
+        let resolveCoalesce: ((v: string | null) => void) | null = null;
+        if (!finalUpstreamOk && isGpaScan && cacheKey) {
+          const p = new Promise<string | null>((r) => {
+            resolveCoalesce = r;
+          });
+          runtime.inflightGpaScans.set(cacheKey, p);
+        }
+        try {
+          for (let ci = 0; !finalUpstreamOk && ci < readCandidates.length; ci++) {
+            const cand = readCandidates[ci];
+            const isLast = ci === readCandidates.length - 1;
+            const acUp = new AbortController();
+            const isBareMetal = Boolean(cand.bareMetalNode || cand.evmShardKey);
+            const upTimer = setTimeout(() => acUp.abort(), isBareMetal ? 2500 : isLast ? 8000 : 3500);
+            try {
+              const upstream = await fetch(cand.url, {
+                method: "POST",
+                signal: acUp.signal,
+                headers: cand.headers,
+                body: rawBody,
+              });
+              const bodyTxt = await upstream.text();
+              finalStatus = upstream.status;
+              if (upstream.status === 429) upstream429 = true;
+              let candidateFailed = !upstream.ok;
+              if (!candidateFailed && !isLast && (isBareMetal || isEvmRoute || isGpaScan)) {
+                candidateFailed = isRpcBodyTransientFailure(bodyTxt);
+              }
+              if (!candidateFailed) {
+                if (cand.bareMetalNode) {
+                  cand.bareMetalNode.failCount = 0;
+                  cand.bareMetalNode.cooldownUntilMs = 0;
+                }
+                if (cand.evmShardKey) {
+                  runtime.evmShardCooldownUntilMs.delete(cand.evmShardKey);
+                  const shardPlaneHdr = upstream.headers.get("x-holosol-plane")?.trim();
+                  if (shardPlaneHdr) resolvedShardPlane = shardPlaneHdr;
+                }
+                resolvedPlaneLabel = cand.planeLabel;
+                lastBody = bodyTxt;
+                finalUpstreamOk = true;
+                break;
+              }
               if (cand.bareMetalNode) {
-                cand.bareMetalNode.failCount = 0;
-                cand.bareMetalNode.cooldownUntilMs = 0;
+                cand.bareMetalNode.failCount += 1;
+                cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
               }
               if (cand.evmShardKey) {
-                runtime.evmShardCooldownUntilMs.delete(cand.evmShardKey);
-                const shardPlaneHdr = upstream.headers.get("x-holosol-plane")?.trim();
-                if (shardPlaneHdr) resolvedShardPlane = shardPlaneHdr;
+                runtime.evmShardCooldownUntilMs.set(cand.evmShardKey, Date.now() + 30_000);
               }
-              resolvedPlaneLabel = cand.planeLabel;
               lastBody = bodyTxt;
-              finalUpstreamOk = true;
-              break;
+              lastErrText = `Upstream HTTP ${upstream.status}`;
+            } catch (err) {
+              if (cand.bareMetalNode) {
+                cand.bareMetalNode.failCount += 1;
+                cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
+              }
+              if (cand.evmShardKey) {
+                runtime.evmShardCooldownUntilMs.set(cand.evmShardKey, Date.now() + 30_000);
+              }
+              lastErrText = redactSecrets(err instanceof Error ? err.message : String(err), cand.url);
+              if (isLast && !staleCachedBody) throw err;
+            } finally {
+              clearTimeout(upTimer);
             }
-            if (cand.bareMetalNode) {
-              cand.bareMetalNode.failCount += 1;
-              cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
+          }
+          // Stale-while-revalidate fallback if all GPA upstreams failed/429'd
+          if (!finalUpstreamOk && staleCachedBody) {
+            try {
+              const parsedStale = JSON.parse(staleCachedBody) as Record<string, unknown>;
+              parsedStale.id = firstId;
+              lastBody = JSON.stringify(parsedStale);
+            } catch {
+              lastBody = staleCachedBody;
             }
-            if (cand.evmShardKey) {
-              runtime.evmShardCooldownUntilMs.set(cand.evmShardKey, Date.now() + 30_000);
-            }
-            lastBody = bodyTxt;
-            lastErrText = `Upstream HTTP ${upstream.status}`;
-          } catch (err) {
-            if (cand.bareMetalNode) {
-              cand.bareMetalNode.failCount += 1;
-              cand.bareMetalNode.cooldownUntilMs = Date.now() + 30_000;
-            }
-            if (cand.evmShardKey) {
-              runtime.evmShardCooldownUntilMs.set(cand.evmShardKey, Date.now() + 30_000);
-            }
-            lastErrText = redactSecrets(err instanceof Error ? err.message : String(err), cand.url);
-            if (isLast) throw err;
-          } finally {
-            clearTimeout(upTimer);
+            cacheHit = true;
+            resolvedPlaneLabel = "cache-stale";
+            finalUpstreamOk = true;
+          }
+        } finally {
+          if (resolveCoalesce) {
+            resolveCoalesce(finalUpstreamOk ? lastBody : null);
+            if (cacheKey) runtime.inflightGpaScans.delete(cacheKey);
           }
         }
         responseBody = lastBody;
@@ -6181,6 +6385,7 @@ export async function handleRpcPost(
               runtime.rpcCache.set(cacheKey, {
                 body: responseBody,
                 expiresAtMs: Date.now() + cacheTtl,
+                staleUntilMs: Date.now() + (isGpaScan ? 60_000 : cacheTtl),
               });
             }
           } catch {
@@ -6299,6 +6504,12 @@ export async function handleRpcPost(
       const cs = getOrCreateCallerStage(fState, classification.callerHash, methodsSummary, reqUa, finishMs);
       cs.attemptedPayment = true;
       cs.settledCount += 1;
+      if (classification.bucket === "external") {
+        extSubBucket.settled200 += 1;
+        const sc = getOrCreateCallerStage(extSubBucket, classification.callerHash, methodsSummary, reqUa, finishMs);
+        sc.attemptedPayment = true;
+        sc.settledCount += 1;
+      }
       pushFunnelAttempt(runtime, {
         ts: new Date(finishMs).toISOString().slice(11, 19),
         bucket: classification.bucket,

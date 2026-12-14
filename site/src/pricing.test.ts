@@ -27,8 +27,11 @@ import {
   USDC_MAINNET_MINT,
   buildFunnelSnapshot,
   buildVoucherCanonicalMessage,
+  cacheTtlMsForRpc,
   classifyCaller,
+  classifyExternalTrafficKind,
   createEdgeRuntime,
+  selectSolanaReadCandidates,
   decodeHeaderJson,
   encodeHeaderJson,
   executeAutoChunkedGetMultipleAccounts,
@@ -4029,6 +4032,75 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(verifyEnv.paymentPayload.resource.iconUrl).toBe("https://holosol.xyz/hx402-logo.png");
       expect(verifyEnv.paymentPayload.extensions.bazaar.info?.input?.method).toBe("POST");
       expect(verifyEnv.paymentPayload.extensions.bazaar.spoof).toBeUndefined();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#1135 & #1138 GPA cache/fallback + funnel externalX402 vs externalScrapers split", async () => {
+    // 1. #1135 GPA cache TTL and non-mock Solana public fallback
+    expect(cacheTtlMsForRpc({ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: ["62sN5ruW"] })).toBe(5000);
+    expect(cacheTtlMsForRpc({ jsonrpc: "2.0", id: 1, method: "getTokenAccountsByOwner", params: ["331n"] })).toBe(5000);
+    const rtProd = createEdgeRuntime(1_700_000_000_000);
+    const prodCands = selectSolanaReadCandidates(
+      { ...TEST_ENV, HELIUS_RPC_URL: "https://mainnet.helius-rpc.com/?api-key=test" },
+      rtProd,
+      [{ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: ["62sN5ruW"] }]
+    );
+    expect(prodCands.some((c) => c.planeLabel === "solana-public-fallback" && c.url === "https://api.mainnet-beta.solana.com")).toBe(true);
+
+    // 2. #1138 classifyExternalTrafficKind separates scrapers vs genuine x402 callers
+    expect(classifyExternalTrafficKind("/:8899", "Go-http-client/1.1")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/snapshots/latest.tar.zst", "curl/8.7.1")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/geyser.Geyser/Subscribe", "tonic/0.12")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/sui:9000", "node")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/cosmos-grpc:9090", "grpc-go")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "vortex-snapshots-probe/1.0")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "sol-arb-snap/2.1")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "nemesiis-go/1.0")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "WhatsApp/2.24")).toBe("scraper");
+
+    expect(classifyExternalTrafficKind("/rpc", "curl/8.7.1")).toBe("x402");
+    expect(classifyExternalTrafficKind("/evm/base", "ethers/6.13")).toBe("x402");
+    expect(classifyExternalTrafficKind("/mcp", "claude-mcp/1.0")).toBe("x402");
+    expect(classifyExternalTrafficKind("/api/x402/arena", "python-httpx/0.27")).toBe("x402");
+    expect(classifyExternalTrafficKind("/s/hs_test", "node")).toBe("x402");
+    expect(classifyExternalTrafficKind("/", "custom-bot", true)).toBe("x402");
+
+    // 3. buildFunnelSnapshot preserves funnel.external intact while adding externalX402 & externalScrapers
+    const rt = createEdgeRuntime(1_700_000_000_000);
+    rt.funnel.external.challenged402 = 10;
+    rt.funnel.externalX402.challenged402 = 3;
+    rt.funnel.externalScrapers.challenged402 = 7;
+    const snap = buildFunnelSnapshot(rt, {
+      discovered: 100,
+      challenged_402: 100,
+      attempted_payment: 5,
+      settled_200: 5,
+      top_paths: { "/:8899": 80, "/snapshots/*.tar.zst": 10, "/rpc": 10 },
+      top_uas: { "vortex-snapshots-probe": 70, "sol-arb-snap": 20, "x402-fetch/2.0": 10 },
+    });
+    expect(snap.external.challenged_402).toBe(110);
+    expect(snap.externalX402.challenged_402).toBe(13);
+    expect(snap.externalScrapers.challenged_402).toBe(97);
+    expect(snap.x402SharePct).toBeCloseTo(11.8, 0);
+    expect(snap.scraperSharePct).toBeCloseTo(88.2, 0);
+
+    // 4. GET /api/funnel surfaces x402Callers402PerHr alongside scrapers402PerHr
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+    try {
+      const rFun = await worker.fetch(new Request("https://holosol.xyz/api/funnel"), TEST_ENV);
+      expect(rFun.status).toBe(200);
+      const jFun = (await rFun.json()) as {
+        funnel: { external: unknown; externalX402: unknown; externalScrapers: unknown };
+        pmfRatesPerHr: { external: { x402Callers402PerHr: number; scrapers402PerHr: number } };
+      };
+      expect(jFun.funnel.external).toBeDefined();
+      expect(jFun.funnel.externalX402).toBeDefined();
+      expect(jFun.funnel.externalScrapers).toBeDefined();
+      expect(typeof jFun.pmfRatesPerHr.external.x402Callers402PerHr).toBe("number");
+      expect(typeof jFun.pmfRatesPerHr.external.scrapers402PerHr).toBe("number");
     } finally {
       globalThis.fetch = origFetch;
     }
