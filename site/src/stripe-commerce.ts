@@ -449,9 +449,32 @@ async function kvDeleteOrTombstone(env: GatewayEnv, key: string): Promise<void> 
   }
 }
 
-async function clearRateLimit(env: GatewayEnv, key: string): Promise<void> {
-  stripeMemoryRateLimits.delete(key);
-  await kvDeleteOrTombstone(env, key);
+async function decrementRateLimitByOne(env: GatewayEnv, key: string, nowMs = Date.now()): Promise<number> {
+  let bucket: RateLimitBucket | null = stripeMemoryRateLimits.get(key) ?? null;
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as RateLimitBucket;
+        if (parsed && typeof parsed.count === "number" && typeof parsed.resetAtMs === "number") {
+          if (!bucket || parsed.resetAtMs > bucket.resetAtMs || (parsed.resetAtMs === bucket.resetAtMs && parsed.count > bucket.count)) {
+            bucket = parsed;
+          }
+        }
+      }
+    } catch {
+      // ignore parse errors
+    }
+  }
+  if (!bucket || nowMs >= bucket.resetAtMs) return 0;
+  const nextCount = Math.max(0, bucket.count - 1);
+  const nextBucket: RateLimitBucket = { count: nextCount, resetAtMs: bucket.resetAtMs };
+  stripeMemoryRateLimits.set(key, nextBucket);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    const ttl = Math.max(60, Math.ceil((bucket.resetAtMs - nowMs) / 1000));
+    await env.HOLOSOL_TELEMETRY_KV.put(key, JSON.stringify(nextBucket), { expirationTtl: ttl }).catch(() => {});
+  }
+  return nextCount;
 }
 
 async function checkAndConsumeRateLimit(
@@ -1381,15 +1404,15 @@ export async function handleMppPackRequest(
         ...minted,
       };
       await saveSettledStripePi(env, rec.paymentIntentId, { receiptHeader, body: outBody });
-      // P0 #1255/#1264: Delete open-intent reuse key, unpaid tracking, and caller IP's unpaid
-      // rate-limit bucket immediately on fresh settlement so paying buyers can make consecutive
-      // payments without hitting the anonymous unpaid 3/15m flood cap!
+      // P0 #1255/#1264/#1270: Delete open-intent reuse key + unpaid tracking and decrement caller IP's
+      // unpaid count by ONLY 1 (Math.max(0, count - 1), NEVER reset to 0!) so legitimate consecutive
+      // payers proceed seamlessly while unpaid flooders stay strictly bounded!
       const curIp = getStripeClientIp(request);
       const curOpenKey = MPP_OPEN_KV_PREFIX + sha256HexSync(`${curIp}|${rec.packId}`).slice(0, 24);
       if (rec.openKey) await clearOpenMppIntent(env, rec.openKey);
       if (curOpenKey !== rec.openKey) await clearOpenMppIntent(env, curOpenKey);
       await clearUnpaidMppIntent(env, rec.paymentIntentId);
-      await clearRateLimit(env, MPP_RL_IP_PREFIX + sha256HexSync(curIp).slice(0, 20));
+      await decrementRateLimitByOne(env, MPP_RL_IP_PREFIX + sha256HexSync(curIp).slice(0, 20));
       return new Response(JSON.stringify(outBody), {
         status: 200,
         headers: { ...baseHeaders, "payment-receipt": receiptHeader },

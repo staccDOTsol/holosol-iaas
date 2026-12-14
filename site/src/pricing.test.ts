@@ -5272,8 +5272,9 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         envHard
       );
       expect(rRlSettled.status).toBe(200);
-      // Immediately after settling, the same IP can start a new unpaid intent (no 429!)
-      const rAfterSettle = await worker.fetch(
+      // Immediately after settling 1 PI, IP unpaid count decrements by ONLY 1 (3 -> 2, NOT 0!):
+      // 1 new unpaid PI succeeds (count: 2 -> 3), and a 2nd unpaid PI MUST hit 429 (#1270)!
+      const rAfterSettle1 = await worker.fetch(
         new Request("https://holosol.xyz/api/mpp/pack", {
           method: "POST",
           headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.99" },
@@ -5281,7 +5282,16 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         }),
         envHard
       );
-      expect(rAfterSettle.status).toBe(402);
+      expect(rAfterSettle1.status).toBe(402);
+      const rAfterSettle2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.99" },
+          body: JSON.stringify({ pack: "scale" }),
+        }),
+        envHard
+      );
+      expect(rAfterSettle2.status).toBe(429);
 
       // 4. Valid existing Holosol session key cleanly bypasses anonymous MPP rate limit (#1256)!
       for (const pk of ["try", "starter", "pro"]) {
