@@ -1,6 +1,6 @@
 {
   "name": "holosol-x402",
-  "version": "0.2.0",
+  "version": "0.1.1",
   "description": "Zero-dependency drop-in x402 v2 SuperRPC fetch & transport wrappers defaulting to https://rpc.holosol.xyz with lazy /api/trial-key starter bootstrap and public RPC fallback.",
   "type": "module",
   "license": "Apache-2.0",

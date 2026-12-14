@@ -41,7 +41,67 @@ export const HOLOSOL_LEGACY_RPC_URL = "https://holosol.xyz/rpc";
 export const HOLOSOL_TRIAL_KEY_URL = "https://holosol.xyz/api/trial-key";
 export const HOLOSOL_PRICING_URL = "https://holosol.xyz/pricing";
 export const HOLOSOL_FALLBACK_SOLANA_RPC = "https://api.mainnet-beta.solana.com";
+export const STICKY_PUBLIC_FALLBACK_TTL_MS = 15 * 60 * 1000;
 export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+
+const _processFallbackState = {
+  trialKey: null,
+  trialSessionUrl: null,
+  trialAttempted: false,
+  inflightTrial: null,
+  stickyPublicFallbackUntil: 0,
+};
+
+export function resetHolosolStickyState() {
+  _processFallbackState.trialKey = null;
+  _processFallbackState.trialSessionUrl = null;
+  _processFallbackState.trialAttempted = false;
+  _processFallbackState.inflightTrial = null;
+  _processFallbackState.stickyPublicFallbackUntil = 0;
+}
+
+export function getHolosolStickyState() {
+  const now = Date.now();
+  return {
+    hasTrialSession: Boolean(_processFallbackState.trialSessionUrl),
+    trialAttempted: _processFallbackState.trialAttempted,
+    stickyPublicFallback: now < _processFallbackState.stickyPublicFallbackUntil,
+    stickyPublicFallbackUntil: _processFallbackState.stickyPublicFallbackUntil,
+  };
+}
+
+function hasExplicitPaymentOrKeyHeaders(headers) {
+  const h = new Headers(headers ?? {});
+  return Boolean(
+    h.has("x-payment") ||
+    h.has("payment-signature") ||
+    h.has("x-holosol-session") ||
+    h.has("x-api-key") ||
+    h.has("authorization")
+  );
+}
+
+function resolveEnvApiKey() {
+  return typeof process !== "undefined"
+    ? (process.env?.HOLOSOL_API_KEY || process.env?.HOLOSOL_SESSION_TOKEN || null)
+    : null;
+}
+
+function buildTrialSessionUrl(dataOrUrl, baseUrl = HOLOSOL_UPSTREAM_URL) {
+  if (!dataOrUrl) return null;
+  if (typeof dataOrUrl === "object") {
+    const direct = dataOrUrl.rpcUrl || dataOrUrl.sessionUrl;
+    if (typeof direct === "string" && /^https?:\/\//i.test(direct)) return direct;
+    if (typeof dataOrUrl.trialKey === "string" && dataOrUrl.trialKey.trim()) {
+      return `${baseUrl.replace(/\/$/, "")}/s/${encodeURIComponent(dataOrUrl.trialKey.trim())}`;
+    }
+    return null;
+  }
+  const s = String(dataOrUrl).trim();
+  if (/^https?:\/\/.+\/s\/[A-Za-z0-9_-]{8,}/.test(s)) return s;
+  if (s.startsWith("hs_")) return `${baseUrl.replace(/\/$/, "")}/s/${encodeURIComponent(s)}`;
+  return null;
+}
 
 export const HOLOSOL_EVM_CHAINS = Object.freeze({
   ethereum: { slug: "ethereum", chainId: 1, chainIdHex: "0x1", caip2: "eip155:1", name: "Ethereum" },
@@ -166,9 +226,10 @@ export async function claimHolosolTrialKey(opts = {}) {
   });
   if (!res.ok) return null;
   const data = await res.json().catch(() => null);
-  const trialKey = data?.trialKey || extractTokenFromSessionUrl(data?.sessionUrl);
+  const trialKey = data?.trialKey || extractTokenFromSessionUrl(data?.rpcUrl || data?.sessionUrl);
   if (!trialKey) return null;
-  return { ...data, trialKey };
+  const sessionUrl = buildTrialSessionUrl(data) || `${HOLOSOL_UPSTREAM_URL}/s/${encodeURIComponent(trialKey)}`;
+  return { ...data, trialKey, sessionUrl, rpcUrl: data?.rpcUrl || sessionUrl };
 }
 
 export async function resolveHolosolRpcUrl(opts = {}) {
@@ -405,13 +466,11 @@ export function createHolosolFetch(opts = {}) {
   const autoTrial = opts.autoTrial !== false;
   const trialKeyUrl = opts.trialKeyUrl ?? HOLOSOL_TRIAL_KEY_URL;
   const fallbackRpcUrl = opts.fallbackRpcUrl === undefined ? HOLOSOL_FALLBACK_SOLANA_RPC : opts.fallbackRpcUrl;
+  const stickyFallbackTtlMs = opts.stickyFallbackTtlMs ?? STICKY_PUBLIC_FALLBACK_TTL_MS;
   const maxPaymentUsd = opts.maxPaymentUsd ?? 0.05;
   const blockhashRpcUrls = opts.blockhashRpcUrls ?? DEFAULT_BLOCKHASH_RPCS;
-  let sessionToken =
-    opts.sessionToken ??
-    opts.apiKey ??
-    (typeof process !== "undefined" ? (process.env?.HOLOSOL_API_KEY ?? process.env?.HOLOSOL_SESSION_TOKEN ?? null) : null);
-  let trialAttempted = false;
+  const explicitOptKey = opts.sessionToken ?? opts.apiKey ?? null;
+  let sessionToken = explicitOptKey ?? resolveEnvApiKey();
 
   const buildHeaders = (initHeaders, extra = {}) => {
     const h = new Headers(initHeaders ?? {});
@@ -425,85 +484,160 @@ export function createHolosolFetch(opts = {}) {
     return h;
   };
 
+  const fallbackToPublic = (mergedHeaders, init) => {
+    const fbHeaders = new Headers(mergedHeaders ?? {});
+    fbHeaders.delete(HEADER_HOLOSOL_SESSION);
+    fbHeaders.delete("authorization");
+    fbHeaders.delete("x-api-key");
+    return baseFetch(fallbackRpcUrl, {
+      ...init,
+      headers: fbHeaders,
+    });
+  };
+
   const wrappedFetch = async (input, init = {}) => {
+    const urlStr = input instanceof Request ? input.url : String(input);
     const mergedHeaders =
       input instanceof Request && !init.headers ? input.headers : init.headers;
-    let resp = await baseFetch(input, {
+    const explicitKey = explicitOptKey || resolveEnvApiKey();
+    const callerHasExplicitAuth = Boolean(
+      explicitKey ||
+      payerKeypair ||
+      payHandler ||
+      simulateOnly ||
+      hasExplicitPaymentOrKeyHeaders(mergedHeaders)
+    );
+
+    if (explicitKey) {
+      _processFallbackState.stickyPublicFallbackUntil = 0;
+      if (!sessionToken) sessionToken = explicitKey;
+    }
+
+    const canUsePublicFallback =
+      !callerHasExplicitAuth &&
+      Boolean(fallbackRpcUrl) &&
+      urlStr.includes("holosol.xyz") &&
+      !urlStr.includes("/evm/");
+
+    // Fast path 1: sticky public-RPC fallback latch active -> 0 outbound calls to rpc.holosol.xyz or /api/trial-key
+    if (canUsePublicFallback && Date.now() < _processFallbackState.stickyPublicFallbackUntil) {
+      return fallbackToPublic(mergedHeaders, init);
+    }
+
+    // Fast path 2: active process-level trial session URL -> Calls 2..50 go straight to https://holosol.xyz/s/hs_trial_*
+    let effectiveInput = input;
+    let usingTrialUrl = false;
+    if (canUsePublicFallback && autoTrial && _processFallbackState.trialSessionUrl) {
+      effectiveInput = _processFallbackState.trialSessionUrl;
+      usingTrialUrl = true;
+    }
+
+    let resp = await baseFetch(effectiveInput, {
       ...init,
-      headers: buildHeaders(mergedHeaders),
+      headers: usingTrialUrl ? new Headers(mergedHeaders ?? {}) : buildHeaders(mergedHeaders),
     });
 
     const tok = extractSessionToken(resp);
     if (tok) sessionToken = tok;
 
     if (resp.status === 402) {
-      if (sessionToken) sessionToken = null;
-      const bodyText = await resp.text();
-      const required = await parsePaymentRequired(resp, bodyText);
-      const quote = summarizeQuote(required, { asset, facilitator });
-      if (opts.onQuote) opts.onQuote(quote, required);
-
-      if (simulateOnly) {
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            error: {
-              code: -32002,
-              message: "Holosol simulate-only mode: 402 quote parsed without signing",
-              data: { quote },
-            },
-          }),
-          {
-            status: 402,
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-              "x-holosol-simulate-only": "true",
-            },
-          }
-        );
+      if (usingTrialUrl) {
+        _processFallbackState.trialKey = null;
+        _processFallbackState.trialSessionUrl = null;
+        if (sessionToken && sessionToken.startsWith("hs_trial_")) sessionToken = null;
+        _processFallbackState.stickyPublicFallbackUntil = Date.now() + stickyFallbackTtlMs;
+        if (canUsePublicFallback) {
+          return fallbackToPublic(mergedHeaders, init);
+        }
       }
 
-      if (!payHandler && !payerKeypair && autoTrial && !trialAttempted) {
-        trialAttempted = true;
-        let trialToken = extractTokenFromSessionUrl(resp.headers?.get?.("x-holosol-trial-url"));
-        if (!trialToken && bodyText) {
+      if (sessionToken) sessionToken = null;
+      const bodyText = await resp.text();
+      let required = null;
+      let parseErr = null;
+      try {
+        required = await parsePaymentRequired(resp, bodyText);
+        const quote = summarizeQuote(required, { asset, facilitator });
+        if (opts.onQuote) opts.onQuote(quote, required);
+        if (simulateOnly) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              error: {
+                code: -32002,
+                message: "Holosol simulate-only mode: 402 quote parsed without signing",
+                data: { quote },
+              },
+            }),
+            {
+              status: 402,
+              headers: {
+                "content-type": "application/json; charset=utf-8",
+                "x-holosol-simulate-only": "true",
+              },
+            }
+          );
+        }
+      } catch (err) {
+        parseErr = err;
+      }
+
+      if (canUsePublicFallback && autoTrial && !_processFallbackState.trialAttempted) {
+        _processFallbackState.trialAttempted = true;
+        let trialUrl = buildTrialSessionUrl(resp.headers?.get?.("x-holosol-trial-url"));
+        let trialToken = extractTokenFromSessionUrl(trialUrl);
+        if (!trialUrl && bodyText) {
           try {
             const parsedBody = JSON.parse(bodyText);
-            trialToken = parsedBody?.freeTrial?.trialKey || extractTokenFromSessionUrl(parsedBody?.freeTrial?.sessionUrl);
+            trialUrl = buildTrialSessionUrl(parsedBody?.freeTrial);
+            trialToken = parsedBody?.freeTrial?.trialKey || extractTokenFromSessionUrl(trialUrl);
           } catch {
             // ignore non-JSON body
           }
         }
-        if (!trialToken) {
+        if (!trialUrl) {
           try {
-            const claimed = await claimHolosolTrialKey({ trialKeyUrl, baseFetch });
+            if (!_processFallbackState.inflightTrial) {
+              _processFallbackState.inflightTrial = claimHolosolTrialKey({
+                trialKeyUrl,
+                baseFetch,
+              }).finally(() => {
+                _processFallbackState.inflightTrial = null;
+              });
+            }
+            const claimed = await _processFallbackState.inflightTrial;
             trialToken = claimed?.trialKey ?? null;
+            trialUrl = buildTrialSessionUrl(claimed);
           } catch {
             trialToken = null;
+            trialUrl = null;
           }
         }
-        if (trialToken) {
+        if (trialUrl) {
+          _processFallbackState.trialKey = trialToken;
+          _processFallbackState.trialSessionUrl = trialUrl;
           sessionToken = trialToken;
-          resp = await baseFetch(input, {
+          resp = await baseFetch(trialUrl, {
             ...init,
-            headers: buildHeaders(mergedHeaders),
+            headers: new Headers(mergedHeaders ?? {}),
           });
           const refreshedTok = extractSessionToken(resp);
           if (refreshedTok) sessionToken = refreshedTok;
           if (resp.status !== 402) return resp;
+          _processFallbackState.trialKey = null;
+          _processFallbackState.trialSessionUrl = null;
+          sessionToken = null;
         }
       }
 
-      if (!payHandler && !payerKeypair && fallbackRpcUrl && !String(input).includes("/evm/")) {
-        const fbHeaders = new Headers(mergedHeaders ?? {});
-        fbHeaders.delete(HEADER_HOLOSOL_SESSION);
-        fbHeaders.delete("authorization");
-        fbHeaders.delete("x-api-key");
-        return baseFetch(fallbackRpcUrl, {
-          ...init,
-          headers: fbHeaders,
-        });
+      if (canUsePublicFallback) {
+        _processFallbackState.stickyPublicFallbackUntil = Date.now() + stickyFallbackTtlMs;
+        return fallbackToPublic(mergedHeaders, init);
+      }
+
+      if (!required) {
+        throw parseErr ?? new Error("HTTP 402 response missing PAYMENT-REQUIRED header and accepts[] body");
       }
 
       let sigHeader;
@@ -547,7 +681,7 @@ export function createHolosolFetch(opts = {}) {
     return resp;
   };
 
-  wrappedFetch.getSessionTokenPresent = () => Boolean(sessionToken);
+  wrappedFetch.getSessionTokenPresent = () => Boolean(sessionToken || _processFallbackState.trialKey);
   wrappedFetch.clearSessionToken = () => {
     sessionToken = null;
   };

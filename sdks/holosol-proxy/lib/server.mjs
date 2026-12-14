@@ -72,6 +72,7 @@ export function createHolosolProxyServers(opts = {}) {
           autoTrial: opts.autoTrial,
           trialKeyUrl: opts.trialKeyUrl,
           fallbackRpcUrl: opts.fallbackRpcUrl,
+          stickyFallbackTtlMs: opts.stickyFallbackTtlMs,
           maxPaymentUsd: opts.maxPaymentUsd ?? 0.05,
           blockhashRpcUrls: opts.blockhashRpcUrls,
           fetchFn: opts.fetchFn,
@@ -84,7 +85,7 @@ export function createHolosolProxyServers(opts = {}) {
       res.writeHead(204, {
         "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET, POST, OPTIONS",
-        "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key",
+        "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key, x-payment, payment-signature",
       });
       res.end();
       return;
@@ -108,6 +109,8 @@ export function createHolosolProxyServers(opts = {}) {
       if (req.headers["authorization"]) forwardHeaders["authorization"] = req.headers["authorization"];
       if (req.headers["x-holosol-session"]) forwardHeaders["x-holosol-session"] = req.headers["x-holosol-session"];
       if (req.headers["x-api-key"]) forwardHeaders["x-api-key"] = req.headers["x-api-key"];
+      if (req.headers["x-payment"]) forwardHeaders["x-payment"] = req.headers["x-payment"];
+      if (req.headers["payment-signature"]) forwardHeaders["payment-signature"] = req.headers["payment-signature"];
 
       const upstreamResp = await client.fetch(upstreamUrl, {
         method: "POST",
