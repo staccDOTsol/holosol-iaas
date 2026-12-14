@@ -574,7 +574,7 @@ function matchStaccWallet(payer: string | null | undefined): boolean {
 }
 
 const STACC_FLEET_UA_RE =
-  /(?:^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-|evm-relaunch-prep|portfolio-indexer|capital-watcher|wave0-live-wrappers|wave0-games|qwencoin-games|sbfv3-|doublemint-x402|x402-spawner|x402-growth)|\bstacc-fleet\b|\bholosol-pulse(?:-sse)?\b)/i;
+  /(?:^(holosol-|kash-|starswar-|torosol-|ftl-|surebets-|noflowers-|lpgobbler-|goldmine-|evm-relaunch-prep|portfolio-indexer|capital-watcher|wave0-live-wrappers|wave0-games|qwencoin-games|sbfv3-|doublemint-x402|x402-spawner|x402-growth|adv-proto-verify|adv-ui-e2e)|\bstacc-fleet\b|\bholosol-pulse(?:-sse)?\b|\badv-proto-verify\b|\badv-ui-e2e\b|\bsurebets-x402\b|\btorosol-worker\b)/i;
 
 /**
  * Strictly separates STACC / adjacent internal dogfood from TRUE EXTERNAL non-stacc PMF.
@@ -589,6 +589,8 @@ export function classifyCaller(
   const ip = request.headers.get("cf-connecting-ip")?.trim() ?? "";
   const ua = request.headers.get("user-agent")?.trim() ?? "";
   const sourceHdr = request.headers.get("x-holosol-source")?.trim().toLowerCase() ?? "";
+  const callerHdr = request.headers.get("x-holosol-caller")?.trim().toLowerCase() ?? "";
+  const probeHdr = request.headers.get("x-holosol-probe")?.trim().toLowerCase() ?? "";
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
   const cfWorker = request.headers.get("cf-worker");
@@ -604,7 +606,16 @@ export function classifyCaller(
   ) {
     return { bucket: "stacc", appLabel: appParam || cfWorker || "fleet-token", callerHash };
   }
-  if (sourceHdr === "stacc-probe" || sourceHdr.startsWith("stacc")) {
+  if (
+    sourceHdr === "stacc-probe" ||
+    sourceHdr.startsWith("stacc") ||
+    callerHdr === "stacc-fleet" ||
+    callerHdr === "stacc" ||
+    callerHdr.startsWith("stacc-") ||
+    probeHdr === "1" ||
+    probeHdr === "true" ||
+    probeHdr === "yes"
+  ) {
     return { bucket: "stacc", appLabel: "holosol.xyz-probe", callerHash };
   }
   if (ua && STACC_FLEET_UA_RE.test(ua)) {
@@ -919,6 +930,7 @@ export interface FunnelSnapshot {
   stripeCheckout: CumulativeRailFunnelCounters["stripeCheckout"];
   mcp: CumulativeRailFunnelCounters["mcp"];
   a2a: CumulativeRailFunnelCounters["a2a"];
+  staccInternal: CumulativeRailFunnelCounters["staccInternal"];
   dropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
   recentExternalX402: ExternalX402RequestRecord[];
@@ -1650,6 +1662,7 @@ export function buildFunnelSnapshot(
     stripeCheckout: { ...runtime.railFunnel.stripeCheckout },
     mcp: { ...runtime.railFunnel.mcp },
     a2a: { ...runtime.railFunnel.a2a },
+    staccInternal: { ...runtime.railFunnel.staccInternal },
     dropoffs,
     recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
     recentExternalX402: runtime.funnel.recentExternalX402.slice(0, 25),
@@ -7166,7 +7179,7 @@ export async function handleRpcPost(
       await saveSessionToKv(env, activeSession);
     }
     creditsRemaining = activeSession.credits;
-    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 });
+    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
   } else if (activeSession) {
     // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
     if (reservedSessionCredits === 0) {
@@ -7195,7 +7208,7 @@ export async function handleRpcPost(
       });
     }
   } else if (isDevTrial) {
-    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 });
+    await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1 }, request);
     recordFunnelDiscovery(runtime, request, env, safePath, `trial:${methodsSummary}`, finishMs);
   }
 

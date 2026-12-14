@@ -5793,7 +5793,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     };
 
     const kvStore = new Map<string, string>();
-    // Seed pre-DO legacy telemetry:v1 counts (5 trial calls) to verify zero drop on DO boot!
+    // Pre-v2 legacy telemetry:v1 counts must NOT pollute clean global-v2 DO baseline (#1334)!
     kvStore.set(
       "telemetry:v1",
       JSON.stringify({
@@ -5822,18 +5822,53 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       FUNNEL_DO: mockDoNs,
     };
 
-    // Simulate two independent isolates writing concurrently/sequentially
+    // Simulate two independent isolates writing external deltas + internal self-test calls
     const isoA = createEdgeRuntime();
     const isoB = createEdgeRuntime();
-    await recordRailFunnelDelta(envDo, isoA, { "trial.trialCallsServed": 2 });
-    await recordRailFunnelDelta(envDo, isoB, { "trial.trialCallsServed": 3 });
+    const snapInit = await readCumulativeRailFunnel(envDo, isoA);
+    expect(snapInit.trial.trialCallsServed).toBe(0); // clean v2 baseline!
+    await recordRailFunnelDelta(
+      envDo,
+      isoA,
+      { "trial.trialCallsServed": 2 },
+      new Request("https://holosol.xyz/s/hs_trial_x", { headers: { "user-agent": "curl/8.7.1" } })
+    );
+    await recordRailFunnelDelta(
+      envDo,
+      isoB,
+      { "trial.trialCallsServed": 3 },
+      new Request("https://holosol.xyz/s/hs_trial_x", { headers: { "user-agent": "curl/8.7.1" } })
+    );
+    // Internal fleet/self-test requests route strictly into staccInternal, NEVER external trial/mcp/a2a!
+    await recordRailFunnelDelta(
+      envDo,
+      isoA,
+      { "trial.trialCallsServed": 1 },
+      new Request("https://holosol.xyz/s/hs_trial_x", { headers: { "user-agent": "holosol-combos/1 (stacc-fleet)" } })
+    );
+    await recordRailFunnelDelta(
+      envDo,
+      isoB,
+      { "mcp.toolsListCalls": 1 },
+      new Request("https://holosol.xyz/mcp", { headers: { "x-holosol-caller": "stacc-fleet" } })
+    );
+    await recordRailFunnelDelta(
+      envDo,
+      isoB,
+      { "a2a.cardFetches": 1 },
+      new Request("https://holosol.xyz/.well-known/agent-card.json", { headers: { "x-holosol-probe": "1" } })
+    );
     const snapA = await readCumulativeRailFunnel(envDo, isoA);
     const snapB = await readCumulativeRailFunnel(envDo, isoB);
     expect(snapA.storage).toBe("durable-object");
-    expect(snapA.trial.trialKeysIssued).toBe(3);
-    expect(snapA.trial.trialCallsServed).toBe(10); // 5 (legacy KV seed) + 2 (isoA) + 3 (isoB)
-    expect(snapB.trial.trialCallsServed).toBe(10); // NEVER drops across isolates!
-    expect(snapB.trial.trialConvertedToPaid).toBe(1);
+    expect(snapA.trial.trialCallsServed).toBe(5); // 2 (isoA) + 3 (isoB); internal self-test excluded!
+    expect(snapB.trial.trialCallsServed).toBe(5); // NEVER drops across isolates!
+    expect(snapB.mcp.toolsListCalls).toBe(0);
+    expect(snapB.a2a.cardFetches).toBe(0);
+    expect(snapB.staccInternal.totalCalls).toBe(3);
+    expect(snapB.staccInternal.trialCalls).toBe(1);
+    expect(snapB.staccInternal.mcpCalls).toBe(1);
+    expect(snapB.staccInternal.a2aCalls).toBe(1);
 
     // 2. Wire all live handlers (MPP, Stripe Checkout, MCP, A2A) through worker.fetch against FUNNEL_DO
     const origFetch = globalThis.fetch;
@@ -6016,20 +6051,54 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(rA2a.status).toBe(200);
 
-      // Verify GET /api/funnel returns ALL 5 cumulative rails with exact counts
+      // Verify stacc-fleet self-test calls via worker.fetch increment staccInternal ONLY (0 external inflation!)
+      const rIntMcp = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "adv-proto-verify/1 (stacc-fleet)" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
+        }),
+        envDo
+      );
+      expect(rIntMcp.status).toBe(200);
+      const rIntA2a = await worker.fetch(
+        new Request("https://holosol.xyz/.well-known/agent-card.json", {
+          headers: { "user-agent": "holosol-combos/1 (stacc-fleet)" },
+        }),
+        envDo
+      );
+      expect(rIntA2a.status).toBe(200);
+
+      // Verify GET /api/funnel returns uniform holosol.funnel.v1 envelope with ALL cumulative rails + staccInternal
       const rFunnel = await worker.fetch(new Request("https://holosol.xyz/api/funnel?fresh=1"), envDo);
       expect(rFunnel.status).toBe(200);
       const jFunnel = (await rFunnel.json()) as {
+        schema: string;
+        ok: boolean;
+        site: string;
+        storage: string;
         cumulativeStorage: string;
+        cumulative: boolean;
+        startedAt: string;
+        updatedAt: string;
+        x402: { challenged_402: number; settled_200: number };
         trial: { trialKeysIssued: number; trialCallsServed: number; trialConvertedToPaid: number };
         mpp: { challengesIssued: number; intentsCreated: number; intentsReused: number; settlementsSucceeded: number; usdSettled: number; creditsMinted: number };
         stripeCheckout: { sessionsCreated: number; sessionsClaimed: number; usdSettled: number; creditsMinted: number };
         mcp: { initializeCalls: number; toolsListCalls: number; toolsCallFree: number; toolsCall402: number; toolsCallPaid: number };
         a2a: { cardFetches: number; sendMessageCalls: number; sendMessage402: number; sendMessagePaid: number };
-        funnel: { mpp: unknown; stripeCheckout: unknown; mcp: unknown; a2a: unknown; trial: unknown };
+        staccInternal: { totalCalls: number; trialCalls: number; mppCalls: number; stripeCheckoutCalls: number; mcpCalls: number; a2aCalls: number };
+        funnel: { mpp: unknown; stripeCheckout: unknown; mcp: unknown; a2a: unknown; trial: unknown; staccInternal: unknown };
       };
+      expect(jFunnel.schema).toBe("holosol.funnel.v1");
+      expect(jFunnel.ok).toBe(true);
+      expect(jFunnel.site).toBe("https://holosol.xyz");
+      expect(jFunnel.storage).toBe("durable-object");
       expect(jFunnel.cumulativeStorage).toBe("durable-object");
-      expect(jFunnel.trial.trialCallsServed).toBeGreaterThanOrEqual(10);
+      expect(jFunnel.cumulative).toBe(true);
+      expect(typeof jFunnel.startedAt).toBe("string");
+      expect(typeof jFunnel.x402.challenged_402).toBe("number");
+      expect(jFunnel.trial.trialCallsServed).toBe(5);
       expect(jFunnel.mpp.challengesIssued - jBeforeF.mpp.challengesIssued).toBe(2);
       expect(jFunnel.mpp.intentsCreated - jBeforeF.mpp.intentsCreated).toBe(1);
       expect(jFunnel.mpp.intentsReused - jBeforeF.mpp.intentsReused).toBe(1);
@@ -6040,16 +6109,21 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jFunnel.stripeCheckout.sessionsClaimed - jBeforeF.stripeCheckout.sessionsClaimed).toBe(1);
       expect(Number((jFunnel.stripeCheckout.usdSettled - jBeforeF.stripeCheckout.usdSettled).toFixed(2))).toBe(1);
       expect(jFunnel.stripeCheckout.creditsMinted - jBeforeF.stripeCheckout.creditsMinted).toBe(20_000);
+      // Internal adv-proto-verify MCP initialize + holosol-combos A2A cardFetch did NOT inflate external mcp/a2a!
       expect(jFunnel.mcp.initializeCalls - jBeforeF.mcp.initializeCalls).toBe(1);
       expect(jFunnel.mcp.toolsListCalls - jBeforeF.mcp.toolsListCalls).toBe(1);
       expect(jFunnel.mcp.toolsCallFree - jBeforeF.mcp.toolsCallFree).toBe(1);
       expect(jFunnel.mcp.toolsCall402 - jBeforeF.mcp.toolsCall402).toBe(1);
       expect(jFunnel.a2a.cardFetches - jBeforeF.a2a.cardFetches).toBe(1);
       expect(jFunnel.a2a.sendMessageCalls - jBeforeF.a2a.sendMessageCalls).toBe(1);
+      expect(jFunnel.staccInternal.totalCalls).toBe(5); // 3 direct + 1 MCP internal + 1 A2A internal
+      expect(jFunnel.staccInternal.mcpCalls).toBe(2);
+      expect(jFunnel.staccInternal.a2aCalls).toBe(2);
       expect(jFunnel.funnel.mpp).toEqual(jFunnel.mpp);
       expect(jFunnel.funnel.stripeCheckout).toEqual(jFunnel.stripeCheckout);
       expect(jFunnel.funnel.mcp).toEqual(jFunnel.mcp);
       expect(jFunnel.funnel.a2a).toEqual(jFunnel.a2a);
+      expect(jFunnel.funnel.staccInternal).toEqual(jFunnel.staccInternal);
 
       // 3. Upstream status 0 separated cleanly into clientAbortedStatus0 (not polluting HTTP topStatuses)
       const rtStatus = createEdgeRuntime();

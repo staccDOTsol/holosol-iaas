@@ -310,7 +310,7 @@ export async function handleA2aPost(
   const params = (body.params && typeof body.params === "object" ? body.params : {}) as Record<string, unknown>;
 
   if (method === "agent/authenticatedExtendedCard" || method === "GetExtendedAgentCard") {
-    await recordRailFunnelDelta(env, runtime, { "a2a.cardFetches": 1 });
+    await recordRailFunnelDelta(env, runtime, { "a2a.cardFetches": 1 }, request);
     return Response.json({ jsonrpc: "2.0", id, result: buildAgentCard(env, pricing) }, { status: 200, headers: cors });
   }
 
@@ -415,7 +415,7 @@ export async function handleA2aPost(
       const oldest = A2A_RECENT_TASKS.keys().next().value;
       if (oldest) A2A_RECENT_TASKS.delete(oldest);
     }
-    await recordRailFunnelDelta(env, runtime, { "a2a.sendMessageCalls": 1 });
+    await recordRailFunnelDelta(env, runtime, { "a2a.sendMessageCalls": 1 }, request);
 
     return Response.json(
       {
@@ -1421,7 +1421,7 @@ export async function handleMcpPost(
   const method = typeof body.method === "string" ? body.method : "";
 
   if (method === "initialize") {
-    await recordRailFunnelDelta(env, runtime, { "mcp.initializeCalls": 1 });
+    await recordRailFunnelDelta(env, runtime, { "mcp.initializeCalls": 1 }, request);
     const initParams =
       body.params && typeof body.params === "object" && !Array.isArray(body.params)
         ? (body.params as Record<string, unknown>)
@@ -1503,7 +1503,7 @@ export async function handleMcpPost(
   }
 
   if (method === "tools/list") {
-    await recordRailFunnelDelta(env, runtime, { "mcp.toolsListCalls": 1 });
+    await recordRailFunnelDelta(env, runtime, { "mcp.toolsListCalls": 1 }, request);
     return Response.json(
       {
         jsonrpc: "2.0",
@@ -1537,7 +1537,7 @@ export async function handleMcpPost(
         request,
       });
       const claimOut = { ...claimRes, waresPointer };
-      await recordRailFunnelDelta(env, runtime, claimRes.ok ? { "mcp.toolsCallPaid": 1 } : { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, claimRes.ok ? { "mcp.toolsCallPaid": 1 } : { "mcp.toolsCallFree": 1 }, request);
       return Response.json(
         {
           jsonrpc: "2.0",
@@ -1557,7 +1557,7 @@ export async function handleMcpPost(
         ? await arenaHooks.getArenaSnapshot(Boolean(args.fresh))
         : { error: "Arena aggregator unavailable", wares: getRuntimeWaresFor402(runtime, pricing) };
       const out = { ...snap, waresPointer };
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       return Response.json(
         {
           jsonrpc: "2.0",
@@ -1621,7 +1621,8 @@ export async function handleMcpPost(
           ? { "mcp.toolsCall402": 1 }
           : brResp.status === 200 && Boolean(brResp.headers.get("payment-response"))
             ? { "mcp.toolsCallPaid": 1 }
-            : { "mcp.toolsCallFree": 1 }
+            : { "mcp.toolsCallFree": 1 },
+        request
       );
       const out =
         brResp.status === 200
@@ -1696,7 +1697,8 @@ export async function handleMcpPost(
           ? { "mcp.toolsCall402": 1 }
           : allocResp.status === 200 && Boolean(allocResp.headers.get("payment-response"))
             ? { "mcp.toolsCallPaid": 1 }
-            : { "mcp.toolsCallFree": 1 }
+            : { "mcp.toolsCallFree": 1 },
+        request
       );
       const out =
         allocResp.status === 200
@@ -1729,7 +1731,7 @@ export async function handleMcpPost(
         );
       }
       const res = await readX402T22Mint(mint, env, runtime, verifyHeader);
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       const out = { ...res, waresPointer };
       return Response.json(
         {
@@ -1746,7 +1748,7 @@ export async function handleMcpPost(
     }
 
     if (name === "holosol_chains") {
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       const payload = {
         count: ALL_14_CHAINS.length,
         x402Manifest: DISCOVERY_URL,
@@ -1763,7 +1765,7 @@ export async function handleMcpPost(
     }
 
     if (name === "holosol_pricing") {
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       const payload = {
         pricing,
         methodWeights: METHOD_CREDIT_WEIGHTS,
@@ -1781,7 +1783,7 @@ export async function handleMcpPost(
     }
 
     if (name === "holosol_fleet_stats") {
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       const stats = await getFleetStats();
       return Response.json(
         {
@@ -1794,7 +1796,7 @@ export async function handleMcpPost(
     }
 
     if (name === "holosol_funnel") {
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       const stats = await getFleetStats();
       const payload = {
         updatedAt: stats.updatedAt,
@@ -1827,7 +1829,7 @@ export async function handleMcpPost(
         );
       }
       const quote = quoteRpcPayload([rpcReq], false, runtime, pricing);
-      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+      await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
       return Response.json(
         {
           jsonrpc: "2.0",
@@ -1843,7 +1845,7 @@ export async function handleMcpPost(
       const rpcMethod = typeof args.method === "string" && args.method.length <= 64 ? args.method : "getVersion";
       const rpcParams = Array.isArray(args.params) ? args.params : [];
       if (rpcMethod === "getVersion") {
-        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
         const res = { freeProbe: true, chain: "solana", result: { "solana-core": "2.2.0-holosol-x402" } };
         return Response.json(
           { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },
@@ -1851,7 +1853,7 @@ export async function handleMcpPost(
         );
       }
       if (rpcMethod === "getHealth") {
-        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
         const h = await probeHeliusEdgeHealth(env, runtime);
         const res = { freeProbe: true, chain: "solana", result: h.healthy ? "ok" : "degraded", slot: h.slot, rttMs: h.rttMs };
         return Response.json(
@@ -1860,7 +1862,7 @@ export async function handleMcpPost(
         );
       }
       if (rpcMethod === "eth_chainId") {
-        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 });
+        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCallFree": 1 }, request);
         const hex = Object.prototype.hasOwnProperty.call(EVM_CHAIN_IDS_HEX, chain) ? EVM_CHAIN_IDS_HEX[chain] : "0x1";
         const res = { freeProbe: true, chain, result: hex };
         return Response.json(
@@ -1928,7 +1930,8 @@ export async function handleMcpPost(
           ? { "mcp.toolsCall402": 1 }
           : rpcResp.status === 200 && Boolean(rpcResp.headers.get("payment-response"))
             ? { "mcp.toolsCallPaid": 1 }
-            : { "mcp.toolsCallFree": 1 }
+            : { "mcp.toolsCallFree": 1 },
+        request
       );
 
       if (rpcResp.status === 200) {

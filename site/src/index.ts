@@ -5095,7 +5095,7 @@ async function routeRequest(
   if (url.pathname === "/.well-known/agent.json" || url.pathname === "/.well-known/agent-card.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     if (request.method === "GET") {
-      await recordRailFunnelDelta(env, runtime, { "a2a.cardFetches": 1 });
+      await recordRailFunnelDelta(env, runtime, { "a2a.cardFetches": 1 }, request);
     }
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
     return new Response(JSON.stringify(buildAgentCard(env, pricing), null, 2), {
@@ -5460,16 +5460,25 @@ async function routeRequest(
     const liveStripeCheckout = { ...cumulative.stripeCheckout };
     const liveMcp = { ...cumulative.mcp };
     const liveA2a = { ...cumulative.a2a };
+    const liveStaccInternal = { ...cumulative.staccInternal };
     return new Response(
       JSON.stringify(
         {
-          updatedAt: stats.updatedAt,
+          schema: "holosol.funnel.v1",
+          ok: true,
+          site: "https://holosol.xyz",
+          storage: cumulative.storage,
           cumulativeStorage: cumulative.storage,
+          cumulative: true,
+          startedAt: cumulative.startedAt,
+          updatedAt: stats.updatedAt,
+          x402: stats.funnel.externalX402,
+          mcp: liveMcp,
+          a2a: liveA2a,
           trial: liveTrial,
           mpp: liveMpp,
           stripeCheckout: liveStripeCheckout,
-          mcp: liveMcp,
-          a2a: liveA2a,
+          staccInternal: liveStaccInternal,
           upstreamStatusAudit: stats.funnel.upstreamStatusAudit,
           funnel: {
             ...stats.funnel,
@@ -5479,6 +5488,7 @@ async function routeRequest(
             stripeCheckout: liveStripeCheckout,
             mcp: liveMcp,
             a2a: liveA2a,
+            staccInternal: liveStaccInternal,
             recentExternalX402: mergedRecentExternalX402,
           },
           treasuryOnchain: stats.treasuryOnchain,

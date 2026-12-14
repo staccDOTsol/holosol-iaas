@@ -230,7 +230,7 @@ export async function issueOrReuseTrialKey(params: {
   runtime.sessions.set(token, session);
   await saveSessionToKv(env, session);
   await saveTrialIpRecord(env, ipHash, { token, createdAtMs: nowMs, expiresAtMs });
-  await recordRailFunnelDelta(env, runtime, { "trial.trialKeysIssued": 1 });
+  await recordRailFunnelDelta(env, runtime, { "trial.trialKeysIssued": 1 }, request);
 
   const urls = buildSessionUrls(token, "https://holosol.xyz");
   const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
@@ -312,7 +312,7 @@ export async function recordTrialConversionIfApplicable(
   opts: { topUpToken?: string; request?: Request }
 ): Promise<boolean> {
   if (opts.topUpToken && opts.topUpToken.startsWith("hs_trial_")) {
-    await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 });
+    await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
     return true;
   }
   if (opts.request) {
@@ -323,7 +323,7 @@ export async function recordTrialConversionIfApplicable(
       if (rec && !rec.converted) {
         rec.converted = true;
         await saveTrialIpRecord(env, ipHash, rec);
-        await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 });
+        await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
         return true;
       }
     }

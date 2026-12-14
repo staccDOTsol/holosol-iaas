@@ -975,7 +975,7 @@ export async function handleStripeCheckoutPost(
       { status: res.status >= 400 && res.status < 600 ? res.status : 502, headers: cors }
     );
   }
-  await recordRailFunnelDelta(env, runtime, { "stripeCheckout.sessionsCreated": 1 });
+  await recordRailFunnelDelta(env, runtime, { "stripeCheckout.sessionsCreated": 1 }, request);
   return new Response(
     JSON.stringify({
       ok: true,
@@ -1079,11 +1079,16 @@ export async function handleStripeClaimGet(
     topUpToken: typeof meta.top_up_token === "string" ? meta.top_up_token : undefined,
     request,
   });
-  await recordRailFunnelDelta(env, runtime, {
-    "stripeCheckout.sessionsClaimed": 1,
-    "stripeCheckout.usdSettled": paidUsd,
-    "stripeCheckout.creditsMinted": credits,
-  });
+  await recordRailFunnelDelta(
+    env,
+    runtime,
+    {
+      "stripeCheckout.sessionsClaimed": 1,
+      "stripeCheckout.usdSettled": paidUsd,
+      "stripeCheckout.creditsMinted": credits,
+    },
+    request
+  );
 
   const receipt = {
     ...minted,
@@ -1323,11 +1328,16 @@ export async function handleMppPackRequest(
       };
       await saveSettledStripePi(env, idempKey, { receiptHeader, body: outBody });
       await saveSettledStripePi(env, piId, { receiptHeader, body: outBody });
-      await recordRailFunnelDelta(env, runtime, {
-        "mpp.settlementsSucceeded": 1,
-        "mpp.usdSettled": verifiedUsd,
-        "mpp.creditsMinted": verifiedCredits,
-      });
+      await recordRailFunnelDelta(
+        env,
+        runtime,
+        {
+          "mpp.settlementsSucceeded": 1,
+          "mpp.usdSettled": verifiedUsd,
+          "mpp.creditsMinted": verifiedCredits,
+        },
+        request
+      );
       return new Response(JSON.stringify(outBody), {
         status: 200,
         headers: { ...baseHeaders, "payment-receipt": receiptHeader },
@@ -1405,11 +1415,16 @@ export async function handleMppPackRequest(
         topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
         request,
       });
-      await recordRailFunnelDelta(env, runtime, {
-        "mpp.settlementsSucceeded": 1,
-        "mpp.usdSettled": verifiedUsd,
-        "mpp.creditsMinted": verifiedCredits,
-      });
+      await recordRailFunnelDelta(
+        env,
+        runtime,
+        {
+          "mpp.settlementsSucceeded": 1,
+          "mpp.usdSettled": verifiedUsd,
+          "mpp.creditsMinted": verifiedCredits,
+        },
+        request
+      );
       const receiptObj = {
         status: "success",
         method,
@@ -1499,10 +1514,15 @@ export async function handleMppPackRequest(
       const liveStatus = String(piLive.data.status ?? "");
       const liveAmtReceived = Number(piLive.data.amount_received ?? 0);
       if (piLive.ok && liveStatus === "requires_action" && Number.isFinite(liveAmtReceived) && liveAmtReceived === 0) {
-        await recordRailFunnelDelta(env, runtime, {
-          "mpp.challengesIssued": 1,
-          "mpp.intentsReused": 1,
-        });
+        await recordRailFunnelDelta(
+          env,
+          runtime,
+          {
+            "mpp.challengesIssued": 1,
+            "mpp.intentsReused": 1,
+          },
+          request
+        );
         return new Response(openCached.bodyText, {
           status: 402,
           headers: {
@@ -1783,10 +1803,15 @@ export async function handleMppPackRequest(
     });
   }
 
-  await recordRailFunnelDelta(env, runtime, {
-    "mpp.challengesIssued": 1,
-    ...(paymentIntentId ? { "mpp.intentsCreated": 1 } : {}),
-  });
+  await recordRailFunnelDelta(
+    env,
+    runtime,
+    {
+      "mpp.challengesIssued": 1,
+      ...(paymentIntentId ? { "mpp.intentsCreated": 1 } : {}),
+    },
+    request
+  );
 
   return new Response(bodyText, {
     status: 402,
