@@ -2,6 +2,8 @@
 
 Zero-dependency drop-in x402 v2 SuperRPC wrappers for `@solana/web3.js`, `@solana/kit`, `viem`, `ethers` v6, and stock `fetch()`.
 
+Defaults to `https://rpc.holosol.xyz` for Solana (and `https://holosol.xyz/evm/<chain>` for EVM), honors `SOLANA_RPC_URL` and `HOLOSOL_API_KEY` (`https://holosol.xyz/s/<key>`), lazily bootstraps a 50-call starter key via `POST https://holosol.xyz/api/trial-key` on the first runtime HTTP `402` (never on install or import), and automatically falls back to `https://api.mainnet-beta.solana.com` if unconfigured trial credits are exhausted.
+
 ## 1-Line Drop-In Examples
 
 ### `@solana/web3.js`

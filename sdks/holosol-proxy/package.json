@@ -1,7 +1,7 @@
 {
   "name": "holosol-proxy",
-  "version": "0.1.0",
-  "description": "Zero-dependency local HTTP JSON-RPC x402 v2 bridge for Holosol SuperRPC (Solana :8899 + 13 EVM chains :8545/:chain)",
+  "version": "0.2.0",
+  "description": "Zero-dependency local HTTP JSON-RPC x402 v2 bridge defaulting to https://rpc.holosol.xyz + 13 EVM chains with lazy /api/trial-key starter bootstrap and public RPC fallback.",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {

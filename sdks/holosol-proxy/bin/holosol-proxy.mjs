@@ -52,7 +52,7 @@ function parseArgs(argv) {
     host: "127.0.0.1",
     solanaPort: 8899,
     evmPort: 8545,
-    upstream: process.env.HOLOSOL_UPSTREAM || HOLOSOL_DEFAULT_UPSTREAM,
+    upstream: process.env.HOLOSOL_UPSTREAM || undefined,
     keyPath: process.env.HOLOSOL_KEYPAIR_FILE || null,
     facilitator: "auto",
     asset: "usdc",
@@ -102,7 +102,7 @@ async function main() {
     payerKeypair = loadSolanaKeypairFromString(process.env.HOLOSOL_KEYPAIR);
   }
 
-  const sessionToken = process.env.HOLOSOL_SESSION_TOKEN || null;
+  const sessionToken = process.env.HOLOSOL_API_KEY || process.env.HOLOSOL_SESSION_TOKEN || null;
   const log = opts.quiet ? () => {} : (msg) => console.error(redactSecrets(msg));
 
   const proxy = createHolosolProxyServers({

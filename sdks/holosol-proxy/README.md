@@ -4,9 +4,10 @@ Zero-dependency local HTTP JSON-RPC bridge for [Holosol x402 v2 SuperRPC](https:
 
 Swap `RPC_URL` on **any** existing Solana or EVM tool (`solana-cli`, `cast`, `forge`, `anchor`, `web3.py`, Rust `solana-client`, Alloy, bots) with zero code changes:
 
-- **Solana**: `http://127.0.0.1:8899` -> `https://holosol.xyz/rpc`
+- **Solana**: `http://127.0.0.1:8899` -> `https://rpc.holosol.xyz` (default in v0.2.0; overridable via `HOLOSOL_UPSTREAM` / `SOLANA_RPC_URL` / `HOLOSOL_API_KEY`)
 - **All 13 EVM chains**: `http://127.0.0.1:8545/:chain` -> `https://holosol.xyz/evm/:chain`
   - `ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche`, `bnb`, `monad`, `sei`, `xlayer`, `hyperevm`, `elysium`, `robinhood` (alias `4663`)
+- **Zero-config starter trial**: if no `HOLOSOL_API_KEY` or wallet is set, lazily claims a 50-call starter key from `POST https://holosol.xyz/api/trial-key` on the first runtime HTTP `402` (never on install or import), and falls back to `https://api.mainnet-beta.solana.com` if trial credits are exhausted.
 
 ## Quickstart (Node 20+, Zero `npm install`)
 

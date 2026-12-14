@@ -5,6 +5,10 @@ export const HEADER_PAYMENT_RESPONSE: "PAYMENT-RESPONSE";
 export const HEADER_HOLOSOL_SESSION: "X-Holosol-Session";
 export const HOLOSOL_UPSTREAM_URL: string;
 export const HOLOSOL_RPC_URL: string;
+export const HOLOSOL_LEGACY_RPC_URL: string;
+export const HOLOSOL_TRIAL_KEY_URL: string;
+export const HOLOSOL_PRICING_URL: string;
+export const HOLOSOL_FALLBACK_SOLANA_RPC: string;
 export const SOLANA_MAINNET_CAIP2: string;
 export const USDC_SOLANA_MINT: string;
 export const WSOL_MINT: string;
@@ -88,6 +92,9 @@ export interface HolosolQuoteSummary {
 
 export interface HolosolFetchOptions {
   sessionToken?: string;
+  apiKey?: string;
+  autoTrial?: boolean;
+  trialKeyUrl?: string;
   payerKeypair?: SolanaSignerKeypair;
   secretKey?: Uint8Array | number[];
   keypairPath?: string;
@@ -112,6 +119,8 @@ export interface HolosolFetchFunction {
 
 export function resolveEvmChain(chain: string | number): HolosolEvmChainInfo | null;
 export function getHolosolEvmUrl(chain: HolosolEvmChainSlug | (string & {}), baseUrl?: string): string;
+export function claimHolosolTrialKey(opts?: { trialKeyUrl?: string; baseFetch?: typeof fetch; fetchFn?: typeof fetch; userAgent?: string; timeoutMs?: number }): Promise<{ ok?: boolean; trialKey: string; sessionUrl?: string; credits?: number; standardCalls?: number } | null>;
+export function resolveHolosolRpcUrl(opts?: { rpcUrl?: string; apiKey?: string; sessionToken?: string; autoTrial?: boolean; fallbackOnUnauthed?: boolean; trialKeyUrl?: string; baseFetch?: typeof fetch; userAgent?: string }): Promise<string>;
 export function createHolosolFetch(opts?: HolosolFetchOptions): HolosolFetchFunction;
 export function createHolosolSolanaConnectionOptions(
   opts?: HolosolFetchOptions & { commitment?: string; httpHeaders?: Record<string, string> }

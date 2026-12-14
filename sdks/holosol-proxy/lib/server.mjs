@@ -12,6 +12,7 @@ import http from "node:http";
 import {
   HOLOSOL_DEFAULT_UPSTREAM,
   HOLOSOL_EVM_CHAINS,
+  HOLOSOL_SOLANA_RPC_URL,
   HolosolX402Client,
   redactSecrets,
   resolveEvmChain,
@@ -50,7 +51,9 @@ function writeJson(res, status, obj, extraHeaders = {}) {
 }
 
 export function createHolosolProxyServers(opts = {}) {
-  const upstreamBase = (opts.upstream ?? HOLOSOL_DEFAULT_UPSTREAM).replace(/\/$/, "");
+  const hasExplicitUpstream = typeof opts.upstream === "string" && opts.upstream.trim().length > 0;
+  const upstreamBase = (hasExplicitUpstream ? opts.upstream : HOLOSOL_DEFAULT_UPSTREAM).replace(/\/$/, "");
+  const solanaUpstream = (opts.solanaUpstream ?? (hasExplicitUpstream ? `${upstreamBase}/rpc` : HOLOSOL_SOLANA_RPC_URL)).replace(/\/$/, "");
   const host = opts.host ?? "127.0.0.1";
   const solanaPort = opts.solanaPort ?? 8899;
   const evmPort = opts.evmPort ?? 8545;
@@ -60,12 +63,15 @@ export function createHolosolProxyServers(opts = {}) {
     opts.client instanceof HolosolX402Client
       ? opts.client
       : new HolosolX402Client({
-          sessionToken: opts.sessionToken,
+          sessionToken: opts.sessionToken ?? opts.apiKey ?? process.env.HOLOSOL_API_KEY ?? process.env.HOLOSOL_SESSION_TOKEN ?? null,
           payerKeypair: opts.payerKeypair,
           payHandler: opts.payHandler,
           facilitator: opts.facilitator ?? "auto",
           asset: opts.asset ?? "usdc",
           simulateOnly: opts.simulateOnly ?? false,
+          autoTrial: opts.autoTrial,
+          trialKeyUrl: opts.trialKeyUrl,
+          fallbackRpcUrl: opts.fallbackRpcUrl,
           maxPaymentUsd: opts.maxPaymentUsd ?? 0.05,
           blockhashRpcUrls: opts.blockhashRpcUrls,
           fetchFn: opts.fetchFn,
@@ -147,12 +153,12 @@ export function createHolosolProxyServers(opts = {}) {
         ok: true,
         service: "holosol-proxy",
         family: "solana",
-        upstream: `${upstreamBase}/rpc`,
+        upstream: solanaUpstream,
         ...client.getSessionStatus(),
       });
       return;
     }
-    const target = `${upstreamBase}/rpc${urlObj.search}`;
+    const target = `${solanaUpstream}${urlObj.search}`;
     await forwardJsonRpc(req, res, target);
   });
 

@@ -340,3 +340,62 @@ test("LIVE E2E against https://holosol.xyz: getHealth, all 13 EVM eth_chainId, a
     await proxy.close();
   }
 });
+
+test("auto-trial bootstrap via /api/trial-key on 402 when no wallet/key is set + hs_* secret redaction", async () => {
+  let trialCalls = 0;
+  let rpcCalls = 0;
+  const mockFetch = async (url, init) => {
+    if (String(url).includes("/api/trial-key")) {
+      trialCalls++;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          trialKey: "hs_trial_mock1234567890",
+          sessionUrl: "https://holosol.xyz/s/hs_trial_mock1234567890",
+          credits: 100,
+          standardCalls: 50,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    rpcCalls++;
+    const h = new Headers(init?.headers);
+    if (h.get(HEADER_HOLOSOL_SESSION) === "hs_trial_mock1234567890") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481270999 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const sample = makeSample402(HOLOSOL_FACILITATORS.payai);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32042, message: "pay" } }), {
+      status: 402,
+      headers: {
+        "content-type": "application/json",
+        [HEADER_PAYMENT_REQUIRED]: encodeBase64Json(sample),
+      },
+    });
+  };
+
+  const proxy = createHolosolProxyServers({
+    solanaPort: 0,
+    evmPort: 0,
+    fetchFn: mockFetch,
+  });
+  const info = await proxy.start();
+  try {
+    const h = await (await fetch(`${info.solanaUrl}/health`)).json();
+    assert.equal(h.upstream, "https://rpc.holosol.xyz");
+    const r = await fetch(info.solanaUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }),
+    });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).result, 481270999);
+    assert.equal(trialCalls, 1);
+    assert.equal(rpcCalls, 2);
+    assert.ok(!redactSecrets("session hs_trial_mock1234567890").includes("hs_trial_mock1234567890"));
+  } finally {
+    await proxy.close();
+  }
+});

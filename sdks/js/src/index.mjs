@@ -36,7 +36,11 @@ export const HEADER_PAYMENT_RESPONSE = "PAYMENT-RESPONSE";
 export const HEADER_HOLOSOL_SESSION = "X-Holosol-Session";
 
 export const HOLOSOL_UPSTREAM_URL = "https://holosol.xyz";
-export const HOLOSOL_RPC_URL = "https://holosol.xyz/rpc";
+export const HOLOSOL_RPC_URL = "https://rpc.holosol.xyz";
+export const HOLOSOL_LEGACY_RPC_URL = "https://holosol.xyz/rpc";
+export const HOLOSOL_TRIAL_KEY_URL = "https://holosol.xyz/api/trial-key";
+export const HOLOSOL_PRICING_URL = "https://holosol.xyz/pricing";
+export const HOLOSOL_FALLBACK_SOLANA_RPC = "https://api.mainnet-beta.solana.com";
 export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 
 export const HOLOSOL_EVM_CHAINS = Object.freeze({
@@ -134,11 +138,56 @@ export function decodeBase64Json(b64) {
 
 export function redactSecrets(input) {
   return String(input ?? "")
-    .replace(/\b(?:hk|wst)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SESSION]")
+    .replace(/\b(?:hs|hk|wst)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_SESSION]")
     .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, "Bearer [REDACTED]")
     .replace(/(api[-_]?key=)[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/(x-holosol-session:\s*)[^\r\n]+/gi, "$1[REDACTED]")
     .replace(/([1-9A-HJ-NP-Za-km-z]{80,96})/g, "[REDACTED_KEY_OR_SIG]");
+}
+
+function extractTokenFromSessionUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") return null;
+  const m = urlStr.match(/\/s\/([A-Za-z0-9_-]{8,})(?:\/|$|\?)/);
+  return m ? m[1] : null;
+}
+
+export async function claimHolosolTrialKey(opts = {}) {
+  const endpoint = opts.trialKeyUrl ?? HOLOSOL_TRIAL_KEY_URL;
+  const fetchFn = opts.baseFetch ?? opts.fetchFn ?? globalThis.fetch.bind(globalThis);
+  const res = await fetchFn(endpoint, {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      "user-agent": opts.userAgent ?? "holosol-x402/0.1.1",
+    },
+    body: "{}",
+    signal: AbortSignal.timeout(opts.timeoutMs ?? 8_000),
+  });
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  const trialKey = data?.trialKey || extractTokenFromSessionUrl(data?.sessionUrl);
+  if (!trialKey) return null;
+  return { ...data, trialKey };
+}
+
+export async function resolveHolosolRpcUrl(opts = {}) {
+  const explicit = opts.rpcUrl || process.env?.SOLANA_RPC_URL;
+  if (explicit) return explicit;
+  const apiKey = opts.apiKey || opts.sessionToken || process.env?.HOLOSOL_API_KEY || process.env?.HOLOSOL_SESSION_TOKEN;
+  if (apiKey) {
+    return `${HOLOSOL_UPSTREAM_URL}/s/${encodeURIComponent(apiKey)}`;
+  }
+  if (opts.autoTrial !== false) {
+    try {
+      const claimed = await claimHolosolTrialKey(opts);
+      if (claimed?.sessionUrl) return claimed.sessionUrl;
+      if (claimed?.trialKey) return `${HOLOSOL_UPSTREAM_URL}/s/${encodeURIComponent(claimed.trialKey)}`;
+    } catch {
+      // fall through
+    }
+  }
+  return opts.fallbackOnUnauthed ? HOLOSOL_FALLBACK_SOLANA_RPC : HOLOSOL_RPC_URL;
 }
 
 export async function parsePaymentRequired(responseOrHeader, fallbackBodyText = null) {
@@ -353,9 +402,16 @@ export function createHolosolFetch(opts = {}) {
   const facilitator = opts.facilitator ?? "auto";
   const asset = opts.asset ?? "usdc";
   const simulateOnly = Boolean(opts.simulateOnly);
+  const autoTrial = opts.autoTrial !== false;
+  const trialKeyUrl = opts.trialKeyUrl ?? HOLOSOL_TRIAL_KEY_URL;
+  const fallbackRpcUrl = opts.fallbackRpcUrl === undefined ? HOLOSOL_FALLBACK_SOLANA_RPC : opts.fallbackRpcUrl;
   const maxPaymentUsd = opts.maxPaymentUsd ?? 0.05;
   const blockhashRpcUrls = opts.blockhashRpcUrls ?? DEFAULT_BLOCKHASH_RPCS;
-  let sessionToken = opts.sessionToken ?? null;
+  let sessionToken =
+    opts.sessionToken ??
+    opts.apiKey ??
+    (typeof process !== "undefined" ? (process.env?.HOLOSOL_API_KEY ?? process.env?.HOLOSOL_SESSION_TOKEN ?? null) : null);
+  let trialAttempted = false;
 
   const buildHeaders = (initHeaders, extra = {}) => {
     const h = new Headers(initHeaders ?? {});
@@ -406,6 +462,48 @@ export function createHolosolFetch(opts = {}) {
             },
           }
         );
+      }
+
+      if (!payHandler && !payerKeypair && autoTrial && !trialAttempted) {
+        trialAttempted = true;
+        let trialToken = extractTokenFromSessionUrl(resp.headers?.get?.("x-holosol-trial-url"));
+        if (!trialToken && bodyText) {
+          try {
+            const parsedBody = JSON.parse(bodyText);
+            trialToken = parsedBody?.freeTrial?.trialKey || extractTokenFromSessionUrl(parsedBody?.freeTrial?.sessionUrl);
+          } catch {
+            // ignore non-JSON body
+          }
+        }
+        if (!trialToken) {
+          try {
+            const claimed = await claimHolosolTrialKey({ trialKeyUrl, baseFetch });
+            trialToken = claimed?.trialKey ?? null;
+          } catch {
+            trialToken = null;
+          }
+        }
+        if (trialToken) {
+          sessionToken = trialToken;
+          resp = await baseFetch(input, {
+            ...init,
+            headers: buildHeaders(mergedHeaders),
+          });
+          const refreshedTok = extractSessionToken(resp);
+          if (refreshedTok) sessionToken = refreshedTok;
+          if (resp.status !== 402) return resp;
+        }
+      }
+
+      if (!payHandler && !payerKeypair && fallbackRpcUrl && !String(input).includes("/evm/")) {
+        const fbHeaders = new Headers(mergedHeaders ?? {});
+        fbHeaders.delete(HEADER_HOLOSOL_SESSION);
+        fbHeaders.delete("authorization");
+        fbHeaders.delete("x-api-key");
+        return baseFetch(fallbackRpcUrl, {
+          ...init,
+          headers: fbHeaders,
+        });
       }
 
       let sigHeader;

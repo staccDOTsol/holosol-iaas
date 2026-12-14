@@ -8,9 +8,12 @@ import {
   HEADER_PAYMENT_SIGNATURE,
   HOLOSOL_EVM_CHAINS,
   HOLOSOL_FACILITATORS,
+  HOLOSOL_LEGACY_RPC_URL,
   HOLOSOL_RPC_URL,
+  HOLOSOL_TRIAL_KEY_URL,
   SOLANA_MAINNET_CAIP2,
   USDC_SOLANA_MINT,
+  claimHolosolTrialKey,
   createHolosolEthersGetUrl,
   createHolosolFetch,
   createHolosolKitTransport,
@@ -21,6 +24,7 @@ import {
   encodeBase64Json,
   getHolosolEvmUrl,
   redactSecrets,
+  resolveHolosolRpcUrl,
 } from "../src/index.mjs";
 
 const TREASURY = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv";
@@ -148,13 +152,66 @@ test("createHolosolFetch + Solana ConnectionOptions + KitTransport + ViemTranspo
   assert.ok(!redactSecrets("Bearer hk_test_secret_123456").includes("hk_test_secret_123456"));
 });
 
-test("LIVE E2E sdks/js against https://holosol.xyz (getHealth, viem Base & Robinhood eth_chainId, simulateOnly 402)", async () => {
+test("LIVE E2E sdks/js against https://holosol.xyz + https://rpc.holosol.xyz (defaults, getHealth, viem Base & Robinhood eth_chainId, simulateOnly 402)", async () => {
+  assert.equal(HOLOSOL_RPC_URL, "https://rpc.holosol.xyz");
+  assert.equal(HOLOSOL_TRIAL_KEY_URL, "https://holosol.xyz/api/trial-key");
+
+  // Auto-trial bootstrap test (mocked 402 -> POST /api/trial-key -> cached hs_trial_* -> 200)
+  let trialClaims = 0;
+  const trialMockFetch = async (url, init) => {
+    if (String(url).includes("/api/trial-key")) {
+      trialClaims++;
+      return new Response(
+        JSON.stringify({ ok: true, trialKey: "hs_trial_sdk987654321", sessionUrl: "https://holosol.xyz/s/hs_trial_sdk987654321" }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    const h = new Headers(init?.headers);
+    if (h.get(HEADER_HOLOSOL_SESSION) === "hs_trial_sdk987654321") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481270555 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return mock402Response();
+  };
+  const autoFetch = createHolosolFetch({ baseFetch: trialMockFetch });
+  const autoRes = await autoFetch(HOLOSOL_RPC_URL, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }) });
+  assert.equal(autoRes.status, 200);
+  assert.equal((await autoRes.json()).result, 481270555);
+  assert.equal(trialClaims, 1);
+  assert.equal(autoFetch.getSessionTokenPresent(), true);
+  assert.ok(!redactSecrets("Bearer hs_trial_sdk987654321").includes("hs_trial_sdk987654321"));
+  const resolved = await resolveHolosolRpcUrl({ baseFetch: trialMockFetch });
+  assert.equal(resolved, "https://holosol.xyz/s/hs_trial_sdk987654321");
+
+  // Fallback to public RPC on 402 exhaustion when unconfigured
+  let fallbackHits = 0;
+  const exhaustedFetch = async (url) => {
+    if (String(url).includes("/api/trial-key")) {
+      return new Response(JSON.stringify({ error: "quota" }), { status: 429 });
+    }
+    if (String(url).includes("api.mainnet-beta.solana.com")) {
+      fallbackHits++;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481270111 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return mock402Response();
+  };
+  const fbFetch = createHolosolFetch({ baseFetch: exhaustedFetch });
+  const fbRes = await fbFetch(HOLOSOL_RPC_URL, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }) });
+  assert.equal(fbRes.status, 200);
+  assert.equal((await fbRes.json()).result, 481270111);
+  assert.equal(fallbackHits, 1);
+
   const hFetch = createHolosolFetch({ simulateOnly: true });
 
-  // Free Solana getHealth
-  const solRes = await hFetch(HOLOSOL_RPC_URL, {
+  // Free Solana getHealth via holosol.xyz/rpc
+  const solRes = await hFetch(HOLOSOL_LEGACY_RPC_URL, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "user-agent": "npm-refresh-t3/1 (stacc-fleet)" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
   });
   assert.equal(solRes.status, 200);
@@ -166,12 +223,12 @@ test("LIVE E2E sdks/js against https://holosol.xyz (getHealth, viem Base & Robin
   const rhClient = createHolosolViemTransport("robinhood")();
   assert.equal(String(await rhClient.request({ method: "eth_chainId" })).toLowerCase(), "0x1237");
 
-  // Live simulateOnly 402 quote parsing
+  // Live simulateOnly 402 quote parsing against https://rpc.holosol.xyz
   const quotes = [];
   const qFetch = createHolosolFetch({ simulateOnly: true, facilitator: "payai", onQuote: (q) => quotes.push(q) });
   const r402 = await qFetch(HOLOSOL_RPC_URL, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-holosol-force-402": "1" },
+    headers: { "content-type": "application/json", "x-holosol-force-402": "1", "user-agent": "npm-refresh-t3/1 (stacc-fleet)" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }),
   });
   assert.equal(r402.status, 402);
