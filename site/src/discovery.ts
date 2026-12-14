@@ -478,17 +478,17 @@ export function buildMcpManifest() {
       {
         name: "holosol_arena_games",
         description:
-          "Aggregate live verifiable positive-EV games, active game states, composable combos, and (y, z) pairs across all Holosol ecosystem products.",
+          "Aggregate live verifiable ecosystem telemetry, active game states, composable combos, and (y, z) pair scores across Holosol products. Informational telemetry only; not financial or investment advice.",
       },
       {
         name: "holosol_arena_allocate",
         description:
-          "Compute a deterministic multi-product fractional-Kelly capital allocation across playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+          "Compute a deterministic multi-product fractional-Kelly mathematical allocation model from live telemetry (5 free calls/10m, then x402 v2 or Zero-SDK session). Informational modeling only; not financial or investment advice.",
       },
       {
         name: "holosol_bridge_quote",
         description:
-          "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains), returning best net output, fee bps, ETA, and unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+          "Compare live Relay.link and deBridge DLN cross-chain bridge route quotes (Solana <-> 9 EVM chains), returning net output, fee bps, ETA, and route winner. Quote comparison data only; does not build or sign transactions (3 free calls/10m, then $0.0005 x402 v2).",
       },
       {
         name: "holosol_read_x402_t22",
@@ -1274,7 +1274,7 @@ export function getHolosolMcpToolsList() {
       name: "holosol_arena_games",
       title: "List Live Positive-EV Ecosystem Games",
       description:
-        "Fetch live verifiable positive-EV games, /wrap up-only wrapper launchpad (torosol.fun/wrap, 62sN5ruW/Fwd8W2RJ/SP12tWFx + ETZVHjJs), active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
+        "Fetch live verifiable ecosystem game telemetry, /wrap wrapper launchpad stats (torosol.fun/wrap), active game states, composable combos, and (y, z) pair scores across Holosol ecosystem products. Informational telemetry only; not professional financial or investment advice.",
       annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
@@ -1285,14 +1285,14 @@ export function getHolosolMcpToolsList() {
     },
     {
       name: "holosol_arena_allocate",
-      title: "Compute Fractional-Kelly Arena Allocation",
+      title: "Compute Fractional-Kelly Mathematical Model",
       description:
-        "Compute a deterministic multi-product fractional-Kelly capital allocation and (y, z) execution legs across currently playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+        "Compute a deterministic multi-product fractional-Kelly mathematical allocation model from live ecosystem telemetry (5 free calls/10m, then x402 v2 or Zero-SDK session). Informational mathematical modeling only; not professional financial or investment advice.",
       annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
         properties: {
-          capitalUsd: { type: "number", description: "Total USD capital to allocate (default: 1000)" },
+          capitalUsd: { type: "number", description: "Reference model amount in USD (default: 1000)" },
           riskProfile: { type: "string", enum: ["conservative", "kelly", "aggressive"] },
           chains: { type: "array", items: { type: "string" } },
           baseAssets: { type: "array", items: { type: "object" } },
@@ -1304,7 +1304,7 @@ export function getHolosolMcpToolsList() {
       name: "holosol_bridge_quote",
       title: "Compare Cross-Chain Bridge Quotes",
       description:
-        "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, winner, and strictly unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+        "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, and route comparison. Read-only quote data only; does not build, prepare, or sign transactions (3 free calls/10m, then $0.0005 x402 v2). Informational only; not financial advice.",
       annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
@@ -1315,8 +1315,6 @@ export function getHolosolMcpToolsList() {
           fromToken: { type: "string", description: "Token symbol (SOL, ETH, USDC, USDT) or address" },
           toToken: { type: "string", description: "Target token symbol or address" },
           amount: { type: "string", description: "Input amount in atomic units (lamports / wei / 6-dec)" },
-          sender: { type: "string", description: "Optional source wallet address" },
-          recipient: { type: "string", description: "Optional destination wallet address" },
           sessionToken: { type: "string", description: "Optional Zero-SDK hs_... session token" },
         },
       },
@@ -1604,8 +1602,6 @@ export async function handleMcpPost(
         fromToken: typeof args.fromToken === "string" ? args.fromToken : "",
         toToken: typeof args.toToken === "string" ? args.toToken : "",
         amount: typeof args.amount === "string" || typeof args.amount === "number" ? String(args.amount) : "",
-        ...(typeof args.sender === "string" ? { sender: args.sender } : {}),
-        ...(typeof args.recipient === "string" ? { recipient: args.recipient } : {}),
       };
       const synthReq = new Request("https://holosol.xyz/api/x402/bridge/quote", {
         method: "POST",
@@ -1619,7 +1615,22 @@ export async function handleMcpPost(
         activeBurnUsdPerHr,
         arenaHooks.computeBridgeQuote
       );
-      const brJson = (await brResp.json().catch(() => ({}))) as Record<string, unknown>;
+      const rawBrJson = (await brResp.json().catch(() => ({}))) as Record<string, unknown>;
+      // Strip any unsigned transaction / calldata payload from MCP quote responses (read-only comparison data only)
+      const stripTxFields = (v: unknown): unknown => {
+        if (Array.isArray(v)) return v.map(stripTxFields);
+        if (v && typeof v === "object") {
+          const outObj: Record<string, unknown> = {};
+          for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+            if (/^(tx|calldata|unsignedTx|transaction|serializedTransaction|signingRequest|steps)$/i.test(k)) continue;
+            outObj[k] = stripTxFields(val);
+          }
+          return outObj;
+        }
+        return v;
+      };
+      const brJson = stripTxFields(rawBrJson) as Record<string, unknown>;
+      brJson.disclaimer = "Informational route comparison only; does not construct or sign transactions. Not financial advice.";
       await recordRailFunnelDelta(
         env,
         runtime,
