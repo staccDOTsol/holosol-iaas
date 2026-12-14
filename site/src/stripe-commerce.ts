@@ -20,8 +20,13 @@ export const DEFAULT_STRIPE_PROFILE_ID = "profile_61VvncYWLaGrajRu3A6VvncX1ESQqw
 export const TEMPO_USDCE_ADDRESS = "0x20c000000000000000000000b9537d11c60e8b50";
 export const TEMPO_CHAIN_ID = 4217;
 export const STRIPE_CRYPTO_PREVIEW_VERSION = "2026-05-27.preview";
+export const VERIFIED_CREDITS_PER_USD_CENT = 200; // $0.01=200cr, $1=20k, $9=180k, $29=580k, $99=1.98M
 export const ACP_API_VERSION = "2026-04-17";
 export const UCP_SPEC_VERSION = "2026-08-25";
+
+export function creditsFromVerifiedUsdCents(cents: number): number {
+  return Math.trunc(cents) * VERIFIED_CREDITS_PER_USD_CENT;
+}
 
 export interface StripePackSpec {
   id: "micro" | "try" | "starter" | "pro" | "scale";
@@ -692,20 +697,29 @@ export async function handleStripeClaimGet(
       { status: 402, headers: cors }
     );
   }
+  const currency = String(res.data.currency ?? "").trim().toLowerCase();
+  if (currency !== "usd") {
+    return new Response(
+      JSON.stringify({ ok: false, error: `Unsupported Stripe session currency (${currency || "missing"})` }),
+      { status: 402, headers: cors }
+    );
+  }
+  const amountCents = Number(res.data.amount_total);
+  if (!Number.isInteger(amountCents) || amountCents <= 0) {
+    return new Response(
+      JSON.stringify({ ok: false, error: "Invalid Stripe session amount_total" }),
+      { status: 402, headers: cors }
+    );
+  }
 
+  // P0 #1248: Derive credits STRICTLY from Stripe's server-side verified amount_total (USD cents).
+  // NEVER trust query params, request body, or metadata.credits/metadata.usd!
+  const paidUsd = Number((amountCents / 100).toFixed(2));
+  const credits = creditsFromVerifiedUsdCents(amountCents);
+  const matchedPack = MPP_ALL_PACKS.find((p) => p.cents === amountCents);
   const meta = (res.data.metadata && typeof res.data.metadata === "object"
     ? (res.data.metadata as Record<string, unknown>)
     : {}) as Record<string, unknown>;
-  const amountCents = Number(res.data.amount_total ?? 0);
-  const paidUsd = Number.isFinite(amountCents) && amountCents > 0 ? amountCents / 100 : Number(meta.usd ?? 1);
-  const pack = resolveStripePack({ packId: meta.pack_id, usd: paidUsd });
-  const metaCredits = Number(meta.credits ?? 0);
-  const credits =
-    Number.isFinite(metaCredits) && metaCredits > 0
-      ? Math.round(metaCredits)
-      : amountCents === pack.cents
-        ? pack.credits
-        : Math.max(1000, Math.round(paidUsd * 20_000));
 
   const minted = await mintPrepaidSessionKey({
     env,
@@ -719,8 +733,10 @@ export async function handleStripeClaimGet(
 
   const receipt = {
     ...minted,
-    paidUsd: Number(paidUsd.toFixed(2)),
-    packId: pack.id,
+    paidUsd,
+    amountCents,
+    currency: "usd",
+    packId: matchedPack?.id ?? "custom",
     stripeSessionId: sessionId,
   };
 
@@ -820,29 +836,12 @@ export async function handleMppPackRequest(
     "cache-control": "no-store",
   };
 
-  const resolved = resolveStripePackStrict(
-    {
-      packId: body.packId ?? body.pack ?? url.searchParams.get("pack") ?? url.searchParams.get("packId"),
-      usd: body.usd ?? url.searchParams.get("usd"),
-      amount: body.amount ?? url.searchParams.get("amount"),
-      amountUsd: body.amountUsd ?? url.searchParams.get("amountUsd"),
-      priceId: body.priceId,
-      price: body.price,
-      quantity: body.quantity,
-    },
-    { allowMicro: true, requireExplicit: true }
-  );
-  if (!resolved.ok) {
-    return new Response(
-      JSON.stringify({ ok: false, error: resolved.error, allowedPacks: MPP_ALL_PACKS.map((p) => p.id) }),
-      { status: 400, headers: baseHeaders }
-    );
-  }
-  const pack = resolved.pack;
   const secret = env.MPP_SECRET_KEY?.trim() || "holosol-mpp-public-stateless-v1";
   const profileId = env.STRIPE_PROFILE_ID || DEFAULT_STRIPE_PROFILE_ID;
 
   // Retry path: Authorization: Payment <b64url>
+  // P0 #1248: NEVER trust client-supplied pack/credits/query params on claim!
+  // Handle Authorization: Payment FIRST and derive credits strictly from Stripe's verified amount_received!
   const authHdr = request.headers.get("authorization") ?? "";
   if (/^Payment\b/i.test(authHdr)) {
     const mppMatch = authHdr.match(/^Payment\s+([A-Za-z0-9\-_]+=*)$/i);
@@ -887,12 +886,15 @@ export async function handleMppPackRequest(
       );
     }
 
-    // Path A: Stripe SPT (>= $0.50 packs)
+    // Path A: Stripe SPT (>= $0.50 packs; amount strictly from HMAC-signed challenge.request & verified PI!)
     if (method === "stripe") {
-      if (pack.cents < 50) {
+      const signedReq = decodeB64UrlJson<{ amount?: string; currency?: string }>(ch.request);
+      const signedCents = Number(signedReq?.amount ?? 0);
+      const signedCur = String(signedReq?.currency ?? "").trim().toLowerCase();
+      if (signedCur !== "usd" || !Number.isInteger(signedCents) || signedCents < 50) {
         return new Response(
-          JSON.stringify({ ok: false, error: "Stripe SPT requires amount >= $0.50" }),
-          { status: 400, headers: baseHeaders }
+          JSON.stringify({ ok: false, error: "Invalid signed Stripe SPT challenge amount/currency" }),
+          { status: 402, headers: baseHeaders }
         );
       }
       const spt = String(cred.payload.spt ?? cred.payload.shared_payment_granted_token ?? cred.payload.token ?? "").trim();
@@ -902,7 +904,7 @@ export async function handleMppPackRequest(
           { status: 402, headers: baseHeaders }
         );
       }
-      const idempKey = `spt_${sha256HexSync(`${pack.id}:${spt}`).slice(0, 24)}`;
+      const idempKey = `spt_${sha256HexSync(`${signedCents}:${spt}`).slice(0, 24)}`;
       const existing = await loadSettledStripePi(env, idempKey);
       if (existing) {
         return new Response(JSON.stringify({ ...existing.body, idempotent: true }), {
@@ -911,28 +913,38 @@ export async function handleMppPackRequest(
         });
       }
       const piRes = await stripeApiRequest(env, "POST", "/v1/payment_intents", {
-        amount: String(pack.cents),
+        amount: String(signedCents),
         currency: "usd",
         confirm: "true",
         "automatic_payment_methods[enabled]": "true",
         "automatic_payment_methods[allow_redirects]": "never",
         "payment_method_data[type]": "card",
         "payment_method_data[shared_payment_granted_token]": spt,
-        "metadata[mpp_pack_id]": pack.id,
-        "metadata[credits]": String(pack.credits),
       });
-      if (!piRes.ok || piRes.data.status !== "succeeded") {
+      const piCur = String(piRes.data.currency ?? "").trim().toLowerCase();
+      const verifiedCents = Number(piRes.data.amount_received);
+      if (
+        !piRes.ok ||
+        piRes.data.status !== "succeeded" ||
+        piCur !== "usd" ||
+        !Number.isInteger(verifiedCents) ||
+        verifiedCents < signedCents ||
+        verifiedCents <= 0
+      ) {
         return new Response(
           JSON.stringify({ ok: false, error: safeStripeErrMsg(piRes.data, "Stripe SPT charge failed") }),
           { status: 402, headers: baseHeaders }
         );
       }
       const piId = String(piRes.data.id ?? `pi_${crypto.randomUUID().slice(0, 12)}`);
+      const verifiedUsd = Number((verifiedCents / 100).toFixed(2));
+      const verifiedCredits = creditsFromVerifiedUsdCents(verifiedCents);
+      const matchedPack = MPP_ALL_PACKS.find((p) => p.cents === verifiedCents);
       const minted = await mintPrepaidSessionKey({
         env,
         runtime,
-        credits: pack.credits,
-        usd: pack.usd,
+        credits: verifiedCredits,
+        usd: verifiedUsd,
         sourceChain: "mpp-stripe",
         payerLabel: `mpp:${piId}`,
         topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
@@ -942,11 +954,19 @@ export async function handleMppPackRequest(
         method: "stripe",
         reference: piId,
         timestamp: new Date().toISOString(),
-        amount: String(pack.cents),
+        amount: String(verifiedCents),
         currency: "usd",
       };
       const receiptHeader = encodeB64UrlJson(receiptObj);
-      const outBody = { ok: true, protocol: "mpp", packId: pack.id, paymentIntentId: piId, receipt: receiptObj, ...minted };
+      const outBody = {
+        ok: true,
+        protocol: "mpp",
+        packId: matchedPack?.id ?? "custom",
+        amountCents: verifiedCents,
+        paymentIntentId: piId,
+        receipt: receiptObj,
+        ...minted,
+      };
       await saveSettledStripePi(env, idempKey, { receiptHeader, body: outBody });
       await saveSettledStripePi(env, piId, { receiptHeader, body: outBody });
       return new Response(JSON.stringify(outBody), {
@@ -989,23 +1009,35 @@ export async function handleMppPackRequest(
         );
       }
       const piStatus = String(piCheck.data.status ?? "");
-      const amtReceived = Number(piCheck.data.amount_received ?? piCheck.data.amount ?? 0);
-      if (piStatus !== "succeeded" || !Number.isFinite(amtReceived) || amtReceived < rec.cents) {
+      const piCur = String(piCheck.data.currency ?? "").trim().toLowerCase();
+      // STRICT P0 #1248: MUST read amount_received directly (no fallback to expected amount or client params!)
+      const amtReceived = Number(piCheck.data.amount_received);
+      if (
+        piStatus !== "succeeded" ||
+        piCur !== "usd" ||
+        !Number.isInteger(amtReceived) ||
+        amtReceived <= 0 ||
+        amtReceived < rec.cents
+      ) {
         return new Response(
           JSON.stringify({
             ok: false,
-            error: `Stripe PaymentIntent not yet succeeded (status=${piStatus})`,
+            error: `Stripe PaymentIntent not verified paid (status=${piStatus}, currency=${piCur || "missing"}, amount_received=${Number.isFinite(amtReceived) ? amtReceived : 0})`,
             paymentIntentId: rec.paymentIntentId,
             status: piStatus,
           }),
           { status: 402, headers: baseHeaders }
         );
       }
+      const verifiedCents = Math.trunc(amtReceived);
+      const verifiedUsd = Number((verifiedCents / 100).toFixed(2));
+      const verifiedCredits = creditsFromVerifiedUsdCents(verifiedCents);
+      const matchedPack = MPP_ALL_PACKS.find((p) => p.cents === verifiedCents);
       const minted = await mintPrepaidSessionKey({
         env,
         runtime,
-        credits: rec.credits,
-        usd: rec.usd,
+        credits: verifiedCredits,
+        usd: verifiedUsd,
         sourceChain: `mpp-${method}`,
         payerLabel: `mpp:${rec.paymentIntentId}`,
         topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
@@ -1015,14 +1047,15 @@ export async function handleMppPackRequest(
         method,
         reference: rec.paymentIntentId,
         timestamp: new Date().toISOString(),
-        amount: String(Math.round(rec.usd * 1_000_000)),
+        amount: String(Math.round(verifiedUsd * 1_000_000)),
         currency: method === "tempo" ? TEMPO_USDCE_ADDRESS : USDC_MAINNET_MINT,
       };
       const receiptHeader = encodeB64UrlJson(receiptObj);
       const outBody = {
         ok: true,
         protocol: "mpp",
-        packId: rec.packId,
+        packId: matchedPack?.id ?? "custom",
+        amountCents: verifiedCents,
         paymentIntentId: rec.paymentIntentId,
         receipt: receiptObj,
         ...minted,
@@ -1039,6 +1072,26 @@ export async function handleMppPackRequest(
       { status: 402, headers: baseHeaders }
     );
   }
+
+  const resolved = resolveStripePackStrict(
+    {
+      packId: body.packId ?? body.pack ?? url.searchParams.get("pack") ?? url.searchParams.get("packId"),
+      usd: body.usd ?? url.searchParams.get("usd"),
+      amount: body.amount ?? url.searchParams.get("amount"),
+      amountUsd: body.amountUsd ?? url.searchParams.get("amountUsd"),
+      priceId: body.priceId,
+      price: body.price,
+      quantity: body.quantity,
+    },
+    { allowMicro: true, requireExplicit: true }
+  );
+  if (!resolved.ok) {
+    return new Response(
+      JSON.stringify({ ok: false, error: resolved.error, allowedPacks: MPP_ALL_PACKS.map((p) => p.id) }),
+      { status: 400, headers: baseHeaders }
+    );
+  }
+  const pack = resolved.pack;
 
   // Unpaid GET/POST /api/mpp/pack -> Create & confirm fresh Stripe PaymentIntent (mode: "deposit") FIRST!
   const depositPiRes = await stripeApiRequest(
@@ -1446,13 +1499,29 @@ export async function handleAcpRequest(
     }
     const items = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [];
     const firstItem = items[0] ?? {};
-    const pack = resolveStripePack({
-      packId: firstItem.id ?? body.packId ?? body.pack,
-      usd: body.usd,
-      priceId: firstItem.price_id ?? body.priceId,
-    });
+    const rawItemId = firstItem.id ?? body.packId ?? body.pack;
+    const normalizedItemId =
+      typeof rawItemId === "string" ? rawItemId.trim().replace(/^holosol-rpc-/i, "") : rawItemId;
+    const resolvedAcp = resolveStripePackStrict(
+      {
+        packId: normalizedItemId,
+        usd: body.usd,
+        amount: body.amount,
+        amountUsd: body.amountUsd,
+        priceId: firstItem.price_id ?? body.priceId,
+        quantity: firstItem.quantity ?? body.quantity,
+      },
+      { allowMicro: false, requireExplicit: true }
+    );
+    if (!resolvedAcp.ok) {
+      return new Response(
+        JSON.stringify({ type: "invalid_request", code: "invalid_item", message: resolvedAcp.error }),
+        { status: 400, headers }
+      );
+    }
+    const pack = resolvedAcp.pack;
     const rawQty = Number(firstItem.quantity ?? body.quantity ?? 1);
-    const quantity = Number.isFinite(rawQty) && rawQty >= 1 && rawQty <= 10 ? Math.trunc(rawQty) : 1;
+    const quantity = Number.isInteger(rawQty) && rawQty >= 1 && rawQty <= 10 ? rawQty : 1;
     const buyer = (body.buyer && typeof body.buyer === "object" ? body.buyer : {}) as Record<string, unknown>;
     const buyerEmail =
       typeof buyer.email === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyer.email.trim())
@@ -1591,7 +1660,16 @@ export async function handleAcpRequest(
       "metadata[pack_id]": sess.packId,
       "metadata[credits]": String(sess.credits),
     });
-    if (!piRes.ok || piRes.data.status !== "succeeded") {
+    const piCur = String(piRes.data.currency ?? "").trim().toLowerCase();
+    const verifiedCents = Number(piRes.data.amount_received);
+    if (
+      !piRes.ok ||
+      piRes.data.status !== "succeeded" ||
+      piCur !== "usd" ||
+      !Number.isInteger(verifiedCents) ||
+      verifiedCents < sess.amountCents ||
+      verifiedCents <= 0
+    ) {
       return new Response(
         JSON.stringify({
           type: "payment_error",
@@ -1603,11 +1681,12 @@ export async function handleAcpRequest(
     }
 
     const piId = String(piRes.data.id ?? `pi_${crypto.randomUUID().slice(0, 12)}`);
+    const verifiedCredits = creditsFromVerifiedUsdCents(verifiedCents);
     const minted = await mintPrepaidSessionKey({
       env,
       runtime,
-      credits: sess.credits,
-      usd: sess.amountCents / 100,
+      credits: verifiedCredits,
+      usd: Number((verifiedCents / 100).toFixed(2)),
       sourceChain: "acp-stripe",
       payerLabel: `acp:${piId}`,
     });

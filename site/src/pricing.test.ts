@@ -4543,8 +4543,34 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         return Response.json({
           id: "cs_test_holosol_999000111",
           payment_status: "paid",
+          currency: "usd",
           amount_total: 2900,
           metadata: { pack_id: "pro", usd: "29", credits: "580000" },
+        });
+      }
+      if (url.startsWith("https://api.stripe.com/v1/checkout/sessions/cs_test_tamper_1usd")) {
+        return Response.json({
+          id: "cs_test_tamper_1usd",
+          payment_status: "paid",
+          currency: "usd",
+          amount_total: 100,
+          metadata: { pack_id: "scale", usd: "99", credits: "1980000" },
+        });
+      }
+      if (url.startsWith("https://api.stripe.com/v1/checkout/sessions/cs_test_bad_cur_999")) {
+        return Response.json({
+          id: "cs_test_bad_cur_999",
+          payment_status: "paid",
+          currency: "eur",
+          amount_total: 2900,
+        });
+      }
+      if (url.startsWith("https://api.stripe.com/v1/checkout/sessions/cs_test_zero_amt_999")) {
+        return Response.json({
+          id: "cs_test_zero_amt_999",
+          payment_status: "paid",
+          currency: "usd",
+          amount_total: 0,
         });
       }
       if (url === "https://api.stripe.com/v1/payment_intents" && init?.method === "POST") {
@@ -4571,7 +4597,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
             },
           });
         }
-        return Response.json({ id: `pi_test_holosol_${stripePiCalls}`, status: "succeeded", amount: 2900, currency: "usd" });
+        return Response.json({ id: `pi_test_holosol_${stripePiCalls}`, status: "succeeded", amount: 2900, amount_received: 2900, currency: "usd" });
       }
       if (url.startsWith("https://api.stripe.com/v1/payment_intents/pi_dep_holosol_") && init?.method === "GET") {
         return Response.json({
@@ -4643,6 +4669,30 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jClaim2.idempotent).toBe(true);
       expect(jClaim2.sessionToken).toBe(jClaim1.sessionToken);
 
+      // P0 #1248 tamper resistance: $1 paid session claimed with ?pack=scale&credits=1980000 MUST mint strictly 20,000 cr ($1)!
+      const rTamper = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_tamper_1usd&pack=scale&credits=1980000"),
+        stripeEnv
+      );
+      expect(rTamper.status).toBe(200);
+      const jTamper = (await rTamper.json()) as { ok: boolean; creditsGranted: number; paidUsd: number; packId: string };
+      expect(jTamper.ok).toBe(true);
+      expect(jTamper.creditsGranted).toBe(20000);
+      expect(jTamper.paidUsd).toBe(1);
+      expect(jTamper.packId).toBe("try");
+
+      // Non-USD or zero amount_total MUST fail closed 402!
+      const rBadCur = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_bad_cur_999"),
+        stripeEnv
+      );
+      expect(rBadCur.status).toBe(402);
+      const rZeroAmt = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_zero_amt_999"),
+        stripeEnv
+      );
+      expect(rZeroAmt.status).toBe(402);
+
       // 2. P0 #1223/#1229: /rpc is clean x402 v2 (NO unverified WWW-Authenticate, NO static cda_* addresses, X Layer USDt0 present)
       const rRpc402 = await worker.fetch(
         new Request("https://holosol.xyz/rpc", {
@@ -4697,21 +4747,22 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         stripeEnv
       );
       expect(rMicroPending.status).toBe(402);
-      // After PaymentIntent succeeds -> mints /s/<token> + idempotent on replay!
+      // After PaymentIntent succeeds -> even with tampered ?pack=scale&credits=1980000, MUST mint strictly 200 cr ($0.01)!
       mockDepositPiSucceeded = true;
       const rMicroPaid = await worker.fetch(
-        new Request("https://holosol.xyz/api/mpp/pack", {
+        new Request("https://holosol.xyz/api/mpp/pack?pack=scale&credits=1980000", {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Payment ${microCred}` },
-          body: JSON.stringify({ packId: "micro" }),
+          body: JSON.stringify({ packId: "scale", credits: 1980000 }),
         }),
         stripeEnv
       );
       expect(rMicroPaid.status).toBe(200);
       expect(rMicroPaid.headers.get("payment-receipt")).toBeTruthy();
-      const jMicroPaid = (await rMicroPaid.json()) as { ok: boolean; sessionToken: string; creditsGranted: number };
+      const jMicroPaid = (await rMicroPaid.json()) as { ok: boolean; sessionToken: string; creditsGranted: number; packId: string };
       expect(jMicroPaid.ok).toBe(true);
       expect(jMicroPaid.creditsGranted).toBe(200);
+      expect(jMicroPaid.packId).toBe("micro");
 
       // Forged Authorization: Payment MUST fail closed 402!
       const rForgedMpp = await worker.fetch(
@@ -4763,6 +4814,16 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jUcp.payment.handlers[0].name).toBe("com.stripe.payments");
       expect(jUcp.payment.handlers[0].config.business_profile).toBe("profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm");
       expect(jUcp.payment.handlers[0].config.environment).toBe("livemode");
+
+      const rAcpBad = await worker.fetch(
+        new Request("https://holosol.xyz/acp/checkout_sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ items: [{ id: "nonexistent_acp_pack", quantity: 1 }] }),
+        }),
+        stripeEnv
+      );
+      expect(rAcpBad.status).toBe(400);
 
       const rAcpCreate = await worker.fetch(
         new Request("https://holosol.xyz/acp/checkout_sessions", {
