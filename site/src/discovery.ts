@@ -1350,7 +1350,13 @@ export function getHolosolMcpToolsList() {
         },
       },
     },
-  ];
+  ].map((tool) => ({
+    ...tool,
+    annotations: {
+      title: tool.title,
+      ...tool.annotations,
+    },
+  }));
 }
 
 export async function handleMcpPost(

@@ -5751,11 +5751,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       );
       expect(rMcpTools.status).toBe(200);
       const jMcp = (await rMcpTools.json()) as {
-        result: { tools: Array<{ name: string; annotations?: Record<string, unknown> }> };
+        result: { tools: Array<{ name: string; title: string; annotations?: Record<string, unknown> }> };
       };
       expect(jMcp.result.tools.length).toBe(12);
       for (const tool of jMcp.result.tools) {
         expect(tool.annotations).toBeDefined();
+        expect(tool.annotations?.title).toBe(tool.title);
         expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
         expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
         expect(typeof tool.annotations?.idempotentHint).toBe("boolean");
