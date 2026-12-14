@@ -48,6 +48,7 @@ import {
   handleStripeClaimGet,
   STRIPE_PREPAID_PACKS,
 } from "./stripe-commerce";
+import { handleTrialKeyRequest, renderPrivacyHtml } from "./trial-keys";
 import {
   buildAgentSkillsIndex,
   buildAiCatalog,
@@ -2335,6 +2336,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boo
               `<button type="button" class="pack-pill${pk.id === defaultPack.id ? " active" : ""}" data-pack-usd="${pk.usd}" aria-pressed="${pk.id === defaultPack.id ? "true" : "false"}">${escHtml(pk.label)}</button>`
           )
           .join("")}
+        <button type="button" id="claim-trial-key-btn" class="pack-pill" style="border-color:rgba(56,189,248,.45);color:var(--cyan);">Claim 50 Free Calls</button>
       </div>
       <div class="key-rails">Drop-in <code>https://holosol.xyz/s/&lt;key&gt;</code>: Solana HTTP, WSS, Yellowstone gRPC + 13 EVM chains. Works unmodified in <code>solana-cli</code>, <code>web3.js</code>, <code>viem</code>, <code>ethers</code>.</div>
       <form id="holosol-key-form" class="key-cta-row" toolname="holosol_buy_api_key" tooldescription="Buy a prepaid 14-chain Holosol RPC API key ($1/$9/$29/$99, 365d TTL) via Stripe Card/Apple Pay/Link or USDC">
@@ -3907,6 +3909,33 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   }
   var stripeBtnEl = document.getElementById("buy-stripe-key-btn");
   if (stripeBtnEl) stripeBtnEl.addEventListener("click", runStripeCheckout);
+  var trialBtnEl = document.getElementById("claim-trial-key-btn");
+  if (trialBtnEl) {
+    trialBtnEl.addEventListener("click", async function(){
+      var out = document.getElementById("key-minted-out");
+      trialBtnEl.disabled = true;
+      var origLabel = trialBtnEl.textContent;
+      trialBtnEl.textContent = "Minting 50 free calls...";
+      if (out) { out.className = "key-minted open"; out.textContent = "Issuing 24h free starter key (100 cr = 50 RPC or aichat calls)..."; }
+      try {
+        var r = await fetch("/api/trial-key", { method: "POST" });
+        var j = await r.json();
+        if (!r.ok || !j.ok || !j.sessionUrl) throw new Error(j.error || "Trial key unavailable");
+        if (out) {
+          out.className = "key-minted open";
+          out.innerHTML =
+            "<div><b>50 FREE CALLS READY (" + Number(j.creditsRemaining || 0) + " cr · 24h TTL)</b></div>" +
+            "<div class=\\"mint-url\\"><code>" + j.sessionUrl + "</code></div>" +
+            "<div class=\\"mint-url\\"><code>curl -s -X POST " + j.sessionUrl + " -H 'Content-Type: application/json' -d '{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"getSlot\\",\\"params\\":[]}'</code></div>";
+        }
+      } catch (e) {
+        if (out) { out.className = "key-minted open err"; out.textContent = "Free trial key: " + String(e && e.message ? e.message : e); }
+      } finally {
+        trialBtnEl.disabled = false;
+        trialBtnEl.textContent = origLabel;
+      }
+    });
+  }
   var keyFormEl = document.getElementById("holosol-key-form");
   if (keyFormEl) keyFormEl.addEventListener("submit", function(ev){ ev.preventDefault(); runStripeCheckout(); });
 
@@ -4142,7 +4171,7 @@ async function routeRequest(
         "access-control-allow-headers":
           "Content-Type, Authorization, X-API-Key, PAYMENT-SIGNATURE, X-PAYMENT, SIGN-IN-WITH-X, X-Holosol-Session, X-Holosol-Force-402, X-Holosol-Trial, X-Holosol-Source, Mcp-Session-Id, MCP-Protocol-Version, A2A-Version, X-A2A-Extensions, Idempotency-Key, API-Version, Request-Id, Last-Event-ID",
         "access-control-expose-headers":
-          "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, MCP-Protocol-Version, A2A-Version, X-A2A-Extensions, Link, X-Holosol-Discovery, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+          "WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE, MCP-Protocol-Version, A2A-Version, X-A2A-Extensions, Link, X-Holosol-Discovery, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Url, X-Holosol-Trial-Header, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
         "access-control-max-age": "86400",
       },
     });
@@ -4343,13 +4372,15 @@ async function routeRequest(
     if (rawSegs.length === 1) {
       const beforeSettled = runtime.metrics.x402Settlements;
       const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+      const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
       const resp = await handleRpcPost(request, env, runtime, activeBurn, {
         sessionTokenOverride: token,
         waitUntil: waitUntilFn,
       });
       const settledNow = runtime.metrics.x402Settlements > beforeSettled;
       const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
-      if (settledNow || droppedNow) schedulePersist(settledNow);
+      const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
+      if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
       return resp;
     }
     if (rawSegs.length === 3 && rawSegs[1] === "evm") {
@@ -4369,6 +4400,7 @@ async function routeRequest(
       }
       const beforeSettled = runtime.metrics.x402Settlements;
       const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+      const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
       const resp = await handleRpcPost(request, env, runtime, activeBurn, {
         url: evmUrl,
         planeLabel: `evm-${chain}`,
@@ -4377,7 +4409,8 @@ async function routeRequest(
       });
       const settledNow = runtime.metrics.x402Settlements > beforeSettled;
       const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
-      if (settledNow || droppedNow) schedulePersist(settledNow);
+      const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
+      if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
       return resp;
     }
     return Response.json(
@@ -4460,10 +4493,12 @@ async function routeRequest(
   if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
     const beforeSettled = runtime.metrics.x402Settlements;
     const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+    const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
     const resp = await handleRpcPost(request, env, runtime, activeBurn, { waitUntil: waitUntilFn });
     const settledNow = runtime.metrics.x402Settlements > beforeSettled;
     const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
-    if (settledNow || droppedNow) schedulePersist(settledNow);
+    const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
+    if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
     return resp;
   }
 
@@ -4491,6 +4526,7 @@ async function routeRequest(
     }
     const beforeSettled = runtime.metrics.x402Settlements;
     const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+    const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
     const resp = await handleRpcPost(request, env, runtime, activeBurn, {
       url: evmUrl,
       planeLabel: `evm-${chain}`,
@@ -4498,7 +4534,8 @@ async function routeRequest(
     });
     const settledNow = runtime.metrics.x402Settlements > beforeSettled;
     const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
-    if (settledNow || droppedNow) schedulePersist(settledNow);
+    const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
+    if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
     return resp;
   }
 
@@ -4868,15 +4905,36 @@ async function routeRequest(
     });
   }
 
+  if (url.pathname === "/api/trial-key") {
+    const resp = await handleTrialKeyRequest(request, env, runtime);
+    if (request.method === "POST" && resp.status === 200) schedulePersist(true);
+    return resp;
+  }
+  if ((url.pathname === "/privacy" || url.pathname === "/privacy-policy") && (request.method === "GET" || request.method === "HEAD")) {
+    return withDiscoveryHeaders(
+      new Response(request.method === "HEAD" ? null : renderPrivacyHtml(), {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "access-control-allow-origin": "*",
+          "cache-control": "public, max-age=300",
+        },
+      })
+    );
+  }
   if (url.pathname === "/api/stripe/checkout" && request.method === "POST") {
     return handleStripeCheckoutPost(request, env, runtime);
   }
   if (url.pathname === "/api/stripe/claim" && (request.method === "GET" || request.method === "HEAD")) {
-    return handleStripeClaimGet(request, env, runtime);
+    const resp = await handleStripeClaimGet(request, env, runtime);
+    if (resp.status === 200) schedulePersist(true);
+    return resp;
   }
   if (url.pathname === "/api/mpp/pack" && (request.method === "GET" || request.method === "POST")) {
     const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
-    return handleMppPackRequest(request, env, runtime, pricing);
+    const resp = await handleMppPackRequest(request, env, runtime, pricing);
+    if (resp.status === 200) schedulePersist(true);
+    return resp;
   }
   if (url.pathname === "/acp/checkout_sessions" || url.pathname.startsWith("/acp/checkout_sessions/")) {
     return handleAcpRequest(request, env, runtime);
@@ -5352,12 +5410,19 @@ async function routeRequest(
     const stats = await computeFleetStats(env, !isFresh);
     if (isFresh) schedulePersist(true);
     const mergedRecentExternalX402 = runtime.funnel.recentExternalX402.slice(0, 25);
+    const liveTrial = {
+      trialKeysIssued: Math.max(stats.funnel.trial?.trialKeysIssued ?? 0, runtime.trialMetrics.trialKeysIssued),
+      trialCallsServed: Math.max(stats.funnel.trial?.trialCallsServed ?? 0, runtime.trialMetrics.trialCallsServed),
+      trialConvertedToPaid: Math.max(stats.funnel.trial?.trialConvertedToPaid ?? 0, runtime.trialMetrics.trialConvertedToPaid),
+    };
     return new Response(
       JSON.stringify(
         {
           updatedAt: stats.updatedAt,
+          trial: liveTrial,
           funnel: {
             ...stats.funnel,
+            trial: liveTrial,
             recentExternalX402: mergedRecentExternalX402,
           },
           treasuryOnchain: stats.treasuryOnchain,

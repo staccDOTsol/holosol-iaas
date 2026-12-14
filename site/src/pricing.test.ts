@@ -63,6 +63,7 @@ import {
   verifyWithFacilitatorPool,
 } from "./facilitators";
 import { cancelExpiredUnpaidMppIntents, resetMppFloodStateForTest } from "./stripe-commerce";
+import { issueOrReuseTrialKey, resetTrialKeyStateForTest } from "./trial-keys";
 import worker from "./index";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -5458,6 +5459,304 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     } finally {
       globalThis.fetch = origFetch;
       resetMppFloodStateForTest();
+    }
+  });
+
+  test("#1283 + #1284 + #1306 Free starter trial keys (/api/trial-key + 402 auto-mint + strict funnel/PAYMENT-RESPONSE hygiene), /privacy & 12/12 MCP tool annotations", async () => {
+    resetTrialKeyStateForTest();
+    const kvStore = new Map<string, string>();
+    const kvTtls = new Map<string, number>();
+    const kv = {
+      async get(key: string) {
+        return kvStore.get(key) ?? null;
+      },
+      async put(key: string, value: string, opts?: { expirationTtl?: number }) {
+        kvStore.set(key, value);
+        if (opts?.expirationTtl) kvTtls.set(key, opts.expirationTtl);
+      },
+      async delete(key: string) {
+        kvStore.delete(key);
+      },
+    };
+    const envTrial: GatewayEnv = {
+      ...TEST_ENV,
+      STRIPE_SECRET_KEY: "sk_test_trial_conv_mock",
+      HOLOSOL_TELEMETRY_KV: kv,
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("api.stripe.com/v1/checkout/sessions/cs_test_trialconv1")) {
+        return Response.json({
+          id: "cs_test_trialconv1",
+          payment_status: "paid",
+          status: "complete",
+          amount_total: 100,
+          currency: "usd",
+          metadata: { packId: "try" },
+          customer_details: { email: "buyer@example.test" },
+        });
+      }
+      if (url.includes("helius.test") || url.includes("chi1.holosol.xyz") || url.includes("lt1.holosol.xyz")) {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: 333444555 });
+      }
+      if (url.includes("base-rpc") || url.includes("/evm/base")) {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x123456" });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    try {
+      // 1. GET /api/trial-key docs
+      const rDocs = await worker.fetch(new Request("https://holosol.xyz/api/trial-key"), envTrial);
+      expect(rDocs.status).toBe(200);
+      const jDocs = (await rDocs.json()) as { ok: boolean; credits: number; standardCalls: number; ttlSecs: number; globalHourlyCap: number };
+      expect(jDocs.ok).toBe(true);
+      expect(jDocs.credits).toBe(100);
+      expect(jDocs.standardCalls).toBe(50);
+      expect(jDocs.ttlSecs).toBe(86_400);
+      expect(jDocs.globalHourlyCap).toBe(500);
+
+      // 2. Crawler / link-preview UAs rejected with 403 on POST /api/trial-key
+      for (const badUa of ["WhatsApp/2.23.20.0", "Googlebot/2.1", "Discordbot/2.0", "Twitterbot/1.0", "FacebookExternalHit/1.1"]) {
+        const rBot = await worker.fetch(
+          new Request("https://holosol.xyz/api/trial-key", {
+            method: "POST",
+            headers: { "user-agent": badUa, "cf-connecting-ip": "198.51.100.200" },
+          }),
+          envTrial
+        );
+        expect(rBot.status).toBe(403);
+      }
+
+      // 3. Mint once per IP per 24h (idempotent reuse, zero amplification)
+      const rMint1 = await worker.fetch(
+        new Request("https://holosol.xyz/api/trial-key", {
+          method: "POST",
+          headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.201" },
+        }),
+        envTrial
+      );
+      expect(rMint1.status).toBe(200);
+      const jMint1 = (await rMint1.json()) as {
+        ok: boolean;
+        idempotent: boolean;
+        trialKey: string;
+        sessionUrl: string;
+        rpcUrl: string;
+        evmUrls: Record<string, string>;
+        credits: number;
+        creditsRemaining: number;
+        standardCalls: number;
+        upgradeUrl: string;
+        mppUrl: string;
+      };
+      expect(jMint1.ok).toBe(true);
+      expect(jMint1.idempotent).toBe(false);
+      expect(jMint1.trialKey).toMatch(/^hs_trial_[0-9a-f]{24}$/);
+      expect(jMint1.credits).toBe(100);
+      expect(jMint1.creditsRemaining).toBe(100);
+      expect(jMint1.standardCalls).toBe(50);
+      expect(jMint1.sessionUrl).toBe(`https://holosol.xyz/s/${jMint1.trialKey}`);
+      expect(jMint1.evmUrls.base).toBe(`https://holosol.xyz/s/${jMint1.trialKey}/evm/base`);
+      expect(jMint1.upgradeUrl).toBe("https://holosol.xyz/pricing");
+      expect(jMint1.mppUrl).toBe("https://holosol.xyz/api/mpp/pack");
+      // Trial session KV TTL must be <= 24h (86400s), never 365d
+      expect(kvTtls.get(`session:${jMint1.trialKey}`)).toBeLessThanOrEqual(86_400);
+
+      const rMint2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/trial-key", {
+          method: "POST",
+          headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.201" },
+        }),
+        envTrial
+      );
+      expect(rMint2.status).toBe(200);
+      const jMint2 = (await rMint2.json()) as { idempotent: boolean; trialKey: string; creditsRemaining: number };
+      expect(jMint2.idempotent).toBe(true);
+      expect(jMint2.trialKey).toBe(jMint1.trialKey);
+      expect(jMint2.creditsRemaining).toBe(100);
+
+      // 4. Unpaid POST /rpc & /evm/base stay STRICTLY HTTP 402 with @x402 header==body accepts,
+      // auto-minting freeTrial.sessionUrl for normal external UAs and emitting static claimUrl for scanners/crawlers
+      const r402Ext = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.202" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        envTrial
+      );
+      expect(r402Ext.status).toBe(402);
+      expect(r402Ext.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
+      const prHdrRaw = r402Ext.headers.get(HEADER_PAYMENT_REQUIRED) ?? "";
+      expect(prHdrRaw.length).toBeGreaterThan(100);
+      expect(prHdrRaw.length).toBeLessThanOrEqual(8192);
+      const prHdr = decodeHeaderJson(prHdrRaw) as { accepts: unknown[] };
+      const j402Ext = (await r402Ext.json()) as {
+        accepts: unknown[];
+        freeTrialHeader: string;
+        freeTrial: { credits: number; standardCalls: number; trialKey?: string; sessionUrl?: string; claimUrl: string; upgradeUrl: string; mppUrl: string };
+      };
+      expect(j402Ext.accepts).toEqual(prHdr.accepts);
+      expect(j402Ext.freeTrialHeader).toBe("X-Holosol-Trial: 1");
+      expect(j402Ext.freeTrial.credits).toBe(100);
+      expect(j402Ext.freeTrial.standardCalls).toBe(50);
+      expect(j402Ext.freeTrial.trialKey).toMatch(/^hs_trial_[0-9a-f]{24}$/);
+      expect(j402Ext.freeTrial.sessionUrl).toBe(`https://holosol.xyz/s/${j402Ext.freeTrial.trialKey}`);
+      expect(r402Ext.headers.get("x-holosol-trial-url")).toBe(j402Ext.freeTrial.sessionUrl);
+      expect(r402Ext.headers.get("x-holosol-trial-header")).toBe("X-Holosol-Trial: 1");
+
+      // EVM /evm/base 402 from same IP reuses the SAME trial key with Base EVM sessionUrl
+      const r402Base = await worker.fetch(
+        new Request("https://holosol.xyz/evm/base", {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.202" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+        }),
+        envTrial
+      );
+      expect(r402Base.status).toBe(402);
+      const j402Base = (await r402Base.json()) as { freeTrial: { trialKey?: string; sessionUrl?: string } };
+      expect(j402Base.freeTrial.trialKey).toBe(j402Ext.freeTrial.trialKey);
+      expect(j402Base.freeTrial.sessionUrl).toBe(`https://holosol.xyz/s/${j402Ext.freeTrial.trialKey}/evm/base`);
+
+      // Scanner / crawler 402 returns static claimUrl ONLY (does NOT auto-mint a trial key!)
+      for (const scanUa of ["x402scan-crawler/1.0", "WhatsApp/2.23", "holosol-combos/1 (stacc-fleet)"]) {
+        const r402Scan = await worker.fetch(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": scanUa, "cf-connecting-ip": "198.51.100.203" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+          }),
+          envTrial
+        );
+        expect(r402Scan.status).toBe(402);
+        const jScan = (await r402Scan.json()) as { freeTrial: { sessionUrl?: string; claimUrl: string } };
+        expect(jScan.freeTrial.sessionUrl).toBeUndefined();
+        expect(jScan.freeTrial.claimUrl).toBe("https://holosol.xyz/api/trial-key");
+        expect(r402Scan.headers.get("x-holosol-trial-url")).toBe("https://holosol.xyz/api/trial-key");
+      }
+
+      // 5. Execute real RPC call using hs_trial_* key: HTTP 200, debits 2 cr (98 remaining),
+      // PAYMENT-RESPONSE=null, increments trial.trialCallsServed, NEVER increments settled_200!
+      const rFunnelBefore = await worker.fetch(new Request("https://holosol.xyz/api/funnel"), envTrial);
+      const jFunnelBefore = (await rFunnelBefore.json()) as {
+        trial: { trialKeysIssued: number; trialCallsServed: number; trialConvertedToPaid: number };
+        funnel: { external: { settled_200: number } };
+      };
+      const settledBefore = jFunnelBefore.funnel.external.settled_200;
+      const trialCallsBefore = jFunnelBefore.trial.trialCallsServed;
+
+      const rTrialRpc = await worker.fetch(
+        new Request(jMint1.sessionUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json", "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.201" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: ["11111111111111111111111111111111"] }),
+        }),
+        envTrial
+      );
+      expect(rTrialRpc.status).toBe(200);
+      expect(rTrialRpc.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
+      expect(rTrialRpc.headers.get("x-holosol-plane")).toBe("free-trial");
+      expect(rTrialRpc.headers.get("x-holosol-trial-credits-remaining")).toBe("98");
+      expect(rTrialRpc.headers.get("x-holosol-upgrade-url")).toBe("https://holosol.xyz/pricing");
+
+      const rFunnelAfter = await worker.fetch(new Request("https://holosol.xyz/api/funnel"), envTrial);
+      const jFunnelAfter = (await rFunnelAfter.json()) as {
+        trial: { trialKeysIssued: number; trialCallsServed: number; trialConvertedToPaid: number };
+        funnel: { external: { settled_200: number }; trial: { trialKeysIssued: number; trialCallsServed: number; trialConvertedToPaid: number } };
+      };
+      expect(jFunnelAfter.funnel.external.settled_200).toBe(settledBefore);
+      expect(jFunnelAfter.trial.trialKeysIssued).toBeGreaterThanOrEqual(2);
+      expect(jFunnelAfter.trial.trialCallsServed).toBe(trialCallsBefore + 1);
+      expect(jFunnelAfter.funnel.trial).toEqual(jFunnelAfter.trial);
+
+      // 6. Trial conversion tracking: Stripe claim from same IP records trialConvertedToPaid
+      const rStripeConv = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/claim?session_id=cs_test_trialconv1", {
+          headers: { "cf-connecting-ip": "198.51.100.201" },
+        }),
+        envTrial
+      );
+      expect(rStripeConv.status).toBe(200);
+      const rFunnelConv = await worker.fetch(new Request("https://holosol.xyz/api/funnel"), envTrial);
+      const jFunnelConv = (await rFunnelConv.json()) as { trial: { trialConvertedToPaid: number } };
+      expect(jFunnelConv.trial.trialConvertedToPaid).toBeGreaterThanOrEqual(1);
+
+      // 7. Global hourly circuit breaker
+      const rtCap = createEdgeRuntime();
+      resetTrialKeyStateForTest();
+      const cap1 = await issueOrReuseTrialKey({
+        request: new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": "198.51.100.1" } }),
+        env: TEST_ENV,
+        runtime: rtCap,
+        globalHourlyCap: 2,
+      });
+      const cap2 = await issueOrReuseTrialKey({
+        request: new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": "198.51.100.2" } }),
+        env: TEST_ENV,
+        runtime: rtCap,
+        globalHourlyCap: 2,
+      });
+      const cap3 = await issueOrReuseTrialKey({
+        request: new Request("https://holosol.xyz/api/trial-key", { headers: { "cf-connecting-ip": "198.51.100.3" } }),
+        env: TEST_ENV,
+        runtime: rtCap,
+        globalHourlyCap: 2,
+      });
+      expect(cap1.ok).toBe(true);
+      expect(cap2.ok).toBe(true);
+      expect(cap3.ok).toBe(false);
+      if (!cap3.ok) {
+        expect(cap3.rateLimited).toBe(true);
+        expect(cap3.retryAfterSecs).toBeGreaterThan(0);
+      }
+
+      // 8. GET /privacy (200 text/html, Link header, zero dashes, listed in /sitemap.xml)
+      const rPriv = await worker.fetch(new Request("https://holosol.xyz/privacy"), envTrial);
+      expect(rPriv.status).toBe(200);
+      expect(rPriv.headers.get("content-type")).toContain("text/html");
+      expect(rPriv.headers.get("link")).toContain("api-catalog");
+      const privHtml = await rPriv.text();
+      expect(privHtml).toContain("Holosol Privacy");
+      expect(privHtml).not.toMatch(/[\u2014\u2013]|--/);
+
+      const rSitemap = await worker.fetch(new Request("https://holosol.xyz/sitemap.xml"), envTrial);
+      expect(await rSitemap.text()).toContain("https://holosol.xyz/privacy");
+
+      // 9. SSR /pricing contains #claim-trial-key-btn ("Claim 50 Free Calls")
+      const rPricing = await worker.fetch(new Request("https://holosol.xyz/pricing"), envTrial);
+      expect(rPricing.status).toBe(200);
+      const pricingHtml = await rPricing.text();
+      expect(pricingHtml).toContain('id="claim-trial-key-btn"');
+      expect(pricingHtml).toContain("Claim 50 Free Calls");
+
+      // 10. #1306: All 12/12 MCP tools carry standard annotations (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+      const rMcpTools = await worker.fetch(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list", params: {} }),
+        }),
+        envTrial
+      );
+      expect(rMcpTools.status).toBe(200);
+      const jMcp = (await rMcpTools.json()) as {
+        result: { tools: Array<{ name: string; annotations?: Record<string, unknown> }> };
+      };
+      expect(jMcp.result.tools.length).toBe(12);
+      for (const tool of jMcp.result.tools) {
+        expect(tool.annotations).toBeDefined();
+        expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
+        expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
+        expect(typeof tool.annotations?.idempotentHint).toBe("boolean");
+        expect(typeof tool.annotations?.openWorldHint).toBe("boolean");
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      resetTrialKeyStateForTest();
     }
   });
 });

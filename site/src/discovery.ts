@@ -1154,6 +1154,8 @@ export function buildSitemapXml(): string {
     "https://holosol.xyz/x402/claim",
     "https://holosol.xyz/x402/pricing",
     "https://holosol.xyz/pricing",
+    "https://holosol.xyz/privacy",
+    "https://holosol.xyz/api/trial-key",
     "https://holosol.xyz/api/fleet-stats",
     "https://holosol.xyz/api/funnel",
     "https://holosol.xyz/api/x402/arena",
@@ -1172,12 +1174,30 @@ export function getHolosolMcpToolsList() {
     ui: { resourceUri: HOLOSOL_PRICING_MCP_APP_URI },
     "openai/outputTemplate": HOLOSOL_PRICING_MCP_APP_URI,
   };
+  const readOnlyLocal = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+  const readOnlyOpenWorld = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  };
   return [
     {
       name: "holosol_claim_session",
       title: "Claim Universal 14-Chain RPC Session",
       description:
         "Verify a confirmed deposit (native gas, USDC, USDT, USDG, or NOFLOWERS on any of 14 chains) and mint universal Zero-SDK plain RPC URLs (/s/<token> & /s/<token>/evm/<chain>).",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
       _meta: pricingAppMeta,
       inputSchema: {
         type: "object",
@@ -1193,12 +1213,14 @@ export function getHolosolMcpToolsList() {
       name: "holosol_chains",
       title: "List 14 Supported Blockchain Networks",
       description: "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with endpoints, CAIP-2 IDs, and uncapped methods.",
+      annotations: readOnlyLocal,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
       name: "holosol_quote",
       title: "Quote Dynamic RPC Credit Price",
       description: "Compute an exact live dynamic x402 v2 quote for any Solana or EVM JSON-RPC method and params.",
+      annotations: readOnlyLocal,
       inputSchema: {
         type: "object",
         required: ["method"],
@@ -1212,12 +1234,14 @@ export function getHolosolMcpToolsList() {
       name: "holosol_funnel",
       title: "Inspect Live x402 Conversion Funnel",
       description: "Fetch live x402 conversion funnel stages, structured drop-off reasons, and rolling /hr PMF rates.",
+      annotations: readOnlyLocal,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
       name: "holosol_rpc_call",
       title: "Execute 14-Chain JSON-RPC Call",
       description: "Run free probe methods (getHealth, getVersion, eth_chainId, rpc.discover) directly or return live x402 v2 payment quote for any paid RPC method across 14 chains.",
+      annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
         required: ["method"],
@@ -1232,6 +1256,7 @@ export function getHolosolMcpToolsList() {
       name: "holosol_pricing",
       title: "Get Live RPC Pricing & API Keys",
       description: "Get live real-time dynamic break-even pricing, Stripe/USDC $1/$9/$29/$99 prepaid key packs, per-method multipliers, and uncapped method specs.",
+      annotations: readOnlyLocal,
       _meta: pricingAppMeta,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
@@ -1239,6 +1264,7 @@ export function getHolosolMcpToolsList() {
       name: "holosol_fleet_stats",
       title: "Read Live Bare-Metal Fleet Telemetry",
       description: "Get live Holosol fleet telemetry, burn vs revenue, and 3-tier bare-metal promotion progress.",
+      annotations: readOnlyLocal,
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
@@ -1246,6 +1272,7 @@ export function getHolosolMcpToolsList() {
       title: "List Live Positive-EV Ecosystem Games",
       description:
         "Fetch live verifiable positive-EV games, /wrap up-only wrapper launchpad (torosol.fun/wrap, 62sN5ruW/Fwd8W2RJ/SP12tWFx + ETZVHjJs), active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
+      annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
         properties: {
@@ -1258,6 +1285,7 @@ export function getHolosolMcpToolsList() {
       title: "Compute Fractional-Kelly Arena Allocation",
       description:
         "Compute a deterministic multi-product fractional-Kelly capital allocation and (y, z) execution legs across currently playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+      annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
         properties: {
@@ -1274,6 +1302,7 @@ export function getHolosolMcpToolsList() {
       title: "Compare Cross-Chain Bridge Quotes",
       description:
         "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, winner, and strictly unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+      annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
         required: ["fromChain", "toChain", "amount"],
@@ -1294,6 +1323,7 @@ export function getHolosolMcpToolsList() {
       title: "Verify On-Chain Token-2022 x402 Terms",
       description:
         "Trustlessly read on-chain Solana Token-2022 doublemint x402 v2 accepts[] terms for a mint pubkey and optionally verify an HTTP 402 PAYMENT-REQUIRED header byte-for-byte against Solana mainnet state.",
+      annotations: readOnlyOpenWorld,
       inputSchema: {
         type: "object",
         required: ["mint"],
@@ -1307,6 +1337,7 @@ export function getHolosolMcpToolsList() {
       name: "holosol_rpc_quote",
       title: "Quote Dynamic RPC Price (Alias)",
       description: "Alias of holosol_quote.",
+      annotations: readOnlyLocal,
       inputSchema: {
         type: "object",
         required: ["method"],

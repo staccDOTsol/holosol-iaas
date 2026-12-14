@@ -10,6 +10,11 @@ import {
 } from "./facilitators";
 import { buildOpenRpcDocument } from "./protocols-2026";
 import {
+  build402FreeTrialOffer,
+  recordTrialConversionIfApplicable,
+  type FreeTrial402Offer,
+} from "./trial-keys";
+import {
   CallFeeQuote,
   CallerUsageStats,
   DEFAULT_PRICING_CONFIG,
@@ -689,7 +694,11 @@ export interface SessionLedgerEntry {
   createdAtMs: number;
   updatedAtMs?: number;
   rail?: string;
+  sourceChain?: string;
   usdDeposited?: number;
+  totalDepositedUsd?: number;
+  isTrial?: boolean;
+  expiresAtMs?: number;
 }
 
 interface CacheEntry {
@@ -883,6 +892,12 @@ export interface ExternalX402RequestRecord {
   firstAcceptAmount: string | null;
 }
 
+export interface TrialFunnelMetrics {
+  trialKeysIssued: number;
+  trialCallsServed: number;
+  trialConvertedToPaid: number;
+}
+
 export interface FunnelSnapshot {
   external: FunnelStageSummary;
   externalX402: FunnelStageSummary;
@@ -892,6 +907,7 @@ export interface FunnelSnapshot {
   x402SharePct: number;
   scraperSharePct: number;
   stacc: FunnelStageSummary;
+  trial: TrialFunnelMetrics;
   dropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
   recentExternalX402: ExternalX402RequestRecord[];
@@ -911,6 +927,7 @@ export interface BareMetalReadNodeState {
 
 export interface EdgeRuntime {
   metrics: EdgeMetricsState;
+  trialMetrics: TrialFunnelMetrics;
   sessions: Map<string, SessionLedgerEntry>;
   trialUsage: Map<string, { windowId: number; count: number }>;
   inflightClaims: Set<string>;
@@ -998,6 +1015,11 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       treasuryOnchainCache: null,
       kvHydratedAtMs: 0,
       kvLastPersistAtMs: 0,
+    },
+    trialMetrics: {
+      trialKeysIssued: 0,
+      trialCallsServed: 0,
+      trialConvertedToPaid: 0,
     },
     sessions: new Map(),
     trialUsage: new Map(),
@@ -1597,6 +1619,11 @@ export function buildFunnelSnapshot(
     x402SharePct,
     scraperSharePct,
     stacc: staccRes.summary,
+    trial: {
+      trialKeysIssued: runtime.trialMetrics.trialKeysIssued,
+      trialCallsServed: runtime.trialMetrics.trialCallsServed,
+      trialConvertedToPaid: runtime.trialMetrics.trialConvertedToPaid,
+    },
     dropoffs,
     recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
     recentExternalX402: runtime.funnel.recentExternalX402.slice(0, 25),
@@ -1722,6 +1749,9 @@ interface PersistedTelemetryBlob {
   staccSettledUsd: number;
   extPaidCalls: number;
   extSettledUsd: number;
+  trialKeysIssued?: number;
+  trialCallsServed?: number;
+  trialConvertedToPaid?: number;
   extDropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
   recentExternalX402?: ExternalX402RequestRecord[];
@@ -1756,6 +1786,15 @@ export async function hydrateTelemetryFromKv(
     }
     if (Number.isFinite(blob.extSettledUsd)) {
       runtime.metrics.external.settledUsd = Math.max(runtime.metrics.external.settledUsd, Number(blob.extSettledUsd));
+    }
+    if (Number.isFinite(blob.trialKeysIssued)) {
+      runtime.trialMetrics.trialKeysIssued = Math.max(runtime.trialMetrics.trialKeysIssued, Number(blob.trialKeysIssued));
+    }
+    if (Number.isFinite(blob.trialCallsServed)) {
+      runtime.trialMetrics.trialCallsServed = Math.max(runtime.trialMetrics.trialCallsServed, Number(blob.trialCallsServed));
+    }
+    if (Number.isFinite(blob.trialConvertedToPaid)) {
+      runtime.trialMetrics.trialConvertedToPaid = Math.max(runtime.trialMetrics.trialConvertedToPaid, Number(blob.trialConvertedToPaid));
     }
     for (const [k, cur] of runtime.funnel.external.dropoffs.entries()) {
       if (!isDropoffFresh(cur, nowMs)) runtime.funnel.external.dropoffs.delete(k);
@@ -1873,6 +1912,9 @@ export async function persistTelemetryToKv(
       staccSettledUsd: Math.max(Number(prev.staccSettledUsd ?? 0), runtime.metrics.stacc.settledUsd),
       extPaidCalls: Math.max(Number(prev.extPaidCalls ?? 0), runtime.metrics.external.paidCalls),
       extSettledUsd: Math.max(Number(prev.extSettledUsd ?? 0), runtime.metrics.external.settledUsd),
+      trialKeysIssued: Math.max(Number(prev.trialKeysIssued ?? 0), runtime.trialMetrics.trialKeysIssued),
+      trialCallsServed: Math.max(Number(prev.trialCallsServed ?? 0), runtime.trialMetrics.trialCallsServed),
+      trialConvertedToPaid: Math.max(Number(prev.trialConvertedToPaid ?? 0), runtime.trialMetrics.trialConvertedToPaid),
       extDropoffs: Array.from(mergedDropoffs.values())
         .sort((a, b) => b.count - a.count)
         .slice(0, 32),
@@ -2107,7 +2149,11 @@ export async function loadSessionByToken(
         createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now(),
         updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : (parsed.createdAtMs ?? 0),
         ...(parsed.rail ? { rail: parsed.rail } : {}),
+        ...(parsed.sourceChain ? { sourceChain: parsed.sourceChain } : {}),
         ...(typeof parsed.usdDeposited === "number" ? { usdDeposited: parsed.usdDeposited } : {}),
+        ...(typeof parsed.totalDepositedUsd === "number" ? { totalDepositedUsd: parsed.totalDepositedUsd } : {}),
+        ...(typeof parsed.isTrial === "boolean" ? { isTrial: parsed.isTrial } : {}),
+        ...(typeof parsed.expiresAtMs === "number" ? { expiresAtMs: parsed.expiresAtMs } : {}),
       };
     } catch {
       return null;
@@ -2138,6 +2184,7 @@ export async function loadSessionByToken(
     }
   }
 
+  const nowMs = Date.now();
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => {
     const dt = (b.updatedAtMs ?? b.createdAtMs) - (a.updatedAtMs ?? a.createdAtMs);
@@ -2145,6 +2192,10 @@ export async function loadSessionByToken(
     return a.credits - b.credits; // conservative lower credits on timestamp tie
   });
   const best = candidates[0];
+  if (typeof best.expiresAtMs === "number" && best.expiresAtMs <= nowMs) {
+    runtime.sessions.delete(best.token);
+    return null;
+  }
   if (runtime.sessions.size >= 2000 && !runtime.sessions.has(best.token)) {
     const oldest = runtime.sessions.keys().next().value;
     if (oldest) runtime.sessions.delete(oldest);
@@ -2157,16 +2208,22 @@ export async function saveSessionToKv(
   env: GatewayEnv,
   session: SessionLedgerEntry
 ): Promise<void> {
-  session.updatedAtMs = Date.now();
+  const nowMs = Date.now();
+  session.updatedAtMs = nowMs;
   const body = JSON.stringify(session);
   const ops: Promise<unknown>[] = [];
+  const kvTtlSecs =
+    session.isTrial || typeof session.expiresAtMs === "number"
+      ? Math.max(60, Math.min(86_400, Math.ceil(((session.expiresAtMs ?? nowMs + 86_400_000) - nowMs) / 1000)))
+      : SESSION_KV_TTL_SECS;
+  const edgeMaxAge = Math.min(300, kvTtlSecs);
   const edgeCache = getColoEdgeCache();
   if (edgeCache) {
     ops.push(
       edgeCache
         .put(
           new Request(`https://holosol.xyz/__edge_sess/${encodeURIComponent(session.token)}`),
-          new Response(body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } })
+          new Response(body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${edgeMaxAge}` } })
         )
         .catch(() => {})
     );
@@ -2174,7 +2231,7 @@ export async function saveSessionToKv(
   if (env.HOLOSOL_TELEMETRY_KV) {
     ops.push(
       env.HOLOSOL_TELEMETRY_KV
-        .put(SESSION_KV_PREFIX + session.token, body, { expirationTtl: SESSION_KV_TTL_SECS })
+        .put(SESSION_KV_PREFIX + session.token, body, { expirationTtl: kvTtlSecs })
         .catch(() => {})
     );
   }
@@ -2930,9 +2987,20 @@ export async function claimSession(
     }
 
     let session: SessionLedgerEntry;
+    let wasTrialSession = false;
     if (existingSession) {
+      wasTrialSession = Boolean(
+        existingSession.isTrial === true ||
+          (existingSession.isTrial !== false && existingSession.token.startsWith("hs_trial_"))
+      );
       existingSession.credits += creditsMinted;
       existingSession.usdDeposited = Number(((existingSession.usdDeposited ?? 0) + usdCredited).toFixed(6));
+      if (wasTrialSession) {
+        existingSession.isTrial = false;
+        delete existingSession.expiresAtMs;
+        existingSession.rail = rail;
+        existingSession.sourceChain = canonicalChain;
+      }
       session = existingSession;
     } else {
       const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
@@ -2952,6 +3020,10 @@ export async function claimSession(
       runtime.sessions.set(token, session);
     }
     await saveSessionToKv(env, session);
+    await recordTrialConversionIfApplicable(env, runtime, {
+      topUpToken: wasTrialSession ? session.token : undefined,
+      request: input.request,
+    });
 
     if (deltaMicroUsdcToMetric > 0) runtime.metrics.usdcMicroSettled += deltaMicroUsdcToMetric;
     if (deltaLamportsToMetric > 0) runtime.metrics.solLamportsSettled += deltaLamportsToMetric;
@@ -4358,7 +4430,8 @@ export function build402Response(
   errorMsg?: string,
   affinityChainSlug?: string,
   callerBucket: CallerBucket = "external",
-  httpMethod: "POST" | "GET" = "POST"
+  httpMethod: "POST" | "GET" = "POST",
+  freeTrialOffer?: FreeTrial402Offer
 ): Response {
   runtime.metrics.x402Challenges += 1;
   if (callerBucket === "stacc") {
@@ -4422,6 +4495,14 @@ export function build402Response(
       : isEvmAffinity
         ? `Payment Required ($0.001 = 20 cr / 10 reads, $0.01 = 200 cr / 100 reads). Zero-SDK plain URL for viem/ethers/cast: send native gas or USDC/USDT on ${affinityChainSlug} to ${payToEvm} & POST https://holosol.xyz/x402/claim {"chain":"${affinityChainSlug}","txHash":"0x..."} -> https://holosol.xyz/s/<token>/evm/${affinityChainSlug}; or pay per-call via x402 v2 (opt-in 5 free reads: -H "X-Holosol-Trial: 1").`
         : `Payment Required ($0.001 = 20 cr / 10 reads, $0.01 = 200 cr / 100 reads). Zero-SDK plain URL for unmodified web3.js/solana-cli: send SOL or USDC/USDT/USDG to ${env.TREASURY_SOL} & POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"..."} -> https://holosol.xyz/s/<token>; or pay per-call via x402 v2 (opt-in 5 free reads: -H "X-Holosol-Trial: 1").`;
+  const resolvedFreeTrial: FreeTrial402Offer = freeTrialOffer ?? {
+    credits: 100,
+    standardCalls: 50,
+    claimUrl: "https://holosol.xyz/api/trial-key",
+    upgradeUrl: "https://holosol.xyz/pricing",
+    mppUrl: "https://holosol.xyz/api/mpp/pack",
+    note: "POST https://holosol.xyz/api/trial-key for 50 free calls (100 cr, 24h TTL); upgrade at /pricing ($1+ card/USDC) or pay per call via x402",
+  };
   const leanExtensions = {
     bazaar: pr.extensions.bazaar,
     "sign-in-with-x": pr.extensions["sign-in-with-x"],
@@ -4430,6 +4511,7 @@ export function build402Response(
       summary: pr.extensions.agentGuide.summary,
       manifestUrl: "https://holosol.xyz/.well-known/x402.json",
       claimUrl: "https://holosol.xyz/x402/claim",
+      trialKeyUrl: "https://holosol.xyz/api/trial-key",
       freeTrialHeader: "X-Holosol-Trial: 1",
     },
   };
@@ -4453,12 +4535,15 @@ export function build402Response(
         x402Version: X402_VERSION,
         zeroSdkClaimEndpoint: "https://holosol.xyz/x402/claim",
         freeTrialHeader: "X-Holosol-Trial: 1",
+        freeTrial: resolvedFreeTrial,
       },
     },
     x402Version: X402_VERSION,
     resource: pr.resource,
     accepts: compactAccepts,
     extensions: leanExtensions,
+    freeTrialHeader: "X-Holosol-Trial: 1",
+    freeTrial: resolvedFreeTrial,
     outputSchema: {
       input: pr.extensions.bazaar.info.input,
       output: pr.extensions.bazaar.info.output,
@@ -4494,8 +4579,10 @@ export function build402Response(
       "content-type": "application/json; charset=utf-8",
       "access-control-allow-origin": "*",
       "access-control-expose-headers":
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Url, X-Holosol-Trial-Header, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
       [HEADER_PAYMENT_REQUIRED]: encoded,
+      "x-holosol-trial-url": resolvedFreeTrial.sessionUrl ?? resolvedFreeTrial.claimUrl,
+      "x-holosol-trial-header": "X-Holosol-Trial: 1",
       "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
       "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
       "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
@@ -6564,6 +6651,13 @@ export async function handleRpcPost(
       status: 402,
       ua: reqUa,
     });
+    const freeTrialOffer = await build402FreeTrialOffer({
+      request,
+      env,
+      runtime,
+      affinityChainSlug,
+      nowMs,
+    });
     return build402Response(
       env,
       runtime,
@@ -6575,7 +6669,9 @@ export async function handleRpcPost(
       0,
       "PAYMENT-SIGNATURE header or funded session token required",
       affinityChainSlug,
-      classification.bucket
+      classification.bucket,
+      "POST",
+      freeTrialOffer
     );
   }
 
@@ -6583,6 +6679,12 @@ export async function handleRpcPost(
   for (const r of reqs) {
     recordMethodUsage(runtime, r.method, { callWeight: 1 }, nowMs);
   }
+
+  const isTrialSession = Boolean(
+    activeSession &&
+      (activeSession.isTrial === true ||
+        (activeSession.isTrial !== false && activeSession.token.startsWith("hs_trial_")))
+  );
 
   // Pre-upstream synchronous credit reservation prevents concurrent TOCTOU amplification on low-credit sessions
   let reservedSessionCredits = 0;
@@ -6598,7 +6700,9 @@ export async function handleRpcPost(
         resourceUrl,
         methodsSummary,
         activeSession.credits,
-        `Session credits exhausted (${activeSession.credits} < ${reservedSessionCredits}). Top up at https://holosol.xyz/x402/claim or pay per-call via x402 v2`,
+        isTrialSession
+          ? `Free trial credits exhausted (${activeSession.credits} < ${reservedSessionCredits}). Upgrade at https://holosol.xyz/pricing ($1+ card/USDC), POST https://holosol.xyz/api/mpp/pack, or pay per-call via x402 v2`
+          : `Session credits exhausted (${activeSession.credits} < ${reservedSessionCredits}). Top up at https://holosol.xyz/x402/claim or pay per-call via x402 v2`,
         affinityChainSlug,
         classification.bucket
       );
@@ -7014,6 +7118,12 @@ export async function handleRpcPost(
         facilitator: settleRes.facilitatorName ?? facilitatedName ?? undefined,
       });
     }
+    const convP = recordTrialConversionIfApplicable(env, runtime, { request });
+    if (upstreamOverride?.waitUntil) {
+      upstreamOverride.waitUntil(convP);
+    } else {
+      await convP;
+    }
     paymentResponseObj = {
       success: true,
       transaction: settleRes.transaction ?? "",
@@ -7021,6 +7131,15 @@ export async function handleRpcPost(
       payer: settleRes.payer ?? facilitatedPayer ?? "facilitated",
       facilitator: facilitatedUrl,
     };
+  } else if (activeSession && isTrialSession) {
+    // Free starter trial key (hs_trial_*): debit trial credits cleanly and track strictly in trial metrics.
+    // NEVER count inside settled_200 / paidCalls and NEVER emit PAYMENT-RESPONSE!
+    if (reservedSessionCredits === 0) {
+      activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
+      await saveSessionToKv(env, activeSession);
+    }
+    creditsRemaining = activeSession.credits;
+    runtime.trialMetrics.trialCallsServed += 1;
   } else if (activeSession) {
     // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
     if (reservedSessionCredits === 0) {
@@ -7049,12 +7168,15 @@ export async function handleRpcPost(
       });
     }
   } else if (isDevTrial) {
+    runtime.trialMetrics.trialCallsServed += 1;
     recordFunnelDiscovery(runtime, request, env, safePath, `trial:${methodsSummary}`, finishMs);
   }
 
-  // STRICT x402 INVARIANT: NEVER emit PAYMENT-RESPONSE on unpaid (dev-trial or internal-key) responses.
-  // Emit PAYMENT-RESPONSE ONLY when a genuine x402 payment or funded session debit actually settled.
-  const hasRealSettlement = Boolean(!isDevTrial && !authorizedByInternalKey && (paymentResponseObj || activeSession));
+  // STRICT x402 INVARIANT: NEVER emit PAYMENT-RESPONSE on unpaid (dev-trial, free trial key, or internal-key) responses.
+  // Emit PAYMENT-RESPONSE ONLY when a genuine x402 payment or funded paid session debit actually settled.
+  const hasRealSettlement = Boolean(
+    !isDevTrial && !authorizedByInternalKey && !isTrialSession && (paymentResponseObj || activeSession)
+  );
   const payResp = hasRealSettlement
     ? paymentResponseObj
       ? {
@@ -7085,23 +7207,27 @@ export async function handleRpcPost(
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-expose-headers":
-      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Shard-Plane, X-Holosol-Auto-Chunks",
+      "PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Shard-Plane, X-Holosol-Auto-Chunks",
     ...(payResp ? { [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp) } : {}),
     "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
     "x-holosol-wares": "https://holosol.xyz/api/x402/wares.json",
     "x-holosol-top-ev": getRuntimeTopEvHeader(runtime, pricing),
-    "x-holosol-plane": isDevTrial ? "dev-trial" : cacheHit ? "edge-cache" : resolvedPlaneLabel,
+    "x-holosol-plane": isDevTrial ? "dev-trial" : isTrialSession ? "free-trial" : cacheHit ? "edge-cache" : resolvedPlaneLabel,
     "x-holosol-upstream": cacheHit ? "edge-cache" : resolvedPlaneLabel,
     "x-holosol-cache": cacheHit ? "HIT" : "MISS",
     "x-holosol-credits-charged": String(creditsCharged),
     "x-holosol-price-usd-per-credit": pricing.liveUsdPerCredit.toFixed(9),
-    "x-holosol-fee-usd": (isDevTrial ? 0 : quote.feePerCallUsd).toFixed(9),
+    "x-holosol-fee-usd": (isDevTrial || isTrialSession ? 0 : quote.feePerCallUsd).toFixed(9),
     "x-holosol-usage-mult": quote.methodUsageMult.toFixed(4),
     "x-holosol-caller-mult": quote.callerTierMult.toFixed(4),
     "cache-control": "no-store",
   };
   if (activeSession) {
     outHeaders["x-holosol-credits-remaining"] = String(creditsRemaining);
+  }
+  if (isTrialSession) {
+    outHeaders["x-holosol-trial-credits-remaining"] = String(creditsRemaining);
+    outHeaders["x-holosol-upgrade-url"] = "https://holosol.xyz/pricing";
   }
   if (isDevTrial) {
     outHeaders["x-holosol-trial-remaining"] = String(trialRemaining);

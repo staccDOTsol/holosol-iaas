@@ -15,6 +15,7 @@ import {
   USDC_MAINNET_MINT,
 } from "./x402";
 import { PREPAID_KEY_TTL_DAYS, type DynamicPricingSnapshot } from "./pricing";
+import { recordTrialConversionIfApplicable } from "./trial-keys";
 
 export const DEFAULT_STRIPE_PROFILE_ID = "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm";
 export const BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -805,8 +806,12 @@ export async function mintPrepaidSessionKey(params: {
   }
   if (session) {
     session.credits += credits;
-    session.totalDepositedUsd = Number((session.totalDepositedUsd + usd).toFixed(6));
+    session.totalDepositedUsd = Number(((session.totalDepositedUsd ?? 0) + usd).toFixed(6));
     session.updatedAtMs = nowMs;
+    if (session.isTrial) {
+      session.isTrial = false;
+      delete session.expiresAtMs;
+    }
   } else {
     const token = cleanTopUp || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
     session = {
@@ -1067,6 +1072,10 @@ export async function handleStripeClaimGet(
     sourceChain: "stripe",
     payerLabel: `stripe:${sessionId.slice(0, 18)}`,
     topUpToken: typeof meta.top_up_token === "string" ? meta.top_up_token : undefined,
+  });
+  await recordTrialConversionIfApplicable(env, runtime, {
+    topUpToken: typeof meta.top_up_token === "string" ? meta.top_up_token : undefined,
+    request,
   });
 
   const receipt = {
@@ -1379,6 +1388,10 @@ export async function handleMppPackRequest(
         sourceChain: `mpp-${method}`,
         payerLabel: `mpp:${rec.paymentIntentId}`,
         topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
+      });
+      await recordTrialConversionIfApplicable(env, runtime, {
+        topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
+        request,
       });
       const receiptObj = {
         status: "success",
