@@ -19,6 +19,8 @@ import {
   HELIUS_EDGE_MONTHLY_USD,
   METHOD_CREDIT_WEIGHTS,
   NOFLOWERS_WEI_PER_USD,
+  PREPAID_KEY_TTL_DAYS,
+  buildPrepaidUsdcPacks,
   buildStreamingMetering,
   computePricingSnapshot,
 } from "./pricing";
@@ -58,6 +60,7 @@ import {
   FunnelSnapshot,
   GatewayEnv,
   LiveMethodFeeRow,
+  SESSION_KV_TTL_SECS,
   TREASURY_EVM_DEFAULT,
   TREASURY_USDC_ATA,
   TREASURY_USDG_ATA,
@@ -835,6 +838,7 @@ interface FleetStatsPayload {
     netRunRateUsdPerHour: number;
   };
   nodes: FleetNodeView[];
+  standbyNodes: FleetNodeView[];
 }
 
 async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStatsPayload> {
@@ -1295,34 +1299,22 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     runwayDays: null,
   };
 
-  // Separate upstream Cherry node counters honestly: external unpaid 402s + external paid settlements vs internal fleet dogfood reqs
+  // Separate upstream Cherry node counters honestly: external unpaid 402s vs internal fleet dogfood reqs
+  // Never mix node-level all-time x402Settlements / settledUsd (which include 331n self-seeds) into pmf.external!
   let upstreamExtChallenges = 0;
-  let upstreamExtPaid = 0;
-  let upstreamExtSettledUsd = 0;
   let upstreamStaccReqs = 0;
   for (const n of extraNodes) {
     upstreamExtChallenges += n.x402Challenges;
-    upstreamExtPaid += n.x402Settlements;
-    upstreamExtSettledUsd += n.settledUsd;
     const inferredInternal = Math.max(0, n.httpRequests - n.x402Challenges - n.x402Settlements);
     upstreamStaccReqs += Math.max(n.fleetReqs, inferredInternal);
   }
 
   const extChallenges402 = runtime.metrics.external.challenges402 + upstreamExtChallenges;
-  const extPaidCalls = runtime.metrics.external.paidCalls + upstreamExtPaid;
   const extReqs = Math.max(
     runtime.metrics.external.reqs + upstreamExtReqsReported,
-    extChallenges402 + extPaidCalls
+    extChallenges402 + runtime.metrics.external.paidCalls
   );
-  const extSettledUsd = runtime.metrics.external.settledUsd + upstreamExtSettledUsd;
   const extEwmaCredits = getLiveBucketEwmaCreditsPerHr(runtime.metrics.external, nowMs);
-  const extRevUsdPerHr = extEwmaCredits * pricing.liveUsdPerCredit + activeRevRateUsdPerHr;
-  const extCoveragePct =
-    liveBurnUsdPerHr > 0
-      ? Number(Math.min(100, (extRevUsdPerHr / liveBurnUsdPerHr) * 100).toFixed(2))
-      : 0;
-  const extConvPct =
-    extChallenges402 > 0 ? Number(((extPaidCalls / extChallenges402) * 100).toFixed(2)) : 0;
 
   const staccReqs = runtime.metrics.stacc.reqs + upstreamStaccReqs;
   const staccChallenges402 = runtime.metrics.stacc.challenges402;
@@ -1360,7 +1352,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     const dSlot = Math.max(0, maxSlot - prevSample.maxSlot);
     const instantRps = dReqs / dtSecs;
     liveRps = Number(Math.max(staccRps, prevSample.liveRps * 0.5 + instantRps * 0.5).toFixed(2));
-    if (dPaid > 0) pushActivityEvent("ext", "paid", `+${dPaid} PAID 200`, `Ext rev $${extRevUsdPerHr.toFixed(4)}/hr`, nowMs);
+    if (dPaid > 0) pushActivityEvent("ext", "paid", `+${dPaid} PAID 200`, `Settled $${settledRevenueUsd.toFixed(4)}`, nowMs);
     if (d402 > 0) pushActivityEvent("ext", "402", `+${d402} x402 402`, `$${pricing.liveUsdPerCredit.toFixed(6)}/cr`, nowMs);
     if (dStacc > 0) pushActivityEvent("stacc", "req", `+${dStacc} FLEET`, `${staccRps.toFixed(2)} RPS · dogfood`, nowMs);
     if (dCache > 0) pushActivityEvent("stacc", "cache", `+${dCache} CACHE HIT`, `1 cr`, nowMs);
@@ -1370,9 +1362,10 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   }
   const mergedEvents = [...upstreamFleetTape, ...recentEvents].slice(0, 16);
 
-  const nodes = [...extraNodes, edgeNode, ...standbyNodes];
+  // Keep fleet-stats.nodes strictly to live active provisioned nodes; cold unprovisioned standby targets live in standbyNodes (#1146)
+  const nodes = [...extraNodes, edgeNode];
   totalHttpRequests = Math.max(totalHttpRequests, totalX402Challenges + totalX402Settlements);
-  const activeNodesTotal = 1 + extraNodes.length;
+  const activeNodesTotal = nodes.length;
   const activeNodesHealthy = (edgeHealth.healthy ? 1 : 0) + activeNodesHealthyExtra;
   const cacheHitRatePct =
     totalHttpRequests > 0 ? Number(((totalCacheHits / totalHttpRequests) * 100).toFixed(2)) : 0;
@@ -1391,7 +1384,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const unifiedUpstreamInput: UpstreamExternalFunnel = {
     ...mergedUpstreamFunnel,
     challenged_402: Math.max(mergedUpstreamFunnel.challenged_402 ?? 0, upstreamExtChallenges),
-    settled_200: Math.max(mergedUpstreamFunnel.settled_200 ?? 0, upstreamExtPaid),
+    settled_200: mergedUpstreamFunnel.settled_200 ?? 0,
   };
   const rollingUpstream15m = ingestUpstreamFunnelDelta(runtime, unifiedUpstreamInput, nowMs);
   // Ground-truth cap from live 60m node counters: a 15m window can NEVER exceed 60m node totals,
@@ -1409,7 +1402,8 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   };
   const baseFunnel = buildFunnelSnapshot(runtime, rollingFunnelUpstream);
   const unifiedExtChallenges402 = baseFunnel.external.challenged_402;
-  const unifiedExtPaidCalls = Math.max(extPaidCalls, baseFunnel.external.settled_200);
+  // Honest non-stacc external settlements strictly from funnel.external.settled_200 (0 when external.settled_200 === 0, #1146)
+  const unifiedExtPaidCalls = baseFunnel.external.settled_200;
   const unifiedExtReqs = Math.max(extReqs, unifiedExtChallenges402 + unifiedExtPaidCalls);
   const unifiedExtConvPct =
     unifiedExtChallenges402 > 0
@@ -1420,6 +1414,20 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const extChallenges402PerHr = Number((unifiedExtChallenges402 / rollingWindowHrs).toFixed(1));
   const extChallenges402Rps = Number((extChallenges402PerHr / 3600).toFixed(3));
   const extPaidCallsPerHr = Number((unifiedExtPaidCalls / rollingWindowHrs).toFixed(1));
+  const extRevUsdPerHr =
+    unifiedExtPaidCalls > 0
+      ? Number(
+          Math.max(
+            extEwmaCredits * pricing.liveUsdPerCredit,
+            extPaidCallsPerHr * DEFAULT_PRICING_CONFIG.avgCreditsPerReq * pricing.liveUsdPerCredit
+          ).toFixed(6)
+        )
+      : 0;
+  const extSettledUsd = unifiedExtPaidCalls > 0 ? runtime.metrics.external.settledUsd : 0;
+  const extCoveragePct =
+    liveBurnUsdPerHr > 0 && extRevUsdPerHr > 0
+      ? Number(Math.min(100, (extRevUsdPerHr / liveBurnUsdPerHr) * 100).toFixed(2))
+      : 0;
   const extProjected24hUsd = Number((extRevUsdPerHr * 24).toFixed(4));
   const extActiveCallersPerHr = runtime.metrics.external.uniqueCallerHashes.size + upstreamExtUniqueCallers;
 
@@ -1570,6 +1578,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       netRunRateUsdPerHour: Number(pricing.netRunRateUsdPerHr.toFixed(6)),
     },
     nodes,
+    standbyNodes,
   };
 
   runtime.liveFeedback.slot = maxSlot > 0 ? maxSlot : runtime.liveFeedback.slot;
@@ -1813,14 +1822,24 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
   return out;
 }
 
-function renderHtml(env: Env, stats: FleetStatsPayload): string {
+function renderHtml(env: Env, stats: FleetStatsPayload, opts?: { focusKeys?: boolean }): string {
+  const focusKeys = Boolean(opts?.focusKeys);
   const p = stats.pricing;
   const u = stats.usage;
   const pmf = stats.pmf;
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
-  const ogTitle = "Holosol: 14-Chain x402 v2 SuperRPC";
+  const prepaidPacks = buildPrepaidUsdcPacks(p.liveUsdPerCredit);
+  const defaultPack = prepaidPacks.find((pk) => pk.recommended) ?? prepaidPacks[2] ?? prepaidPacks[0];
+  const safePacksJson = JSON.stringify(prepaidPacks)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e");
+  const pageTitle = focusKeys
+    ? "Holosol Pricing: Prepaid USDC API Keys & x402 SuperRPC"
+    : "Holosol: 14-Chain Prepaid USDC API Keys & x402 v2 SuperRPC";
+  const canonicalUrl = focusKeys ? "https://holosol.xyz/pricing" : "https://holosol.xyz/";
+  const ogTitle = focusKeys ? "Holosol Prepaid USDC API Keys ($1/$9/$29/$99)" : "Holosol: 14-Chain x402 v2 SuperRPC";
   const ogDesc =
-    "No API keys, 100x+ limits (10k gMA, 500k eth_getLogs), pay-per-call USDC/SOL via x402 v2. Live proof: ftl.holosol.xyz (37 Solana DEXs, $0 incremental).";
+    "Prepaid USDC API keys (365d TTL, 0 sign-up) or pay-per-call x402 v2 across Solana + 13 EVM chains. 100x+ limits (10k gMA, 500k eth_getLogs). Live proof: ftl.holosol.xyz.";
   const safeChainsJson = JSON.stringify(buildChainSnippets())
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
@@ -1841,7 +1860,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
     )
     .join("");
 
-  const nodesHtml = stats.nodes
+  const nodesHtml = [...stats.nodes, ...(stats.standbyNodes ?? [])]
     .map((n) => {
       const cls = n.status === "LIVE" ? "" : n.status === "DEGRADED" ? "bad" : "warn";
       if (n.mode === "standby") {
@@ -1959,9 +1978,9 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Holosol: 14-Chain x402 v2 SuperRPC</title>
+<title>${pageTitle}</title>
 <meta name="description" content="${ogDesc}" />
-<link rel="canonical" href="https://holosol.xyz/" />
+<link rel="canonical" href="${canonicalUrl}" />
 <link rel="icon" type="image/svg+xml" href="/og.svg" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://holosol.xyz/" />
@@ -2034,6 +2053,31 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .btn-probe:hover { border-color:var(--cyan); }
   .pmf-split { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
   @media (max-width:980px) { .pmf-split { grid-template-columns:1fr; } }
+  .keys-split { display:grid; grid-template-columns:1.28fr 0.92fr; gap:10px; margin-top:10px; }
+  @media (max-width:920px) { .keys-split { grid-template-columns:1fr; } }
+  .keys-card { background:linear-gradient(135deg,#081c16 0%,#0c1320 65%,#0d1119 100%); border:1px solid #2b7a5e; border-radius:12px; padding:12px 14px; min-width:0; display:flex; flex-direction:column; gap:9px; }
+  .keys-card.focused { border-color:var(--acc); box-shadow:0 0 22px rgba(82,255,168,0.18); }
+  .x402-card { background:linear-gradient(135deg,#081520 0%,#0d1119 75%); border:1px solid #1e4b5a; border-radius:12px; padding:12px 14px; min-width:0; display:flex; flex-direction:column; gap:9px; justify-content:space-between; }
+  .key-price-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; }
+  .key-price { font-size:24px; font-weight:900; color:var(--acc); letter-spacing:-0.02em; white-space:nowrap; }
+  .key-cr { font-size:14px; font-weight:800; color:#eef4ff; white-space:nowrap; }
+  .pack-pills { display:flex; flex-wrap:wrap; gap:6px; }
+  .pack-pill { background:#08101a; border:1px solid #22344d; color:#c5d4ec; border-radius:7px; padding:6px 10px; font:800 11.5px inherit; cursor:pointer; transition:border-color .1s, background .1s, color .1s; white-space:nowrap; }
+  .pack-pill:hover { border-color:var(--acc); color:#eef4ff; }
+  .pack-pill.active { background:#0b281d; border-color:var(--acc); color:var(--acc); box-shadow:0 0 10px rgba(82,255,168,0.2); }
+  .key-rails { font-size:11px; color:#b9c7df; line-height:1.4; }
+  .key-rails code { color:#e2eeff; background:#070c14; border:1px solid #1b283d; border-radius:4px; padding:1px 4px; font-size:10.5px; }
+  .key-cta-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+  .key-cta { padding:11px 18px; font-size:13px; border-radius:8px; box-shadow:0 6px 20px rgba(82,255,168,0.22); }
+  .key-disc { flex:1 1 220px; font-size:10.5px; color:var(--mut); line-height:1.38; min-width:0; }
+  .key-disc b { color:#d8e6ff; }
+  .key-disc code { color:#b8ffdf; font-size:10px; }
+  .key-minted { display:none; background:#050a10; border:1px solid #266b51; border-radius:9px; padding:10px; font-size:11.5px; color:#d8e6ff; }
+  .key-minted.open { display:block; }
+  .key-minted.err { border-color:#7f2323; background:#19090b; color:#fecaca; }
+  .key-url-box { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; background:#09131d; border:1px solid #1e4b5a; border-radius:7px; padding:7px 9px; margin-top:7px; font-weight:800; color:var(--acc); word-break:break-all; }
+  .key-snip-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:7px; }
+  .key-snip-pre { margin:7px 0 0; background:#04070c; border:1px solid #162235; border-radius:6px; padding:7px 8px; font-size:10.5px; color:#c8defa; white-space:pre-wrap; word-break:break-all; }
   .score-box { background:var(--card); border:1px solid #224a3c; border-radius:10px; padding:10px 11px; min-width:0; }
   .score-box.dogfood { border-color:#4d3f1a; }
   .score-head { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:10.5px; font-weight:800; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:8px; }
@@ -2117,6 +2161,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .lens-btn:hover { color:var(--fg); }
   .lens-btn.active { background:#0c2219; color:var(--acc); border:1px solid #265f4b; }
   #main-stack { display:flex; flex-direction:column; }
+  .sec-keys { order:0; }
   .sec-pmf { order:1; }
   .sec-proof { order:2; }
   .sec-arena { order:3; }
@@ -2128,8 +2173,9 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   .sec-agent { order:9; }
   #main-stack[data-lens="arena"] .sec-arena { order:0; }
   #main-stack[data-lens="arena"] .sec-proof { order:1; }
-  #main-stack[data-lens="dev"] .sec-dev { order:0; }
-  #main-stack[data-lens="dev"] .sec-proof { order:1; }
+  #main-stack[data-lens="dev"] .sec-keys { order:0; }
+  #main-stack[data-lens="dev"] .sec-dev { order:1; }
+  #main-stack[data-lens="dev"] .sec-proof { order:2; }
   #main-stack[data-lens="agent"] .sec-agent { order:0; }
   #main-stack[data-lens="agent"] .sec-dev { order:1; }
   .arena-deck { background:linear-gradient(90deg,#081713,#0d1119); border:1px solid #224a3c; border-radius:10px; padding:10px 12px; margin-top:10px; }
@@ -2183,6 +2229,7 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
         <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
       </div>
       <button id="wallet-unlock-btn" class="btn-wallet" type="button">Unlock $0.01 (Wallet) -&gt;</button>
+      <a class="d-link" href="/pricing" id="nav-pricing-link">Prepaid Keys</a>
       <button id="wallet-switch-pill" class="btn-w-badge" type="button" title="Switch or disconnect wallet"></button>
       <button id="copy-rpc-btn" class="btn-probe" type="button">Copy RPC URL</button>
       <button id="fire-500-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
@@ -2225,6 +2272,55 @@ function renderHtml(env: Env, stats: FleetStatsPayload): string {
   <div id="hero-instant-out" class="hero-out"></div>
 
   <main id="main-stack" data-lens="live">
+  <section class="keys-split sec-keys" id="keys" aria-label="Prepaid USDC API Key and x402 Pay-Per-Call">
+    <div class="keys-card${focusKeys ? " focused" : ""}">
+      <div class="score-head" style="margin-bottom:0;">
+        <span class="hi">PLAIN MONTHLY / PREPAID USDC API KEY</span>
+        <span class="pill">${PREPAID_KEY_TTL_DAYS}D TTL (30D+) · 0 SIGN-UP</span>
+      </div>
+      <div class="key-price-row">
+        <span class="key-price" id="key-pack-price">$${defaultPack.usd} USDC</span>
+        <span class="key-cr" id="key-pack-cr">${defaultPack.credits.toLocaleString()} cr</span>
+        <span class="pill mut-p" id="key-pack-meta">${defaultPack.standardReads.toLocaleString()} reads · ${defaultPack.streamGb} GB</span>
+      </div>
+      <div class="pack-pills" id="key-pack-pills" role="radiogroup" aria-label="Prepaid USDC Key Packs">
+        ${prepaidPacks
+          .map(
+            (pk) =>
+              `<button type="button" class="pack-pill${pk.id === defaultPack.id ? " active" : ""}" data-pack-usd="${pk.usd}" aria-pressed="${pk.id === defaultPack.id ? "true" : "false"}">${escHtml(pk.label)}</button>`
+          )
+          .join("")}
+      </div>
+      <div class="key-rails">Drop-in <code>https://holosol.xyz/s/&lt;key&gt;</code>: Solana HTTP, WSS, Yellowstone gRPC + 13 EVM chains. Works unmodified in <code>solana-cli</code>, <code>web3.js</code>, <code>viem</code>, <code>ethers</code>.</div>
+      <div class="key-cta-row">
+        <button id="buy-usdc-key-btn" class="btn-wallet key-cta" type="button">Get API Key with USDC ($${defaultPack.usd})</button>
+        <div class="key-disc" id="key-disclosure">Treasury SOL <code>${env.TREASURY_SOL.slice(0, 8)}..${env.TREASURY_SOL.slice(-4)}</code> (ATA <code>${TREASURY_USDC_ATA.slice(0, 8)}..</code>) · Base <code>${payToEvm.slice(0, 6)}..${payToEvm.slice(-4)}</code> · Exact <b>$${defaultPack.usd}.00 USDC</b> · <b>${defaultPack.credits.toLocaleString()} cr</b> · <b>${PREPAID_KEY_TTL_DAYS}d sliding TTL</b> · Non-custodial · 0 sign-up</div>
+      </div>
+      <div id="key-minted-out" class="key-minted" aria-live="polite"></div>
+    </div>
+
+    <div class="x402-card">
+      <div class="score-head" style="margin-bottom:0;">
+        <span style="color:var(--cyan);">x402 PAY-PER-CALL (AUTONOMOUS AGENTS)</span>
+        <span class="pill pill-cyan">$${p.effectiveCostPer1k.toFixed(2)} / 1k LIVE</span>
+      </div>
+      <div class="key-price-row">
+        <span class="key-price" style="color:var(--cyan);">$${p.effectiveCostPer1k.toFixed(2)} / 1k</span>
+        <span class="pill mut-p">$${p.liveUsdPerCredit.toFixed(5)} / cr</span>
+        <span class="pill">5 FREE READS / 10M</span>
+      </div>
+      <div class="key-rails">HTTP 402 v2 per-call settlement on Solana + Base + 10 EVM rails via PayAI, Kobaru, Ultravioleta, Dexter. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + MCP &amp; A2A.</div>
+      <div class="key-cta-row">
+        <button id="x402-probe-card-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
+        <a class="d-link" href="/.well-known/x402.json">x402.json</a>
+        <a class="d-link" href="/x402/pricing">/x402/pricing</a>
+        <a class="d-link" href="/x402/claim">/x402/claim</a>
+        <a class="d-link" href="/mcp">/mcp</a>
+      </div>
+      <div class="key-disc">Unpaid POST <code>/rpc</code> or <code>/evm/{chain}</code> returns deterministic HTTP 402 + <code>PAYMENT-REQUIRED</code>. Exact per-chunk credit pricing, zero custody.</div>
+    </div>
+  </section>
+
   <section class="pmf-split sec-pmf">
     <div class="score-box">
       <div class="score-head">
@@ -2442,6 +2538,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     <div class="agent-grid">
       <a class="d-link" href="https://registry.modelcontextprotocol.io/v0.1/servers?search=holosol" target="_blank" rel="noopener">Official MCP: xyz.holosol/superrpc</a>
       <a class="d-link" href="/.well-known/mcp.json">mcp.json</a>
+      <a class="d-link" href="/pricing">pricing</a>
       <a class="d-link" href="/.well-known/x402.json">x402.json</a>
       <a class="d-link" href="/.well-known/agent-card.json">agent-card.json</a>
       <a class="d-link" href="/openapi.json">openapi.json</a>
@@ -2462,6 +2559,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
 
   <footer class="footer-bar">
     <div class="disc-links">
+      <a class="d-link" href="/pricing">pricing</a>
       <a class="d-link" href="/.well-known/x402.json">x402.json</a>
       <a class="d-link" href="/.well-known/agent.json">agent.json</a>
       <a class="d-link" href="/.well-known/mcp.json">mcp</a>
@@ -2479,6 +2577,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
 (function(){
   function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
   function setTxt(id, v){ var el = document.getElementById(id); if (el) el.textContent = v; }
+  function fmtRate(n){ n = Number(n || 0); if (n >= 1000000) return (n / 1000000).toFixed(1) + "M"; if (n >= 1000) return (n / 1000).toFixed(1) + "k"; return Math.round(n).toLocaleString(); }
 
   var tape = [];
   function pushTape(bucket, kind, label, detail){
@@ -2497,6 +2596,89 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   }
 
   var CHAINS = ${safeChainsJson};
+  var PREPAID_PACKS = ${safePacksJson};
+  var selectedPackUsd = ${defaultPack.usd};
+  var BASE_USDC_CONTRACT = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+  var TREASURY_SOL_ADDR = "${env.TREASURY_SOL}";
+  var TREASURY_SOL_USDC_ATA = "${TREASURY_USDC_ATA}";
+  var TREASURY_EVM_ADDR = "${payToEvm}";
+
+  function getSelectedPack(){
+    for (var i = 0; i < PREPAID_PACKS.length; i++) {
+      if (Number(PREPAID_PACKS[i].usd) === Number(selectedPackUsd)) return PREPAID_PACKS[i];
+    }
+    return PREPAID_PACKS[2] || PREPAID_PACKS[0];
+  }
+
+  function renderSelectedPack(){
+    var pk = getSelectedPack();
+    if (!pk) return;
+    setTxt("key-pack-price", "$" + pk.usd + " USDC");
+    setTxt("key-pack-cr", Number(pk.credits || 0).toLocaleString() + " cr");
+    setTxt("key-pack-meta", Number(pk.standardReads || 0).toLocaleString() + " reads · " + pk.streamGb + " GB");
+    var cta = document.getElementById("buy-usdc-key-btn");
+    if (cta && !cta.disabled) cta.textContent = "Get API Key with USDC ($" + pk.usd + ")";
+    var disc = document.getElementById("key-disclosure");
+    if (disc) {
+      disc.innerHTML = "Treasury SOL <code>" + esc(TREASURY_SOL_ADDR.slice(0, 8) + ".." + TREASURY_SOL_ADDR.slice(-4)) + "</code> (ATA <code>" + esc(TREASURY_SOL_USDC_ATA.slice(0, 8) + "..") + "</code>) · Base <code>" + esc(TREASURY_EVM_ADDR.slice(0, 6) + ".." + TREASURY_EVM_ADDR.slice(-4)) + "</code> · Exact <b>$" + pk.usd + ".00 USDC</b> · <b>" + Number(pk.credits || 0).toLocaleString() + " cr</b> · <b>" + (pk.ttlDays || 365) + "d sliding TTL</b> · Non-custodial · 0 sign-up";
+    }
+    document.querySelectorAll("#key-pack-pills .pack-pill[data-pack-usd]").forEach(function(el){
+      var on = Number(el.getAttribute("data-pack-usd")) === Number(pk.usd);
+      el.classList.toggle("active", on);
+      el.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function encodeErc20Transfer(toAddr, amountMicro){
+    var cleanTo = String(toAddr || "").replace(/^0x/i, "").toLowerCase();
+    while (cleanTo.length < 64) cleanTo = "0" + cleanTo;
+    var amtHex = BigInt(Math.round(Number(amountMicro || 0))).toString(16);
+    while (amtHex.length < 64) amtHex = "0" + amtHex;
+    return "0xa9059cbb" + cleanTo + amtHex;
+  }
+
+  async function claimWithRetry(chain, txId, onStatus){
+    var body = chain === "solana" ? { chain: "solana", txSig: txId } : { chain: chain, txHash: txId };
+    var lastJson = null;
+    for (var attempt = 1; attempt <= 12; attempt++) {
+      if (onStatus) onStatus("Confirming on " + chain + " & minting /s/<token> (" + attempt + "/12)...");
+      var cr = await fetch("/x402/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      var cj = await cr.json();
+      lastJson = cj;
+      if (cr.ok && cj && cj.ok && cj.rpcUrl) return cj;
+      var msg = String((cj && cj.error) || "").toLowerCase();
+      var retryable = cr.status === 404 || msg.indexOf("not found") !== -1 || msg.indexOf("not yet confirmed") !== -1 || msg.indexOf("blocktime") !== -1;
+      if (!retryable) throw new Error((cj && cj.error) || ("Claim failed HTTP " + cr.status));
+      await new Promise(function(res){ setTimeout(res, 1800); });
+    }
+    throw new Error((lastJson && lastJson.error) || "Transaction still confirming. Paste your tx hash at /x402/claim in a few seconds.");
+  }
+
+  function renderMintedKey(cj, chain, txId, walletName){
+    var out = document.getElementById("key-minted-out");
+    if (!out) return;
+    out.className = "key-minted open";
+    var rpcUrl = String(cj.rpcUrl || "");
+    var baseEvmUrl = (cj.evmUrls && cj.evmUrls.base) ? String(cj.evmUrls.base) : (rpcUrl + "/evm/base");
+    var expUrl = chain === "solana"
+      ? ("https://solscan.io/tx/" + encodeURIComponent(txId))
+      : ("https://basescan.org/tx/" + encodeURIComponent(txId));
+    var solSnip = "solana config set -u " + rpcUrl + "\\n# web3.js: new Connection(\\"" + rpcUrl + "\\")";
+    var evmSnip = "# Base EVM (or swap /evm/ethereum, /evm/arbitrum, ... 13 chains)\\nexport RPC_URL=" + baseEvmUrl;
+    out.innerHTML =
+      '<div><b class="hi">API KEY LIVE</b> (' + esc(walletName) + ' · ' + esc(chain.toUpperCase()) + ') · +' + Number(cj.creditsMinted || cj.creditsRemaining || 0).toLocaleString() + ' cr · ' + String(cj.ttlDays || 365) + 'd TTL · <a href="' + expUrl + '" target="_blank" rel="noopener" style="color:#52ffa8;">Explorer Tx -&gt;</a></div>' +
+      '<div class="key-url-box"><span>' + esc(rpcUrl) + '</span><button class="copy-mini" type="button" data-copy="' + esc(rpcUrl) + '">Copy URL</button></div>' +
+      '<div class="key-snip-row">' +
+        '<button class="copy-mini" type="button" data-copy="' + esc(solSnip) + '">Copy Solana Snippet</button>' +
+        '<button class="copy-mini" type="button" data-copy="' + esc(evmSnip) + '">Copy EVM Snippet</button>' +
+        '<button class="copy-mini" type="button" data-copy="' + esc(baseEvmUrl) + '">Copy Base URL</button>' +
+      '</div>' +
+      '<pre class="key-snip-pre">' + esc(solSnip + "\\n" + evmSnip) + '</pre>';
+  }
 
   function setLens(lens){
     if (lens !== "live" && lens !== "arena" && lens !== "dev" && lens !== "agent") lens = "live";
@@ -2701,6 +2883,12 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           if (out) out.textContent = "HTTP " + r.status + " · PAYMENT-REQUIRED (" + hdr.length + " B base64)\\n" + JSON.stringify({ resource: decoded.resource, bazaar: decoded.extensions && decoded.extensions.bazaar, acceptsCount: (decoded.accepts || []).length, firstAccept: (decoded.accepts || [])[0] }, null, 2);
         })
         .catch(function(){ if (out) out.textContent = "Probe failed"; });
+      return;
+    }
+    var packBtn = ev.target && ev.target.closest ? ev.target.closest("#key-pack-pills .pack-pill[data-pack-usd]") : null;
+    if (packBtn) {
+      selectedPackUsd = Number(packBtn.getAttribute("data-pack-usd") || 29);
+      renderSelectedPack();
       return;
     }
     var cp = ev.target && ev.target.closest ? ev.target.closest(".c-pill[data-chain]") : null;
@@ -2920,12 +3108,17 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     if (m) m.classList.remove("open");
   }
 
-  function openWalletModal(wallets, onSelect){
+  function openWalletModal(wallets, onSelect, modalOpts){
     var m = ensureWalletModal();
+    var titleEl = m.querySelector(".wm-title");
+    if (titleEl) titleEl.textContent = (modalOpts && modalOpts.title) ? modalOpts.title : "Connect Wallet";
     var listEl = document.getElementById("wm-list");
     var discBtn = document.getElementById("wm-disc-btn");
     if (discBtn) discBtn.style.display = activeConnectedWallet ? "inline-block" : "none";
     listEl.innerHTML = "";
+    var blinkUsd = (modalOpts && modalOpts.usd) ? Number(modalOpts.usd) : 0.01;
+    var blinkAsset = (modalOpts && modalOpts.asset) ? String(modalOpts.asset) : "sol";
+    var blinkAction = "https://holosol.xyz/api/actions/holosol-unlock?asset=" + encodeURIComponent(blinkAsset) + "&usd=" + encodeURIComponent(String(blinkUsd));
     if (wallets.length > 0) {
       for (var i = 0; i < wallets.length; i++) {
         (function(w){
@@ -2935,32 +3128,154 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           b.setAttribute("data-wallet-name", w.name);
           b.setAttribute("data-wallet-kind", w.kind);
           var ico = w.icon ? '<img class="wm-ico" src="' + esc(w.icon) + '" alt=""/>' : '<span class="wm-ico">' + esc(w.name.slice(0, 2).toUpperCase()) + '</span>';
-          b.innerHTML = '<span class="wm-item-l">' + ico + '<span>' + esc(w.name) + '</span></span><span class="pill ' + (w.kind === "evm" ? "pill-cyan" : "") + '">' + (w.kind === "evm" ? "BASE EVM" : "SOLANA") + '</span>';
+          b.innerHTML = '<span class="wm-item-l">' + ico + '<span>' + esc(w.name) + '</span></span><span class="pill ' + (w.kind === "evm" ? "pill-cyan" : "") + '">' + (w.kind === "evm" ? "BASE USDC" : "SOLANA USDC") + '</span>';
           b.addEventListener("click", function(){ closeWalletModal(); onSelect(w); });
           listEl.appendChild(b);
         })(wallets[i]);
       }
     } else {
       var opts = [
-        { name: "Dialect Blink (Any Solana Wallet)", tag: "1-TAP", href: "https://dial.to/?action=solana-action:https://holosol.xyz/api/actions/holosol-unlock" },
+        { name: "Dialect Blink ($" + blinkUsd + " " + blinkAsset.toUpperCase() + ")", tag: "1-TAP", href: "https://dial.to/?action=solana-action:" + encodeURIComponent(blinkAction) },
+        { name: "Manual Transfer & Claim (/x402/claim)", tag: "ANY WALLET", href: "/x402/claim" },
         { name: "Backpack Wallet", tag: "SOL+EVM", href: "https://backpack.app/" },
         { name: "Solflare Wallet", tag: "SOLANA", href: "https://solflare.com/" },
-        { name: "Phantom Wallet", tag: "SOL+EVM", href: "https://phantom.app/" },
         { name: "Rabby Wallet", tag: "EVM", href: "https://rabby.io/" },
-        { name: "Jupiter Mobile", tag: "SOLANA", href: "https://jup.ag/mobile" }
+        { name: "Coinbase Wallet", tag: "SOL+EVM", href: "https://www.coinbase.com/wallet" },
+        { name: "Phantom Wallet", tag: "SOL+EVM", href: "https://phantom.app/" }
       ];
       for (var k = 0; k < opts.length; k++) {
         var a = document.createElement("a");
         a.className = "wm-item";
         a.href = opts[k].href;
-        a.target = "_blank";
-        a.rel = "noopener";
+        if (opts[k].href.indexOf("http") === 0) { a.target = "_blank"; a.rel = "noopener"; }
         a.innerHTML = '<span class="wm-item-l"><span class="wm-ico">' + esc(opts[k].name.slice(0, 2).toUpperCase()) + '</span><span>' + esc(opts[k].name) + '</span></span><span class="pill">' + esc(opts[k].tag) + '</span>';
         listEl.appendChild(a);
       }
       sendPulseBeacon("ui_cta", "", 0);
     }
     m.classList.add("open");
+  }
+
+  async function executeUsdcKeyPurchase(w, usd){
+    var out = document.getElementById("key-minted-out");
+    var btn = document.getElementById("buy-usdc-key-btn");
+    var pill = document.getElementById("wallet-switch-pill");
+    var setMsg = function(txt, isErr){
+      if (!out) return;
+      out.className = "key-minted open" + (isErr ? " err" : "");
+      out.textContent = txt;
+    };
+    if (btn) btn.disabled = true;
+    try {
+      if (w.kind === "solana") {
+        try { localStorage.setItem("holosol_sol_wallet", w.name); } catch (_) {}
+        if (btn) btn.textContent = "Connecting " + w.name + "...";
+        setMsg("1/3 Connecting " + w.name + " (Solana USDC)...");
+        var pk = "";
+        var stdAcc = null;
+        if (w.isStandard && w.wallet) {
+          var cRes = await w.wallet.features["standard:connect"].connect();
+          stdAcc = (cRes && cRes.accounts && cRes.accounts[0]) || (w.wallet.accounts && w.wallet.accounts[0]);
+          if (!stdAcc || !stdAcc.address) throw new Error("No account returned by " + w.name);
+          pk = String(stdAcc.address);
+        } else {
+          var conn = await w.provider.connect();
+          pk = (conn && conn.publicKey ? conn.publicKey : w.provider.publicKey).toString();
+        }
+        activeConnectedWallet = { kind: "solana", name: w.name, address: pk };
+        if (pill) { pill.textContent = w.name + " · " + pk.slice(0, 4) + ".." + pk.slice(-4); pill.classList.add("on"); }
+        setMsg("2/3 Building $" + usd + " USDC transfer to " + TREASURY_SOL_ADDR.slice(0, 8) + "..");
+        var ar = await fetch("/api/actions/holosol-unlock?asset=usdc&usd=" + encodeURIComponent(String(usd)), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ account: pk })
+        });
+        var aj = await ar.json();
+        if (!ar.ok || !aj.transaction) throw new Error(aj.message || aj.error || "USDC tx build failed");
+        var bytes = b64ToU8(aj.transaction);
+        if (btn) btn.textContent = "Approve $" + usd + " USDC in " + w.name + "...";
+        setMsg("3/3 Approve single $" + usd + " USDC transfer in " + w.name + "...");
+        var sig = "";
+        if (w.isStandard && w.wallet) {
+          var sRes = await w.wallet.features["solana:signAndSendTransaction"].signAndSendTransaction({ transaction: bytes, account: stdAcc, chain: "solana:mainnet" });
+          var first = Array.isArray(sRes) ? sRes[0] : sRes;
+          sig = first && first.signature ? (typeof first.signature === "string" ? first.signature : u8ToB58(first.signature)) : "";
+        } else {
+          var txObj = bytes;
+          try {
+            var w3 = await import("https://esm.sh/@solana/web3.js@1.98.0");
+            txObj = w3.VersionedTransaction.deserialize(bytes);
+          } catch (_) {}
+          var sent = await w.provider.signAndSendTransaction(txObj);
+          sig = typeof sent === "string" ? sent : (sent && sent.signature ? sent.signature : "");
+        }
+        if (!sig) throw new Error("No transaction signature returned");
+        if (btn) btn.textContent = "Minting API Key...";
+        var cj = await claimWithRetry("solana", sig, function(st){ setMsg(st); });
+        sendPulseBeacon("x402_paid", sig, 0);
+        renderMintedKey(cj, "solana", sig, w.name);
+        pushTape("external", "paid", "KEY $" + usd + " USDC", pk.slice(0, 4) + ".." + pk.slice(-4) + " minted /s/<tok>");
+      } else if (w.kind === "evm") {
+        try { localStorage.setItem("holosol_evm_wallet", w.id); } catch (_) {}
+        if (btn) btn.textContent = "Connecting " + w.name + "...";
+        setMsg("1/3 Connecting " + w.name + " (Base USDC)...");
+        var accs = await w.provider.request({ method: "eth_requestAccounts" });
+        var from = accs && accs[0];
+        if (!from) throw new Error("No EVM account returned by " + w.name);
+        activeConnectedWallet = { kind: "evm", name: w.name, address: from };
+        if (pill) { pill.textContent = w.name + " · " + from.slice(0, 6) + ".." + from.slice(-4); pill.classList.add("on"); }
+        try {
+          await w.provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] });
+        } catch (swErr) {
+          if (swErr && swErr.code === 4902) {
+            await w.provider.request({
+              method: "wallet_addEthereumChain",
+              params: [{
+                chainId: "0x2105",
+                chainName: "Base",
+                nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+                rpcUrls: ["https://mainnet.base.org"],
+                blockExplorerUrls: ["https://basescan.org"]
+              }]
+            });
+          }
+        }
+        if (btn) btn.textContent = "Approve $" + usd + " Base USDC...";
+        setMsg("2/3 Approve single $" + usd + " Base USDC transfer to " + TREASURY_EVM_ADDR.slice(0, 8) + ".. in " + w.name + "...");
+        var dataHex = encodeErc20Transfer(TREASURY_EVM_ADDR, Math.round(usd * 1000000));
+        var hash = await w.provider.request({
+          method: "eth_sendTransaction",
+          params: [{ from: from, to: BASE_USDC_CONTRACT, value: "0x0", data: dataHex }]
+        });
+        if (!hash) throw new Error("No Base transaction hash returned");
+        if (btn) btn.textContent = "Minting API Key...";
+        var cj2 = await claimWithRetry("base", hash, function(st){ setMsg(st); });
+        sendPulseBeacon("x402_paid", hash, 0);
+        renderMintedKey(cj2, "base", hash, w.name);
+        pushTape("external", "paid", "KEY $" + usd + " BASE USDC", from.slice(0, 6) + ".." + from.slice(-4) + " minted /s/<tok>");
+      }
+    } catch (err) {
+      setMsg(w.name + " USDC key flow: " + String(err && err.message ? err.message : err), true);
+    } finally {
+      if (btn) btn.disabled = false;
+      renderSelectedPack();
+    }
+  }
+
+  function runBuyUsdcKey(forceModal){
+    var b = document.getElementById("buy-usdc-key-btn");
+    if (b) { b.classList.add("btn-dopamine"); setTimeout(function(){ b.classList.remove("btn-dopamine"); }, 340); }
+    var all = discoverSolanaWallets().concat(discoverEvmWallets());
+    var usd = Number(selectedPackUsd || 29);
+    if (!forceModal && all.length === 1) {
+      executeUsdcKeyPurchase(all[0], usd);
+      return;
+    }
+    openWalletModal(all, function(w){ executeUsdcKeyPurchase(w, usd); }, {
+      title: "Pay $" + usd + " USDC (Solana or Base)",
+      usd: usd,
+      asset: "usdc"
+    });
   }
 
   async function executeWalletUnlock(w){
@@ -3083,6 +3398,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
 
   var walletBtn = document.getElementById("wallet-unlock-btn");
   if (walletBtn) walletBtn.addEventListener("click", function(){ runWalletUnlock(false); });
+  var buyKeyBtn = document.getElementById("buy-usdc-key-btn");
+  if (buyKeyBtn) buyKeyBtn.addEventListener("click", function(){ runBuyUsdcKey(false); });
   var walletSwitchPill = document.getElementById("wallet-switch-pill");
   if (walletSwitchPill) walletSwitchPill.addEventListener("click", function(){ runWalletUnlock(true); });
 
@@ -3364,6 +3681,10 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   if (fireBtn) {
     fireBtn.addEventListener("click", function(){ runLiveProbe("gma", fireBtn, "Fire 500-Key 402"); });
   }
+  var x402CardProbeBtn = document.getElementById("x402-probe-card-btn");
+  if (x402CardProbeBtn) {
+    x402CardProbeBtn.addEventListener("click", function(){ runLiveProbe("gma", x402CardProbeBtn, "Fire 500-Key 402"); });
+  }
   document.addEventListener("click", function(ev){
     var chip = ev.target && ev.target.closest ? ev.target.closest(".u-chip[data-probe]") : null;
     if (!chip) return;
@@ -3418,7 +3739,6 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       }
       prev = { ts: now, extPaid: Number(ext.paidCalls || 0), ext402: Number(ext.challenges402 || 0), stReqs: Number(st.reqs || 0), slot: Number(pmf.maxSlot || 0) };
 
-      function fmtRate(n){ n = Number(n || 0); if (n >= 1000000) return (n / 1000000).toFixed(1) + "M"; if (n >= 1000) return (n / 1000).toFixed(1) + "k"; return Math.round(n).toLocaleString(); }
       var fn = d.funnel || {}, fnE = fn.external || {}, fnR = fn.ratesPerHr || {};
       var wm = Number(fnR.windowMinutes || 15);
       setTxt("ext-cov-pill", Number(ext.coveragePct || 0).toFixed(1) + "% OF $" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(2) + "/HR BURN");
@@ -3487,7 +3807,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
 
       var fg = document.getElementById("fleet-grid");
       if (fg && Array.isArray(d.nodes)) {
-        fg.innerHTML = d.nodes.map(function(n){
+        var allFleetNodes = d.nodes.concat(Array.isArray(d.standbyNodes) ? d.standbyNodes : []);
+        fg.innerHTML = allFleetNodes.map(function(n){
           if (n.mode === "standby") {
             return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill warn">STANDBY</span></div><div class="node-metrics"><span>State <b class="warn-t">READY · COLD</b></span><span>Trigger <b>100% BE</b></span><span>Burn <b>$0.000/hr</b></span></div></div>';
           }
@@ -3498,6 +3819,15 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           var dsk = (n.diskFreeGib != null && Number(n.diskFreeGib) > 0) ? '<span>Disk <b class="' + (n.diskEmergency ? 'warn-t' : 'hi') + '">' + Math.round(Number(n.diskFreeGib)) + 'G free</b></span>' : '';
           return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'syncing') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : 'syncing') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span>' + evmT + flt + dsk + '<span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
         }).join("");
+      }
+      if (p && Number(p.liveUsdPerCredit) > 0) {
+        for (var pi = 0; pi < PREPAID_PACKS.length; pi++) {
+          var crNew = Math.max(1, Math.floor(PREPAID_PACKS[pi].usd / Number(p.liveUsdPerCredit)));
+          PREPAID_PACKS[pi].credits = crNew;
+          PREPAID_PACKS[pi].standardReads = Math.floor(crNew / 2);
+          PREPAID_PACKS[pi].streamGb = Number((crNew / 16000).toFixed(2));
+        }
+        renderSelectedPack();
       }
     } catch (e) {
     } finally {
@@ -4633,6 +4963,10 @@ async function routeRequest(
         {
           x402Version: 2,
           updatedAt: new Date().toISOString(),
+          pricingUrl: "https://holosol.xyz/pricing",
+          sessionTtlSecs: SESSION_KV_TTL_SECS,
+          ttlDays: PREPAID_KEY_TTL_DAYS,
+          prepaidPacks: buildPrepaidUsdcPacks(pricing.liveUsdPerCredit),
           pricing,
           streamingMetering: buildStreamingMetering(pricing.liveUsdPerCredit),
           methodFees,
@@ -4651,6 +4985,58 @@ async function routeRequest(
         },
       }
     );
+  }
+
+  if (url.pathname === "/pricing" || url.pathname === "/pricing/") {
+    recordFunnelDiscovery(runtime, request, env, "/pricing", request.method);
+    const accept = (request.headers.get("accept") ?? "").toLowerCase();
+    if (!accept.includes("text/html") && accept.includes("application/json")) {
+      const pricing = getCurrentPricingSnapshot(runtime, activeBurn);
+      const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
+      return new Response(
+        JSON.stringify(
+          {
+            ok: true,
+            pricingUrl: "https://holosol.xyz/pricing",
+            claimEndpoint: "https://holosol.xyz/x402/claim",
+            sessionUrlTemplate: "https://holosol.xyz/s/<token>",
+            evmSessionUrlTemplate: "https://holosol.xyz/s/<token>/evm/<chain>",
+            sessionTtlSecs: SESSION_KV_TTL_SECS,
+            ttlDays: PREPAID_KEY_TTL_DAYS,
+            liveUsdPerCredit: pricing.liveUsdPerCredit,
+            effectiveCostPer1k: pricing.effectiveCostPer1k,
+            treasurySol: env.TREASURY_SOL,
+            treasurySolUsdcAta: TREASURY_USDC_ATA,
+            treasuryEvm: payToEvm,
+            baseUsdcContract: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            prepaidPacks: buildPrepaidUsdcPacks(pricing.liveUsdPerCredit),
+            x402PayPerCall: {
+              endpoint: "https://holosol.xyz/rpc",
+              wellKnown: "https://holosol.xyz/.well-known/x402.json",
+              freeTrialReadsPer10m: 5,
+            },
+          },
+          null,
+          2
+        ),
+        {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "access-control-allow-origin": "*",
+            "vary": "Accept",
+            "cache-control": "no-store",
+          },
+        }
+      );
+    }
+    const stats = await computeFleetStats(env);
+    return new Response(renderHtml(env, stats, { focusKeys: true }), {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "vary": "Accept",
+        "cache-control": "no-store",
+      },
+    });
   }
 
   if (url.pathname === "/proxy.mjs" || url.pathname === "/proxy.js") {

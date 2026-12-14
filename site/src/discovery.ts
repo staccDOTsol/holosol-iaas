@@ -433,6 +433,7 @@ export function buildLlmsTxt(pricing: DynamicPricingSnapshot): string {
 - x402 Payment Manifest & HX402 Metadata: https://holosol.xyz/.well-known/x402.json (alias: https://holosol.xyz/.well-known/x402 · HX402 Genesis Mint: CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D · T22 Verify: https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D)
 - Live 4-Vector SSE Pulse Stream: https://holosol.xyz/pulse (SSE: https://holosol.xyz/pulse/sse)
 - Zero-SDK Claim Info / Mint: GET/POST https://holosol.xyz/x402/claim
+- Prepaid Monthly USDC API Keys (365d TTL, 0 signup): https://holosol.xyz/pricing (and https://holosol.xyz/#keys)
 - Full Agent Guide: https://holosol.xyz/llms-full.txt
 - A2A Agent Card: https://holosol.xyz/.well-known/agent-card.json (alias: https://holosol.xyz/.well-known/agent.json)
 - MCP Manifest & Server: https://holosol.xyz/.well-known/mcp.json (GET/POST https://holosol.xyz/mcp, incl. holosol_claim_session)
@@ -533,7 +534,7 @@ ${chainLines}
 - \`GET https://holosol.xyz/.well-known/agent-card.json\` (alias \`/.well-known/agent.json\`)
 - \`GET https://holosol.xyz/.well-known/mcp.json\` & \`GET/POST https://holosol.xyz/mcp\` (\`holosol_claim_session\` + 7 tools)
 - \`GET https://holosol.xyz/openapi.json\` | \`GET https://holosol.xyz/sitemap.xml\`
-- \`GET https://holosol.xyz/api/fleet-stats\` | \`GET https://holosol.xyz/api/funnel\` | \`GET https://holosol.xyz/x402/pricing\`
+- \`GET https://holosol.xyz/api/fleet-stats\` | \`GET https://holosol.xyz/api/funnel\` | \`GET https://holosol.xyz/x402/pricing\` | \`GET https://holosol.xyz/pricing\`
 
 ## 8. Live Proof: FTL (https://ftl.holosol.xyz)
 - **FTL (Social LP Aggregator + Atomic Composer)**: previously sunset at \`$500 to $2,500+/mo\` incumbent RPC/DAS/stream + Fly bills (\`11\` DEXs).
@@ -1003,6 +1004,7 @@ export function buildSitemapXml(): string {
     "https://holosol.xyz/openapi.json",
     "https://holosol.xyz/x402/claim",
     "https://holosol.xyz/x402/pricing",
+    "https://holosol.xyz/pricing",
     "https://holosol.xyz/api/fleet-stats",
     "https://holosol.xyz/api/funnel",
     "https://holosol.xyz/api/x402/arena",

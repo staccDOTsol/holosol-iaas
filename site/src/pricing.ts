@@ -541,3 +541,51 @@ export function computePricingSnapshot(
     tiers,
   };
 }
+
+export const PREPAID_KEY_TTL_DAYS = 365;
+export const PREPAID_KEY_MIN_TTL_DAYS = 30;
+
+export interface PrepaidUsdcPack {
+  id: "try" | "starter" | "pro" | "scale";
+  label: string;
+  shortLabel: string;
+  badge: string;
+  usd: number;
+  usdcMicro: number;
+  credits: number;
+  standardReads: number;
+  streamGb: number;
+  ttlDays: number;
+  recommended: boolean;
+}
+
+export function buildPrepaidUsdcPacks(liveUsdPerCredit: number): PrepaidUsdcPack[] {
+  const rate =
+    Number.isFinite(liveUsdPerCredit) && liveUsdPerCredit > 0
+      ? liveUsdPerCredit
+      : DEFAULT_CEILING_USD_PER_CREDIT;
+  const defs: Array<{
+    id: PrepaidUsdcPack["id"];
+    label: string;
+    shortLabel: string;
+    badge: string;
+    usd: number;
+    recommended: boolean;
+  }> = [
+    { id: "try", label: "$1 Try", shortLabel: "$1 Try", badge: "TRY", usd: 1, recommended: false },
+    { id: "starter", label: "$9 Starter (30d)", shortLabel: "$9 Starter", badge: "STARTER", usd: 9, recommended: false },
+    { id: "pro", label: "$29 Pro (30d)", shortLabel: "$29 Pro", badge: "PRO · DEFAULT", usd: 29, recommended: true },
+    { id: "scale", label: "$99 Scale (30d)", shortLabel: "$99 Scale", badge: "SCALE", usd: 99, recommended: false },
+  ];
+  return defs.map((d) => {
+    const credits = Math.max(1, Math.floor(d.usd / rate));
+    return {
+      ...d,
+      usdcMicro: d.usd * 1_000_000,
+      credits,
+      standardReads: Math.floor(credits / 2),
+      streamGb: Number((credits / 16_000).toFixed(2)),
+      ttlDays: PREPAID_KEY_TTL_DAYS,
+    };
+  });
+}

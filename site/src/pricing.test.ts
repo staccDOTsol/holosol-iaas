@@ -7,6 +7,8 @@ import {
   EMPTY_METHOD_USAGE,
   HELIUS_EDGE_BURN_USD_PER_HR,
   HELIUS_EDGE_MONTHLY_USD,
+  PREPAID_KEY_TTL_DAYS,
+  buildPrepaidUsdcPacks,
   classifyMethodWeight,
   computeCallerTierMult,
   computeFeePerCall,
@@ -4101,6 +4103,120 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jFun.funnel.externalScrapers).toBeDefined();
       expect(typeof jFun.pmfRatesPerHr.external.x402Callers402PerHr).toBe("number");
       expect(typeof jFun.pmfRatesPerHr.external.scrapers402PerHr).toBe("number");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#1144 & #1146 prepaid USDC API key storefront (/pricing, /#keys, /x402/claim TTL) + honest pmf.external & active fleet nodes", async () => {
+    const packs = buildPrepaidUsdcPacks(0.00005);
+    expect(packs.length).toBe(4);
+    expect(packs.map((p) => p.usd)).toEqual([1, 9, 29, 99]);
+    expect(packs.map((p) => p.credits)).toEqual([20_000, 180_000, 580_000, 1_980_000]);
+    expect(packs.every((p) => p.ttlDays === PREPAID_KEY_TTL_DAYS && p.ttlDays >= 30)).toBe(true);
+    expect(packs.find((p) => p.recommended)?.usd).toBe(29);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      if (u.includes("/metrics")) {
+        return new Response(
+          JSON.stringify({
+            slot: 481244000,
+            http_requests: 5000,
+            x402_challenges: 400,
+            x402_settlements: 99,
+            settled_usd: 5.5,
+            external_402s_60m: 200,
+            external_funnel: {
+              discovered: 100,
+              challenged_402: 200,
+              attempted_payment: 0,
+              verify_failed: 0,
+              settle_failed: 0,
+              settled_200: 0,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ status: "ok", result: 481244000 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const rPricingHtml = await worker.fetch(new Request("https://holosol.xyz/pricing", { headers: { accept: "text/html" } }), TEST_ENV);
+      expect(rPricingHtml.status).toBe(200);
+      const html = await rPricingHtml.text();
+      expect(html).toContain('id="keys"');
+      expect(html).toContain("PLAIN MONTHLY / PREPAID USDC API KEY");
+      expect(html).toContain('data-pack-usd="1"');
+      expect(html).toContain('data-pack-usd="9"');
+      expect(html).toContain('data-pack-usd="29"');
+      expect(html).toContain('data-pack-usd="99"');
+      expect(html).toContain("Get API Key with USDC ($29)");
+      expect(html).toContain("x402 PAY-PER-CALL");
+      const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/gi)).map((m) => m[1]);
+      expect(scripts.length).toBe(1);
+      expect(() => new Function(scripts[0])).not.toThrow();
+
+      const rPricingJson = await worker.fetch(new Request("https://holosol.xyz/pricing", { headers: { accept: "application/json" } }), TEST_ENV);
+      expect(rPricingJson.status).toBe(200);
+      const jPricing = (await rPricingJson.json()) as {
+        ok: boolean;
+        ttlDays: number;
+        sessionTtlSecs: number;
+        prepaidPacks: Array<{ usd: number; credits: number; ttlDays: number }>;
+        treasurySol: string;
+        treasuryEvm: string;
+      };
+      expect(jPricing.ok).toBe(true);
+      expect(jPricing.ttlDays).toBe(365);
+      expect(jPricing.sessionTtlSecs).toBe(365 * 24 * 3600);
+      expect(jPricing.prepaidPacks.length).toBe(4);
+      expect(jPricing.treasurySol).toBe(TEST_ENV.TREASURY_SOL);
+      expect(jPricing.treasuryEvm).toMatch(/^0x8A19/i);
+
+      const rClaim = await worker.fetch(new Request("https://holosol.xyz/x402/claim", { headers: { accept: "application/json" } }), TEST_ENV);
+      expect(rClaim.status).toBe(200);
+      const jClaim = (await rClaim.json()) as { ttlDays: number; sessionTtlSecs: number; prepaidPacks: unknown[]; pricingUrl: string };
+      expect(jClaim.ttlDays).toBe(365);
+      expect(jClaim.sessionTtlSecs).toBe(365 * 24 * 3600);
+      expect(jClaim.pricingUrl).toBe("https://holosol.xyz/pricing");
+      expect(jClaim.prepaidPacks.length).toBe(4);
+
+      const envWithStandby: GatewayEnv = {
+        ...TEST_ENV,
+        FLEET_NODES: JSON.stringify([
+          { name: "holosol-lt-1", region: "LT-Siauliai", url: "https://lt1.holosol.xyz", hourlyBurnEur: 0.2652, mode: "active" },
+          { name: "holosol-fra-1", region: "DE-Frankfurt", url: "https://holosol.xyz", hourlyBurnEur: 2.567, mode: "standby" },
+        ]),
+      };
+      const rBefore = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats?fresh=1"), TEST_ENV);
+      const jBefore = (await rBefore.json()) as {
+        funnel: { external: { settled_200: number } };
+        pmf: { external: { settledUsd: number; revUsdPerHr: number } };
+      };
+      const baselineSettled = jBefore.funnel.external.settled_200;
+
+      const rStats = await worker.fetch(new Request("https://holosol.xyz/api/fleet-stats?fresh=1"), envWithStandby);
+      expect(rStats.status).toBe(200);
+      const jStats = (await rStats.json()) as {
+        nodes: Array<{ name: string; mode: string; healthy: boolean }>;
+        standbyNodes: Array<{ name: string; mode: string }>;
+        pmf: { external: { paidCalls: number; paidCallsPerHr: number; revUsdPerHr: number; settledUsd: number } };
+        funnel: { external: { settled_200: number }; ratesPerHr: { settled200PerHr: number } };
+      };
+      expect(jStats.nodes.some((n) => n.name === "holosol-fra-1")).toBe(false);
+      expect(jStats.nodes.every((n) => n.mode === "active")).toBe(true);
+      expect(jStats.standbyNodes.some((n) => n.name === "holosol-fra-1" && n.mode === "standby")).toBe(true);
+      expect(jStats.funnel.external.settled_200).toBe(baselineSettled);
+      expect(jStats.pmf.external.paidCalls).toBe(jStats.funnel.external.settled_200);
+      expect(jStats.pmf.external.paidCallsPerHr).toBe(jStats.funnel.ratesPerHr.settled200PerHr);
+      expect(jStats.pmf.external.settledUsd).toBe(jBefore.pmf.external.settledUsd);
+      expect(jStats.pmf.external.revUsdPerHr).toBe(jBefore.pmf.external.revUsdPerHr);
     } finally {
       globalThis.fetch = origFetch;
     }

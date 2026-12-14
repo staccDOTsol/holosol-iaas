@@ -25,12 +25,14 @@ import {
   METHOD_CREDIT_WEIGHTS,
   MethodUsageStats,
   NOFLOWERS_WEI_PER_USD,
+  PREPAID_KEY_TTL_DAYS,
   SOL_USD_REF,
   UPSTREAM_ETH_GET_LOGS_CHUNK,
   UPSTREAM_GET_BLOCKS_WINDOW,
   UPSTREAM_GMA_CHUNK_SIZE,
   UPSTREAM_SIGS_FOR_ADDR_PAGE_SIZE,
   UPSTREAM_SIG_STATUS_CHUNK_SIZE,
+  buildPrepaidUsdcPacks,
   computeFeePerCall,
   computePricingSnapshot,
   updateEwmaCreditsPerHr,
@@ -1939,6 +1941,8 @@ export interface ClaimSessionResult {
   token: string;
   rpcUrl: string;
   evmUrls: Record<string, string>;
+  sessionTtlSecs: number;
+  ttlDays: number;
   topUpEndpoint: string;
   note: string;
 }
@@ -2698,6 +2702,8 @@ export async function claimSession(
       token: session.token,
       rpcUrl,
       evmUrls,
+      sessionTtlSecs: SESSION_KV_TTL_SECS,
+      ttlDays: PREPAID_KEY_TTL_DAYS,
       topUpEndpoint: `${origin}/x402/claim`,
       note: "One universal session token works across Solana (rpcUrl) AND all 13 EVM chains (evmUrls[chain]) in unmodified web3.js, viem, ethers, MetaMask, Rabby, solana-cli, or cast. Zero x402 SDK required.",
     };
@@ -2871,6 +2877,7 @@ details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
     <span class="pill" id="sync-slot">SLOT #${runtime.liveFeedback.slot.toLocaleString()}</span>
     <span class="pill" id="sync-3w">3-WAY SYNC: ${runtime.liveFeedback.originsLive}/${runtime.liveFeedback.originsCount}</span>
     <a class="pill" href="/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D" target="_blank" rel="noopener">HX402 TERMS</a>
+    <a class="pill" href="/pricing">PREPAID USDC KEYS</a>
     <a class="pill" href="/pulse">PULSE LIVE -&gt;</a>
     <button class="mini" id="share-btn" type="button">SHARE FLEX</button>
   </div>
@@ -3150,6 +3157,10 @@ window.addEventListener('pagehide',function(){cClosed=true;if(cEs){try{cEs.close
         },
         liveUsdPerCredit: pricing.liveUsdPerCredit,
         creditsPerUsd: Math.floor(1 / pricing.liveUsdPerCredit),
+        sessionTtlSecs: SESSION_KV_TTL_SECS,
+        ttlDays: PREPAID_KEY_TTL_DAYS,
+        pricingUrl: "https://holosol.xyz/pricing",
+        prepaidPacks: buildPrepaidUsdcPacks(pricing.liveUsdPerCredit),
         freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
         freeTrialHeader: "X-Holosol-Trial: 1",
         wares: getRuntimeWaresFor402(runtime, pricing),
