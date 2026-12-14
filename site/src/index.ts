@@ -91,6 +91,7 @@ import {
   persistTelemetryToKv,
   probeHeliusEdgeHealth,
   probeTreasuryOnchainSettlements,
+  recordExternalX402Request,
   recordFunnelDiscovery,
   redactSecrets,
 } from "./x402";
@@ -5296,6 +5297,9 @@ export default {
   ): Promise<Response> {
     try {
       const resp = await routeRequest(request, env, ctx);
+      if (recordExternalX402Request(runtime, request, env, resp) && ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(persistTelemetryToKv(env, runtime));
+      }
       return withDiscoveryHeaders(resp, getRuntimeTopEvHeader(runtime));
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : "internal error", env.HELIUS_RPC_URL);

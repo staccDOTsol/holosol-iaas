@@ -4061,8 +4061,11 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     expect(classifyExternalTrafficKind("/rpc", "sol-arb-snap/2.1")).toBe("scraper");
     expect(classifyExternalTrafficKind("/rpc", "nemesiis-go/1.0")).toBe("scraper");
     expect(classifyExternalTrafficKind("/rpc", "WhatsApp/2.24")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "curl/8.7.1")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "Wget/1.21.4")).toBe("scraper");
+    expect(classifyExternalTrafficKind("/rpc", "HTTPie/3.2.2")).toBe("scraper");
 
-    expect(classifyExternalTrafficKind("/rpc", "curl/8.7.1")).toBe("x402");
+    expect(classifyExternalTrafficKind("/rpc", "x402-fetch/2.34")).toBe("x402");
     expect(classifyExternalTrafficKind("/evm/base", "ethers/6.13")).toBe("x402");
     expect(classifyExternalTrafficKind("/mcp", "claude-mcp/1.0")).toBe("x402");
     expect(classifyExternalTrafficKind("/api/x402/arena", "python-httpx/0.27")).toBe("x402");
@@ -4217,6 +4220,68 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(jStats.pmf.external.paidCallsPerHr).toBe(jStats.funnel.ratesPerHr.settled200PerHr);
       expect(jStats.pmf.external.settledUsd).toBe(jBefore.pmf.external.settledUsd);
       expect(jStats.pmf.external.revUsdPerHr).toBe(jBefore.pmf.external.revUsdPerHr);
+
+      // #1153: recentExternalX402 captures non-stacc, non-scraper x402 bounces with offer details and excludes scrapers/stacc
+      const rBounce = await worker.fetch(
+        new Request("https://holosol.xyz/rpc", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": "external-x402-client/1.2",
+            "cf-connecting-ip": "198.51.100.77",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+        }),
+        TEST_ENV
+      );
+      expect(rBounce.status).toBe(402);
+
+      // Scraper & curl/Wget/HTTPie probes must NOT enter recentExternalX402
+      for (const probeUa of ["WhatsApp/2.24", "curl/8.7.1", "Wget/1.21", "HTTPie/3.2"]) {
+        await worker.fetch(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "user-agent": probeUa,
+              "cf-connecting-ip": "198.51.100.78",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
+          }),
+          TEST_ENV
+        );
+      }
+
+      const rFunnel = await worker.fetch(new Request("https://holosol.xyz/api/funnel"), TEST_ENV);
+      expect(rFunnel.status).toBe(200);
+      const jFunnel = (await rFunnel.json()) as {
+        funnel: {
+          recentExternalX402: Array<{
+            ts: string;
+            path: string;
+            method: string;
+            ua: string;
+            status: number;
+            hasPaymentHeader: boolean;
+            firstAcceptScheme: string | null;
+            firstAcceptNetwork: string | null;
+            firstAcceptAmount: string | null;
+          }>;
+        };
+      };
+      expect(Array.isArray(jFunnel.funnel.recentExternalX402)).toBe(true);
+      expect(jFunnel.funnel.recentExternalX402.length).toBeGreaterThanOrEqual(1);
+      expect(jFunnel.funnel.recentExternalX402.length).toBeLessThanOrEqual(25);
+      const latest = jFunnel.funnel.recentExternalX402[0];
+      expect(latest.path).toBe("/rpc");
+      expect(latest.method).toBe("POST getSlot");
+      expect(latest.ua).toContain("external-x402-client");
+      expect(latest.status).toBe(402);
+      expect(latest.hasPaymentHeader).toBe(false);
+      expect(latest.firstAcceptScheme).toBe("exact");
+      expect(latest.firstAcceptNetwork).toBeTruthy();
+      expect(latest.firstAcceptAmount).toBeTruthy();
+      expect(jFunnel.funnel.recentExternalX402.some((r) => /whatsapp|^curl\/|^wget\/|^httpie\//i.test(r.ua))).toBe(false);
     } finally {
       globalThis.fetch = origFetch;
     }

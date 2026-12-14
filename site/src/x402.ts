@@ -792,7 +792,7 @@ export type ExternalTrafficKind = "x402" | "scraper";
 
 const SCRAPER_PATH_RE =
   /^\/:(?:8899|8900)\b|^\/(?:snapshots|snapshot\.tar|incremental-snapshot|geyser\.Geyser|sui:9000|cosmos-grpc:9090|cosmos:26657|cosmos-rest:1317|btc:8332|zcash:8232|evm:8545|evm-ws:8546)/i;
-const SCRAPER_UA_RE = /vortex-snapshots-probe|sol-arb-snap|nemesiis-go|whatsapp\//i;
+const SCRAPER_UA_RE = /vortex-snapshots-probe|sol-arb-snap|nemesiis-go|whatsapp\/|^curl\/|^wget\/|^httpie\//i;
 const X402_PATH_RE =
   /^\/(?:rpc\b|evm\/|mcp\b|a2a\b|api\/x402\/|s\/|x402\/|\.well-known\/|openapi\.json|llms(?:-full)?\.txt)/i;
 const X402_SDK_UA_RE =
@@ -812,6 +812,18 @@ export function classifyExternalTrafficKind(
   return "scraper";
 }
 
+export interface ExternalX402RequestRecord {
+  ts: string;
+  path: string;
+  method: string;
+  ua: string;
+  status: number;
+  hasPaymentHeader: boolean;
+  firstAcceptScheme: string | null;
+  firstAcceptNetwork: string | null;
+  firstAcceptAmount: string | null;
+}
+
 export interface FunnelSnapshot {
   external: FunnelStageSummary;
   externalX402: FunnelStageSummary;
@@ -821,6 +833,7 @@ export interface FunnelSnapshot {
   stacc: FunnelStageSummary;
   dropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
+  recentExternalX402: ExternalX402RequestRecord[];
   topPaths: Record<string, number>;
   topUas: Record<string, number>;
   topStatuses: Record<string, number>;
@@ -866,6 +879,7 @@ export interface EdgeRuntime {
     externalScrapers: FunnelBucketState;
     stacc: FunnelBucketState;
     recentAttempts: FunnelAttemptRecord[];
+    recentExternalX402: ExternalX402RequestRecord[];
     rollingExtBuckets: RollingFunnelMinuteBucket[];
     lastUpstreamRaw: FunnelCountersVector | null;
   };
@@ -954,6 +968,7 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
       externalScrapers: createFunnelBucketState(),
       stacc: createFunnelBucketState(),
       recentAttempts: [],
+      recentExternalX402: [],
       rollingExtBuckets: [],
       lastUpstreamRaw: null,
     },
@@ -1110,6 +1125,68 @@ export function recordFunnelDiscovery(
     const sc = getOrCreateCallerStage(sub, cls.callerHash, method, ua, nowMs);
     sc.discovered = true;
   }
+}
+
+const responseRpcMethodMap = new WeakMap<Response, string>();
+
+export function recordExternalX402Request(
+  runtime: EdgeRuntime,
+  request: Request,
+  env: GatewayEnv,
+  response: Response,
+  nowMs = Date.now()
+): boolean {
+  const cls = classifyCaller(request, env, null);
+  if (cls.bucket !== "external") return false;
+  let safePath = "/";
+  try {
+    safePath = redactSecrets(new URL(request.url).pathname).slice(0, 96) || "/";
+  } catch {
+    safePath = "/";
+  }
+  const ua = sanitizeUa(request.headers.get("user-agent"));
+  const hasPaymentHeader = Boolean(
+    request.headers.get(HEADER_PAYMENT_SIGNATURE) ||
+      request.headers.get("x-payment") ||
+      request.headers.get("sign-in-with-x") ||
+      request.headers.get("x-holosol-session")
+  );
+  if (classifyExternalTrafficKind(safePath, ua, hasPaymentHeader) !== "x402") return false;
+
+  let firstAcceptScheme: string | null = null;
+  let firstAcceptNetwork: string | null = null;
+  let firstAcceptAmount: string | null = null;
+  const prHdr = response.headers.get(HEADER_PAYMENT_REQUIRED);
+  if (prHdr) {
+    const decoded = decodeHeaderJson<{
+      accepts?: Array<{ scheme?: unknown; network?: unknown; amount?: unknown }>;
+    }>(prHdr);
+    const first = decoded && Array.isArray(decoded.accepts) ? decoded.accepts[0] : null;
+    if (first && typeof first === "object") {
+      firstAcceptScheme = typeof first.scheme === "string" ? first.scheme : null;
+      firstAcceptNetwork = typeof first.network === "string" ? first.network : null;
+      firstAcceptAmount =
+        typeof first.amount === "string" || typeof first.amount === "number" ? String(first.amount) : null;
+    }
+  }
+
+  const rpcTag = responseRpcMethodMap.get(response);
+  const rec: ExternalX402RequestRecord = {
+    ts: new Date(nowMs).toISOString(),
+    path: safePath,
+    method: rpcTag ? `${request.method} ${rpcTag}`.slice(0, 64) : request.method,
+    ua,
+    status: response.status,
+    hasPaymentHeader,
+    firstAcceptScheme,
+    firstAcceptNetwork,
+    firstAcceptAmount,
+  };
+  runtime.funnel.recentExternalX402.unshift(rec);
+  if (runtime.funnel.recentExternalX402.length > 25) {
+    runtime.funnel.recentExternalX402.length = 25;
+  }
+  return true;
 }
 
 export function isDropoffFresh(
@@ -1335,6 +1412,7 @@ export function buildFunnelSnapshot(
     stacc: staccRes.summary,
     dropoffs,
     recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
+    recentExternalX402: runtime.funnel.recentExternalX402.slice(0, 25),
     topPaths: topPathsClean,
     topUas: topUasClean,
     topStatuses: redactCountMap(upstreamExt?.top_statuses ?? upstreamExt?.topStatuses),
@@ -1459,6 +1537,7 @@ interface PersistedTelemetryBlob {
   extSettledUsd: number;
   extDropoffs: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
+  recentExternalX402?: ExternalX402RequestRecord[];
   rollingExtBuckets?: RollingFunnelMinuteBucket[];
   lastUpstreamRaw?: FunnelCountersVector | null;
 }
@@ -1512,6 +1591,9 @@ export async function hydrateTelemetryFromKv(
       runtime.funnel.recentAttempts.push(
         ...blob.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt)
       );
+    }
+    if (Array.isArray(blob.recentExternalX402) && runtime.funnel.recentExternalX402.length === 0) {
+      runtime.funnel.recentExternalX402.push(...blob.recentExternalX402.slice(0, 25));
     }
     if (Array.isArray(blob.rollingExtBuckets)) {
       const cutoff60 = Math.floor(nowMs / 60_000) - 59;
@@ -1604,6 +1686,13 @@ export async function persistTelemetryToKv(
         .sort((a, b) => b.count - a.count)
         .slice(0, 32),
       recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
+      recentExternalX402: (
+        runtime.funnel.recentExternalX402.length > 0
+          ? runtime.funnel.recentExternalX402
+          : Array.isArray(prev.recentExternalX402)
+            ? prev.recentExternalX402
+            : []
+      ).slice(0, 25),
       rollingExtBuckets: Array.from(mergedByMin.values()).sort((a, b) => a.minute - b.minute),
       lastUpstreamRaw: runtime.funnel.lastUpstreamRaw ?? prev.lastUpstreamRaw ?? null,
     };
@@ -4211,7 +4300,7 @@ export function build402Response(
     },
     wares: getRuntimeWaresFor402(runtime, pricing, affinityChainSlug ?? (methodsSummary === "arena_allocate" ? "arena" : "solana")),
   };
-  return new Response(JSON.stringify(body, null, 2), {
+  const resp = new Response(JSON.stringify(body, null, 2), {
     status: 402,
     headers: {
       "content-type": "application/json; charset=utf-8",
@@ -4231,6 +4320,8 @@ export function build402Response(
       "cache-control": "no-store",
     },
   });
+  if (methodsSummary) responseRpcMethodMap.set(resp, methodsSummary);
+  return resp;
 }
 
 function extractApiKey(request: Request, url: URL): string | null {
