@@ -4602,6 +4602,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
                 expires_at: Math.floor(Date.now() / 1000) + 600,
                 deposit_addresses: {
                   solana: { address: `FreshSolPiAddr${stripePiCalls}11111111111111111111111111` },
+                  tempo: { address: `0x${String(stripePiCalls).padStart(40, "b")}` },
+                  base: { address: `0x${String(stripePiCalls).padStart(40, "a")}` },
                 },
               },
             },
@@ -4736,14 +4738,18 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rMicro402 = await worker.fetch(new Request("https://holosol.xyz/api/mpp/pack?pack=micro"), stripeEnv);
       expect(rMicro402.status).toBe(402);
       const microWww = rMicro402.headers.get("www-authenticate") ?? "";
-      expect(microWww).toContain('method="solana"');
+      // #1260: Small packs (< $5) MUST order Base FIRST, Tempo SECOND, and OMIT Solana (no ~0.00204 SOL ATA rent surprise!)
+      expect(microWww).toContain('method="base"');
+      expect(microWww).toContain('method="tempo"');
+      expect(microWww.indexOf('method="base"')).toBeLessThan(microWww.indexOf('method="tempo"'));
+      expect(microWww).not.toContain('method="solana"');
       expect(microWww).not.toContain("FwsFqzjW");
-      const mMicro = microWww.match(/Payment id="([^"]+)", realm="([^"]+)", method="solana", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      const mMicro = microWww.match(/Payment id="([^"]+)", realm="([^"]+)", method="base", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
       expect(mMicro).toBeTruthy();
       const microCred = btoa(
         JSON.stringify({
-          challenge: { id: mMicro![1], realm: mMicro![2], method: "solana", intent: mMicro![3], expires: mMicro![4], request: mMicro![5] },
-          payload: { txSig: "sig_pending" },
+          challenge: { id: mMicro![1], realm: mMicro![2], method: "base", intent: mMicro![3], expires: mMicro![4], request: mMicro![5] },
+          payload: { txHash: "0xpending" },
         })
       ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       // Before PaymentIntent succeeds -> MUST fail closed 402!
@@ -5065,6 +5071,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
             crypto_display_details: {
               expires_at: Math.floor(Date.now() / 1000) + 900,
               deposit_addresses: {
+                base: { address: `0x${String(createdPis.length).padStart(40, "a")}` },
+                tempo: { address: `0x${String(createdPis.length).padStart(40, "b")}` },
                 solana: { address: `FreshSolAddr${createdPis.length}111111111111111111111111111` },
               },
             },
@@ -5122,12 +5130,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
 
       // 2. Delete-on-settle: paying pi_flood_1 clears mpp_open so payment #2 gets a fresh pi_flood_2 immediately!
       const www1 = rOpen1.headers.get("www-authenticate") ?? "";
-      const m1 = www1.match(/Payment id="([^"]+)", realm="([^"]+)", method="solana", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      const m1 = www1.match(/Payment id="([^"]+)", realm="([^"]+)", method="base", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
       expect(m1).toBeTruthy();
       const cred1 = btoa(
         JSON.stringify({
-          challenge: { id: m1![1], realm: m1![2], method: "solana", intent: m1![3], expires: m1![4], request: m1![5] },
-          payload: { txSig: "sig_paid_1" },
+          challenge: { id: m1![1], realm: m1![2], method: "base", intent: m1![3], expires: m1![4], request: m1![5] },
+          payload: { txHash: "0xpaid1" },
         })
       ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       settledSet.add("pi_flood_1");

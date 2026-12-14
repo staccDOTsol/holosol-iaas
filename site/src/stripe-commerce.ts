@@ -383,7 +383,7 @@ const STRIPE_CS_RL_IP_WINDOW_SECS = 900; // 6 checkout sessions / IP / 15 min
 const STRIPE_CHECKOUT_EXPIRES_SECS = 1800; // 30 min (Stripe minimum)
 const MPP_UNPAID_CANCEL_AGE_MS = 30 * 60_000; // 30 min auto-cancel threshold
 
-const MPP_OPEN_KV_PREFIX = "mpp_open:";
+const MPP_OPEN_KV_PREFIX = "mpp_open_v2:";
 const MPP_UNPAID_KV_PREFIX = "mpp_unpaid:";
 const MPP_UNPAID_INDEX_KV_KEY = "mpp_unpaid_index";
 const MPP_RL_IP_PREFIX = "mpp_rl_ip:";
@@ -735,9 +735,11 @@ function extractFreshStripeDeposits(
     }
   }
   if (out.length === 0 && typeof details.address === "string" && details.address.trim().length >= 20) {
-    const net = String(details.network ?? "solana").toLowerCase();
+    const net = String(details.network ?? "base").toLowerCase();
     pushChain(net, details);
   }
+  const order: Record<string, number> = { base: 0, tempo: 1, solana: 2, crypto: 3 };
+  out.sort((a, b) => (order[a.method] ?? 9) - (order[b.method] ?? 9));
   return out;
 }
 
@@ -1465,45 +1467,59 @@ export async function handleMppPackRequest(
   }
 
   // Unpaid GET/POST /api/mpp/pack -> Create & confirm fresh Stripe PaymentIntent (mode: "deposit") FIRST!
+  // #1260 Solana ATA rent economics: Stripe fresh Solana deposit addresses do NOT pre-create a USDC ATA
+  // (~0.00204 SOL rent on top of payment). Order Base & Tempo FIRST, and only include Solana on >= $5 packs!
+  const includeSolanaDeposit = pack.cents >= 500;
+  const depositForm: Record<string, string> = {
+    amount: String(pack.cents),
+    currency: "usd",
+    confirm: "true",
+    "payment_method_types[0]": "crypto",
+    "payment_method_data[type]": "crypto",
+    "payment_method_options[crypto][mode]": "deposit",
+    "payment_method_options[crypto][deposit_options][networks][0]": "base",
+    "payment_method_options[crypto][deposit_options][networks][1]": "tempo",
+    ...(includeSolanaDeposit
+      ? { "payment_method_options[crypto][deposit_options][networks][2]": "solana" }
+      : {}),
+    "metadata[mpp_pack_id]": pack.id,
+    "metadata[credits]": String(pack.credits),
+  };
   const depositPiRes = await stripeApiRequest(
     env,
     "POST",
     "/v1/payment_intents",
-    {
-      amount: String(pack.cents),
-      currency: "usd",
-      confirm: "true",
-      "payment_method_types[0]": "crypto",
-      "payment_method_data[type]": "crypto",
-      "payment_method_options[crypto][mode]": "deposit",
-      "payment_method_options[crypto][deposit_options][networks][0]": "solana",
-      "payment_method_options[crypto][deposit_options][networks][1]": "tempo",
-      "payment_method_options[crypto][deposit_options][networks][2]": "base",
-      "metadata[mpp_pack_id]": pack.id,
-      "metadata[credits]": String(pack.credits),
-    },
+    depositForm,
     STRIPE_CRYPTO_PREVIEW_VERSION
   );
 
   const challengeParts: string[] = [];
-  const issuedDeposits: Array<{ method: string; network: string; address: string; amountAtomic: string; expires: string; challengeId: string }> = [];
+  const issuedDeposits: Array<{ method: string; network: string; address: string; amountAtomic: string; expires: string; challengeId: string; ataRentNotice?: string }> = [];
   let stripeDepositError: string | null = null;
   let paymentIntentId: string | null = null;
   let minDepositExpMs = nowMs + 10 * 60_000;
 
   if (depositPiRes.ok && typeof depositPiRes.data.id === "string") {
     paymentIntentId = depositPiRes.data.id;
-    const deposits = extractFreshStripeDeposits(depositPiRes.data, pack);
+    const rawDeposits = extractFreshStripeDeposits(depositPiRes.data, pack);
+    const deposits = includeSolanaDeposit ? rawDeposits : rawDeposits.filter((d) => d.method !== "solana");
     for (const dep of deposits) {
       const depExpMs = Date.parse(dep.expiresIso);
       if (Number.isFinite(depExpMs) && depExpMs < minDepositExpMs) minDepositExpMs = depExpMs;
+      const solRentNote =
+        dep.method === "solana"
+          ? "Fresh Stripe Solana deposit address requires ~0.00204 SOL one-time USDC ATA rent; Base/Tempo have $0 rent."
+          : undefined;
       const built = buildMppChallengeEntry({
         secret,
         realm: "holosol.xyz",
         method: dep.method,
         intent: "charge",
         expires: dep.expiresIso,
-        description: `${pack.name} via ${dep.method} deposit`,
+        description:
+          dep.method === "solana"
+            ? `${pack.name} via solana deposit (buyer pays ~0.00204 SOL ATA rent; Base/Tempo $0 rent)`
+            : `${pack.name} via ${dep.method} deposit`,
         requestObj: {
           amount: dep.amountAtomic,
           currency: dep.currency,
@@ -1514,6 +1530,7 @@ export async function handleMppPackRequest(
             stripeProfileId: profileId,
             packId: pack.id,
             credits: pack.credits,
+            ...(solRentNote ? { ataRentLamportsApprox: 2039280, ataRentNotice: solRentNote } : {}),
           },
         },
       });
@@ -1537,6 +1554,7 @@ export async function handleMppPackRequest(
         amountAtomic: dep.amountAtomic,
         expires: dep.expiresIso,
         challengeId: built.id,
+        ...(solRentNote ? { ataRentNotice: solRentNote } : {}),
       });
     }
     if (deposits.length > 0) {
@@ -1555,7 +1573,7 @@ export async function handleMppPackRequest(
     );
   }
 
-  // Also include Stripe SPT challenge when pack >= $0.50
+  // Also include Stripe SPT challenge when pack >= $0.50 (appended after Base/Tempo deposit rails)
   if (pack.cents >= 50) {
     const sptExp = new Date(Date.now() + 10 * 60_000).toISOString();
     const sptChallenge = buildMppChallengeEntry({
@@ -1577,7 +1595,7 @@ export async function handleMppPackRequest(
         },
       },
     });
-    challengeParts.unshift(sptChallenge.header);
+    challengeParts.push(sptChallenge.header);
   }
 
   // FAIL-CLOSED: if neither a fresh Stripe deposit address nor SPT is available, return 503 cleanly!
