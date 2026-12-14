@@ -133,6 +133,11 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_ADMIN_SECRET", default_value = "holosol-dev-admin")]
     pub admin_secret: String,
 
+    /// Bearer token for trusted first-party apps (e.g. the FTL server) to charge prepaid sessions
+    /// via `POST /x402/session/charge`. Endpoint is disabled (404) when unset, empty or whitespace.
+    #[arg(long, env = "HOLOSOL_APP_CHARGE_TOKEN")]
+    pub app_charge_token: Option<String>,
+
     /// Cherry Servers API token (enables live 1-click POST /x402/nodes bare-metal provisioning)
     #[arg(long, env = "CHERRY_AUTH_TOKEN")]
     pub cherry_auth_token: Option<String>,
@@ -181,6 +186,14 @@ impl GwConfig {
         } else {
             self.node_id.clone()
         }
+    }
+
+    /// Configured first-party app charge token, or `None` if unset/empty/whitespace.
+    pub fn app_charge_token(&self) -> Option<&str> {
+        self.app_charge_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
     }
 
     pub fn archive_endpoint(&self) -> &str {

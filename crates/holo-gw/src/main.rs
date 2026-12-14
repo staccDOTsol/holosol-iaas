@@ -7,6 +7,7 @@ mod grpc_auth;
 mod grpc_server;
 mod http_rpc;
 mod router;
+mod session_charge;
 mod state;
 mod stream_http;
 mod stream_hub;
@@ -80,6 +81,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/.well-known/x402.json", get(http_rpc::handle_pricing))
         .route("/x402/pricing", get(http_rpc::handle_pricing))
         .route("/x402/session", post(http_rpc::handle_session_topup))
+        // Trusted first-party per-call session billing (disabled unless HOLOSOL_APP_CHARGE_TOKEN is set)
+        .route("/x402/session/charge", post(session_charge::handle_session_charge))
         .route("/x402/ws-ticket", post(http_rpc::handle_ws_ticket))
         .route("/x402/grpc-auth", post(grpc_auth::handle_grpc_ext_authz).get(grpc_auth::handle_grpc_ext_authz))
         .route("/x402/nodes", post(cherry::deploy_node))

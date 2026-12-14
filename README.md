@@ -115,6 +115,12 @@ Full IDE snippets (Claude Desktop, Windsurf, Cline, Cursor, VS Code): [docs/MCP-
 - **`sdks/`**: Zero-bloat drop-in local HTTP proxy (`sdks/holosol-proxy`, zero runtime deps, `127.0.0.1:8899` Solana + `127.0.0.1:8545/:chain` for all 13 EVM chains) and multi-language x402 v2 SDKs (`sdks/js`, `sdks/python`, `sdks/rust/holosol-x402-client`, `sdks/go/holosolx402`).
 - **`deploy/cherry/`**: Automated 3-node FRA + CHI Cherry Servers bare-metal provisioner (`provision_fleet.py`), `cloud-init-leaf.sh`, `cloud-init-indexer.sh`, and `torosol-cutover.env.example`.
 
+### First-party session billing (`POST /x402/session/charge`)
+
+Lets a trusted first-party app (e.g. the FTL server) charge a prepaid session a per-call price. Disabled (`404`) unless `HOLOSOL_APP_CHARGE_TOKEN` is set; auth is `Authorization: Bearer <HOLOSOL_APP_CHARGE_TOKEN>` (`401` otherwise).
+Body: `{"sessionToken": "<session api key>", "microUsdc": 1..=10000000, "memo"?: "<=64 chars"}` (`400` on bad input). Charges `ceil(microUsdc / HOLO_MICRO_USDC_PER_CREDIT)` credits (min 1).
+`200 {"ok":true,"creditsCharged":N,"creditsRemaining":M}` on success; `402 {"ok":false,"reason":"insufficient_credits","creditsRemaining":M}` when the balance is short or the session is unknown (no debit).
+
 ## Ecosystem Adapters & Native SDK Forks
 
 - **14 Drop-In Adapters, CLI Kit, Agent Plugins, IDE MCP Configs & API Collections**: [staccDOTsol/holosol-adapters](https://github.com/staccDOTsol/holosol-adapters) (`wagmi`, `anchor`, `web3py`, `solana-py`, `go`, `cli-kit`, `defi-bots`, `langchain`, `ai-sdk`, `eliza-plugin-holosol`, `solana-agent-kit-holosol`, `ide-mcp-configs`, `a2a-crewai`, `api-collections`)
