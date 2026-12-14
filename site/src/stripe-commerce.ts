@@ -17,6 +17,7 @@ import {
 import { PREPAID_KEY_TTL_DAYS, type DynamicPricingSnapshot } from "./pricing";
 
 export const DEFAULT_STRIPE_PROFILE_ID = "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm";
+export const BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const TEMPO_USDCE_ADDRESS = "0x20c000000000000000000000b9537d11c60e8b50";
 export const TEMPO_CHAIN_ID = 4217;
 export const STRIPE_CRYPTO_PREVIEW_VERSION = "2026-05-27.preview";
@@ -386,7 +387,7 @@ const MPP_UNPAID_CANCEL_AGE_MS = 30 * 60_000; // 30 min auto-cancel threshold
 const MPP_OPEN_KV_PREFIX = "mpp_open_v2:";
 const MPP_UNPAID_KV_PREFIX = "mpp_unpaid:";
 const MPP_UNPAID_INDEX_KV_KEY = "mpp_unpaid_index";
-const MPP_RL_IP_PREFIX = "mpp_rl_ip:";
+const MPP_RL_IP_PREFIX = "mpp_rl_ip_v2:";
 const MPP_RL_GLOBAL_KEY = "mpp_rl_global";
 const STRIPE_CS_RL_IP_PREFIX = "stripe_cs_rl_ip:";
 
@@ -446,6 +447,11 @@ async function kvDeleteOrTombstone(env: GatewayEnv, key: string): Promise<void> 
   } catch {
     // best-effort clear
   }
+}
+
+async function clearRateLimit(env: GatewayEnv, key: string): Promise<void> {
+  stripeMemoryRateLimits.delete(key);
+  await kvDeleteOrTombstone(env, key);
 }
 
 async function checkAndConsumeRateLimit(
@@ -1357,7 +1363,12 @@ export async function handleMppPackRequest(
         reference: rec.paymentIntentId,
         timestamp: new Date().toISOString(),
         amount: String(Math.round(verifiedUsd * 1_000_000)),
-        currency: method === "tempo" ? TEMPO_USDCE_ADDRESS : USDC_MAINNET_MINT,
+        currency:
+          method === "base"
+            ? BASE_USDC_ADDRESS
+            : method === "tempo"
+              ? TEMPO_USDCE_ADDRESS
+              : USDC_MAINNET_MINT,
       };
       const receiptHeader = encodeB64UrlJson(receiptObj);
       const outBody = {
@@ -1370,13 +1381,15 @@ export async function handleMppPackRequest(
         ...minted,
       };
       await saveSettledStripePi(env, rec.paymentIntentId, { receiptHeader, body: outBody });
-      // P0 #1255: Delete open-intent reuse key and unpaid tracking immediately on settlement
-      // so a paying caller making 2 consecutive $0.01 payments immediately gets a fresh PI on payment #2!
+      // P0 #1255/#1264: Delete open-intent reuse key, unpaid tracking, and caller IP's unpaid
+      // rate-limit bucket immediately on fresh settlement so paying buyers can make consecutive
+      // payments without hitting the anonymous unpaid 3/15m flood cap!
       const curIp = getStripeClientIp(request);
       const curOpenKey = MPP_OPEN_KV_PREFIX + sha256HexSync(`${curIp}|${rec.packId}`).slice(0, 24);
       if (rec.openKey) await clearOpenMppIntent(env, rec.openKey);
       if (curOpenKey !== rec.openKey) await clearOpenMppIntent(env, curOpenKey);
       await clearUnpaidMppIntent(env, rec.paymentIntentId);
+      await clearRateLimit(env, MPP_RL_IP_PREFIX + sha256HexSync(curIp).slice(0, 20));
       return new Response(JSON.stringify(outBody), {
         status: 200,
         headers: { ...baseHeaders, "payment-receipt": receiptHeader },

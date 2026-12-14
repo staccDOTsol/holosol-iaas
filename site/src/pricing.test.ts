@@ -5045,6 +5045,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
     let outboundVerifyCalls = 0;
     const settledSet = new Set<string>();
 
+    const piAmounts = new Map<string, number>();
+
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("/verify")) {
@@ -5061,10 +5063,14 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       if (url === "https://api.stripe.com/v1/payment_intents" && init?.method === "POST") {
         const piId = `pi_flood_${createdPis.length + 1}`;
         createdPis.push(piId);
+        const bodyStr = String(init.body ?? "");
+        const mAmt = bodyStr.match(/(?:^|&)amount=(\d+)/);
+        const amtCents = mAmt ? Number(mAmt[1]) : 1;
+        piAmounts.set(piId, amtCents);
         return Response.json({
           id: piId,
           status: "requires_action",
-          amount: 1,
+          amount: amtCents,
           currency: "usd",
           next_action: {
             type: "crypto_display_details",
@@ -5083,11 +5089,12 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       if (getMatch && (!init?.method || init.method === "GET")) {
         const piId = getMatch[1];
         const isPaid = settledSet.has(piId);
+        const amtCents = piAmounts.get(piId) ?? 1;
         return Response.json({
           id: piId,
           status: isPaid ? "succeeded" : "requires_action",
-          amount: 1,
-          amount_received: isPaid ? 1 : 0,
+          amount: amtCents,
+          amount_received: isPaid ? amtCents : 0,
           currency: "usd",
         });
       }
@@ -5152,9 +5159,17 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         envHard
       );
       expect(rSettle1.status).toBe(200);
-      const jSettle1 = (await rSettle1.json()) as { ok: boolean; sessionToken: string; creditsGranted: number };
+      const jSettle1 = (await rSettle1.json()) as {
+        ok: boolean;
+        sessionToken: string;
+        creditsGranted: number;
+        receipt: { method: string; currency: string };
+      };
       expect(jSettle1.ok).toBe(true);
       expect(jSettle1.creditsGranted).toBe(200);
+      // #1264: Base MPP receipt MUST emit Base USDC contract address (NOT Solana USDC mint!)
+      expect(jSettle1.receipt.method).toBe("base");
+      expect(jSettle1.receipt.currency).toBe("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
       const liveSessionTok = jSettle1.sessionToken;
 
       const rFresh2 = await worker.fetch(
@@ -5171,6 +5186,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(createdPis.length).toBe(2);
 
       // 3. Per-IP MPP rate limit (3 / 15m): 3 packs from same IP succeed, 4th distinct pack returns 429 + Retry-After!
+      let lastRlWww = "";
+      let lastRlPi = "";
       for (const pk of ["try", "starter", "pro"]) {
         const r = await worker.fetch(
           new Request("https://holosol.xyz/api/mpp/pack", {
@@ -5181,6 +5198,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
           envHard
         );
         expect(r.status).toBe(402);
+        lastRlWww = r.headers.get("www-authenticate") ?? "";
+        lastRlPi = ((await r.json()) as { paymentIntentId: string }).paymentIntentId;
       }
       const rMpp429 = await worker.fetch(
         new Request("https://holosol.xyz/api/mpp/pack", {
@@ -5193,13 +5212,57 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(rMpp429.status).toBe(429);
       expect(Number(rMpp429.headers.get("retry-after"))).toBeGreaterThan(0);
 
-      // 4. Valid existing Holosol session key cleanly bypasses anonymous MPP rate limit (#1256)!
-      const rMppBypass = await worker.fetch(
+      // 3b. #1264: Settling an intent on a rate-limited IP resets its unpaid RL counter so consecutive payment works!
+      const mRl = lastRlWww.match(/Payment id="([^"]+)", realm="([^"]+)", method="base", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      expect(mRl).toBeTruthy();
+      const credRl = btoa(
+        JSON.stringify({
+          challenge: { id: mRl![1], realm: mRl![2], method: "base", intent: mRl![3], expires: mRl![4], request: mRl![5] },
+          payload: { txHash: "0xpaid_rl_reset" },
+        })
+      ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      settledSet.add(lastRlPi);
+      const rRlSettled = await worker.fetch(
         new Request("https://holosol.xyz/api/mpp/pack", {
           method: "POST",
           headers: {
             "content-type": "application/json",
             "cf-connecting-ip": "198.51.100.99",
+            authorization: `Payment ${credRl}`,
+          },
+          body: JSON.stringify({ pack: "pro" }),
+        }),
+        envHard
+      );
+      expect(rRlSettled.status).toBe(200);
+      // Immediately after settling, the same IP can start a new unpaid intent (no 429!)
+      const rAfterSettle = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.99" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rAfterSettle.status).toBe(402);
+
+      // 4. Valid existing Holosol session key cleanly bypasses anonymous MPP rate limit (#1256)!
+      for (const pk of ["try", "starter", "pro"]) {
+        await worker.fetch(
+          new Request("https://holosol.xyz/api/mpp/pack", {
+            method: "POST",
+            headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.88" },
+            body: JSON.stringify({ pack: pk }),
+          }),
+          envHard
+        );
+      }
+      const rMppBypass = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.88",
             "x-holosol-session": liveSessionTok,
           },
           body: JSON.stringify({ pack: "scale" }),
