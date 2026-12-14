@@ -41,6 +41,7 @@ import {
 } from "./discovery";
 import {
   buildUcpProfile,
+  cancelExpiredUnpaidMppIntents,
   handleAcpRequest,
   handleMppPackRequest,
   handleStripeCheckoutPost,
@@ -4868,7 +4869,7 @@ async function routeRequest(
   }
 
   if (url.pathname === "/api/stripe/checkout" && request.method === "POST") {
-    return handleStripeCheckoutPost(request, env);
+    return handleStripeCheckoutPost(request, env, runtime);
   }
   if (url.pathname === "/api/stripe/claim" && (request.method === "GET" || request.method === "HEAD")) {
     return handleStripeClaimGet(request, env, runtime);
@@ -5600,6 +5601,7 @@ export default {
       await refreshFacilitatorSupported(runtime.facilitators, env);
       await computeFleetStats(env, false);
       await getLiveArenaSnapshot(env, true).catch(() => {});
+      await cancelExpiredUnpaidMppIntents(env).catch(() => {});
       await persistTelemetryToKv(env, runtime, true);
     })();
     if (ctx && typeof ctx.waitUntil === "function") {

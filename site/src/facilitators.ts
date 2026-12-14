@@ -925,6 +925,119 @@ export function buildFacilitatorVerifyBody(
   };
 }
 
+export function validatePaymentPayloadLocally(
+  paymentPayload: Record<string, unknown>,
+  paymentRequirements: Record<string, unknown>
+): { ok: true } | { ok: false; reason: string } {
+  if (!paymentPayload || typeof paymentPayload !== "object" || Array.isArray(paymentPayload)) {
+    return { ok: false, reason: "invalid_payload_object" };
+  }
+  if (paymentPayload.x402Version !== 2) {
+    return { ok: false, reason: "unsupported_x402_version" };
+  }
+  const accepted = paymentPayload.accepted;
+  if (!accepted || typeof accepted !== "object" || Array.isArray(accepted)) {
+    return { ok: false, reason: "missing_accepted" };
+  }
+  const acc = accepted as Record<string, unknown>;
+  const reqNet = String(paymentRequirements.network ?? "");
+  const reqScheme = String(paymentRequirements.scheme ?? "");
+  const reqPayTo = String(paymentRequirements.payTo ?? "");
+  const reqAsset = String(paymentRequirements.asset ?? "");
+  const isEvm = reqNet.startsWith("eip155:");
+
+  if (String(acc.scheme ?? "") !== reqScheme) {
+    return { ok: false, reason: "scheme_mismatch" };
+  }
+  if (String(acc.network ?? "") !== reqNet) {
+    return { ok: false, reason: "network_mismatch" };
+  }
+  const accPayTo = String(acc.payTo ?? "");
+  if (!accPayTo || (isEvm ? accPayTo.toLowerCase() !== reqPayTo.toLowerCase() : accPayTo !== reqPayTo)) {
+    return { ok: false, reason: "payTo_mismatch" };
+  }
+  const accAsset = String(acc.asset ?? "");
+  if (!accAsset || (isEvm ? accAsset.toLowerCase() !== reqAsset.toLowerCase() : accAsset !== reqAsset)) {
+    return { ok: false, reason: "asset_mismatch" };
+  }
+  let accAmt: bigint;
+  let reqAmt: bigint;
+  try {
+    const accAmtStr = String(acc.amount ?? "").trim();
+    const reqAmtStr = String(paymentRequirements.amount ?? "").trim();
+    if (!/^\d+$/.test(accAmtStr) || !/^\d+$/.test(reqAmtStr)) {
+      return { ok: false, reason: "invalid_amount_format" };
+    }
+    accAmt = BigInt(accAmtStr);
+    reqAmt = BigInt(reqAmtStr);
+  } catch {
+    return { ok: false, reason: "invalid_amount_format" };
+  }
+  if (accAmt <= 0n || accAmt < reqAmt) {
+    return { ok: false, reason: "amount_below_requirement" };
+  }
+
+  const inner = paymentPayload.payload;
+  if (!inner || typeof inner !== "object" || Array.isArray(inner)) {
+    return { ok: false, reason: "missing_inner_payload" };
+  }
+  const innerObj = inner as Record<string, unknown>;
+
+  if (reqNet.startsWith("solana:")) {
+    const tx = typeof innerObj.transaction === "string" ? innerObj.transaction.trim() : "";
+    if (!tx || tx.length < 80) {
+      return { ok: false, reason: "missing_or_short_solana_transaction" };
+    }
+    const isB64 = tx.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(tx);
+    const isB58 = /^[1-9A-HJ-NP-Za-km-z]{88,}$/.test(tx);
+    if (!isB64 && !isB58) {
+      return { ok: false, reason: "invalid_solana_transaction_encoding" };
+    }
+    if (isB64) {
+      try {
+        const decoded = atob(tx);
+        if (decoded.length < 64) {
+          return { ok: false, reason: "solana_transaction_too_short" };
+        }
+      } catch {
+        return { ok: false, reason: "invalid_solana_transaction_base64" };
+      }
+    }
+    return { ok: true };
+  }
+
+  if (isEvm) {
+    const auth = innerObj.authorization;
+    if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+      return { ok: false, reason: "missing_evm_authorization" };
+    }
+    const authObj = auth as Record<string, unknown>;
+    const from = typeof authObj.from === "string" ? authObj.from.trim() : "";
+    if (!/^0x[0-9a-fA-F]{40}$/.test(from)) {
+      return { ok: false, reason: "invalid_evm_authorization_from" };
+    }
+    if (authObj.to !== undefined) {
+      const to = String(authObj.to).trim();
+      if (!/^0x[0-9a-fA-F]{40}$/.test(to) || to.toLowerCase() !== reqPayTo.toLowerCase()) {
+        return { ok: false, reason: "evm_authorization_to_mismatch" };
+      }
+    }
+    if (authObj.value !== undefined) {
+      const valStr = String(authObj.value).trim();
+      if (!/^\d+$/.test(valStr) || BigInt(valStr) < reqAmt) {
+        return { ok: false, reason: "evm_authorization_value_below_requirement" };
+      }
+    }
+    const sig = typeof innerObj.signature === "string" ? innerObj.signature.trim() : "";
+    if (!/^0x[0-9a-fA-F]{128,1024}$/.test(sig)) {
+      return { ok: false, reason: "invalid_evm_hex_signature" };
+    }
+    return { ok: true };
+  }
+
+  return { ok: true };
+}
+
 export async function verifyWithFacilitatorPool(
   pool: FacilitatorPool,
   env: FacilitatorEnv,
@@ -933,6 +1046,17 @@ export async function verifyWithFacilitatorPool(
   nowMs = Date.now(),
   discoveryCtx?: FacilitatorDiscoveryContext
 ): Promise<FacilitatorVerifyResult | FacilitatorVerifyFailure> {
+  // P0 #1255: Reject malformed/mismatched PAYMENT-SIGNATURE locally BEFORE calling live PayAI /verify!
+  const localCheck = validatePaymentPayloadLocally(paymentPayload, paymentRequirements);
+  if (!localCheck.ok) {
+    return {
+      ok: false,
+      error: `local_preflight_reject: ${localCheck.reason}`,
+      retriable: false,
+      reasonKind: "verify_reject",
+      rawReason: localCheck.reason,
+    };
+  }
   syncPoolWithEnv(pool, env);
   const network = String(paymentRequirements.network ?? "");
   const scheme = String(paymentRequirements.scheme ?? "");

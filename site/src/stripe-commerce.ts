@@ -350,10 +350,290 @@ export interface MppChallengeRecord {
   method: string;
   depositAddress: string;
   expiresAt: string;
+  openKey?: string;
 }
+
+interface MppOpenIntentCache {
+  paymentIntentId: string;
+  wwwAuth: string;
+  encodedPr: string;
+  bodyText: string;
+  expiresAtMs: number;
+  createdAtMs: number;
+}
+
+interface MppUnpaidEntry {
+  piId: string;
+  createdAtMs: number;
+  openKey?: string;
+}
+
+interface RateLimitBucket {
+  count: number;
+  resetAtMs: number;
+}
+
+const MPP_OPEN_TTL_SECS = 900; // 15 min reuse window
+const MPP_RL_IP_LIMIT = 3;
+const MPP_RL_IP_WINDOW_SECS = 900; // 3 fresh PIs / IP / 15 min
+const MPP_RL_GLOBAL_LIMIT = 30;
+const MPP_RL_GLOBAL_WINDOW_SECS = 300; // 30 anon fresh PIs / 5 min
+const STRIPE_CS_RL_IP_LIMIT = 6;
+const STRIPE_CS_RL_IP_WINDOW_SECS = 900; // 6 checkout sessions / IP / 15 min
+const STRIPE_CHECKOUT_EXPIRES_SECS = 1800; // 30 min (Stripe minimum)
+const MPP_UNPAID_CANCEL_AGE_MS = 30 * 60_000; // 30 min auto-cancel threshold
+
+const MPP_OPEN_KV_PREFIX = "mpp_open:";
+const MPP_UNPAID_KV_PREFIX = "mpp_unpaid:";
+const MPP_UNPAID_INDEX_KV_KEY = "mpp_unpaid_index";
+const MPP_RL_IP_PREFIX = "mpp_rl_ip:";
+const MPP_RL_GLOBAL_KEY = "mpp_rl_global";
+const STRIPE_CS_RL_IP_PREFIX = "stripe_cs_rl_ip:";
 
 const mppMemoryChallenges = new Map<string, MppChallengeRecord>();
 const mppMemorySettled = new Map<string, { receiptHeader: string; body: Record<string, unknown> }>();
+const mppMemoryOpen = new Map<string, MppOpenIntentCache>();
+const mppMemoryUnpaid = new Map<string, MppUnpaidEntry>();
+const stripeMemoryRateLimits = new Map<string, RateLimitBucket>();
+
+export function resetMppFloodStateForTest(): void {
+  mppMemoryChallenges.clear();
+  mppMemorySettled.clear();
+  mppMemoryOpen.clear();
+  mppMemoryUnpaid.clear();
+  stripeMemoryRateLimits.clear();
+}
+
+function getStripeClientIp(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip");
+  if (cf && cf.trim()) return cf.trim().slice(0, 80);
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff && xff.trim()) return xff.split(",")[0].trim().slice(0, 80);
+  return "anon";
+}
+
+async function hasValidHolosolSession(
+  request: Request,
+  body: Record<string, unknown>,
+  env: GatewayEnv,
+  runtime?: EdgeRuntime
+): Promise<boolean> {
+  if (!runtime) return false;
+  const url = new URL(request.url);
+  const auth = request.headers.get("authorization") ?? "";
+  const bearerMatch = auth.match(/^Bearer\s+(hs_[A-Za-z0-9_-]{8,80})$/i);
+  const candidates = [
+    request.headers.get("x-holosol-session")?.trim() ?? "",
+    bearerMatch?.[1] ?? "",
+    url.searchParams.get("session")?.trim() ?? "",
+    typeof body.topUpToken === "string" ? body.topUpToken.trim() : "",
+  ].filter((t) => /^hs_[A-Za-z0-9_-]{8,80}$/.test(t));
+  for (const tok of candidates) {
+    const sess = await loadSessionByToken(env, runtime, tok).catch(() => null);
+    if (sess) return true;
+  }
+  return false;
+}
+
+async function kvDeleteOrTombstone(env: GatewayEnv, key: string): Promise<void> {
+  if (!env.HOLOSOL_TELEMETRY_KV) return;
+  try {
+    if (typeof env.HOLOSOL_TELEMETRY_KV.delete === "function") {
+      await env.HOLOSOL_TELEMETRY_KV.delete(key);
+    } else {
+      await env.HOLOSOL_TELEMETRY_KV.put(key, "", { expirationTtl: 60 });
+    }
+  } catch {
+    // best-effort clear
+  }
+}
+
+async function checkAndConsumeRateLimit(
+  env: GatewayEnv,
+  key: string,
+  limit: number,
+  windowSecs: number,
+  nowMs = Date.now()
+): Promise<{ allowed: boolean; retryAfterSecs: number; count: number }> {
+  let bucket: RateLimitBucket | null = stripeMemoryRateLimits.get(key) ?? null;
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as RateLimitBucket;
+        if (parsed && typeof parsed.count === "number" && typeof parsed.resetAtMs === "number") {
+          if (!bucket || parsed.resetAtMs > bucket.resetAtMs || (parsed.resetAtMs === bucket.resetAtMs && parsed.count > bucket.count)) {
+            bucket = parsed;
+          }
+        }
+      }
+    } catch {
+      // ignore parse errors
+    }
+  }
+  if (!bucket || nowMs >= bucket.resetAtMs) {
+    bucket = { count: 0, resetAtMs: nowMs + windowSecs * 1000 };
+  }
+  if (bucket.count >= limit) {
+    stripeMemoryRateLimits.set(key, bucket);
+    return {
+      allowed: false,
+      retryAfterSecs: Math.max(1, Math.ceil((bucket.resetAtMs - nowMs) / 1000)),
+      count: bucket.count,
+    };
+  }
+  bucket = { count: bucket.count + 1, resetAtMs: bucket.resetAtMs };
+  stripeMemoryRateLimits.set(key, bucket);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    const ttl = Math.max(60, Math.ceil((bucket.resetAtMs - nowMs) / 1000));
+    await env.HOLOSOL_TELEMETRY_KV.put(key, JSON.stringify(bucket), { expirationTtl: ttl }).catch(() => {});
+  }
+  return { allowed: true, retryAfterSecs: 0, count: bucket.count };
+}
+
+async function loadOpenMppIntent(env: GatewayEnv, openKey: string): Promise<MppOpenIntentCache | null> {
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(openKey);
+      if (raw === "") return null;
+      if (raw) return JSON.parse(raw) as MppOpenIntentCache;
+    } catch {
+      // fall through
+    }
+  }
+  return mppMemoryOpen.get(openKey) ?? null;
+}
+
+async function saveOpenMppIntent(env: GatewayEnv, openKey: string, rec: MppOpenIntentCache): Promise<void> {
+  mppMemoryOpen.set(openKey, rec);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    await env.HOLOSOL_TELEMETRY_KV
+      .put(openKey, JSON.stringify(rec), { expirationTtl: MPP_OPEN_TTL_SECS })
+      .catch(() => {});
+  }
+}
+
+async function clearOpenMppIntent(env: GatewayEnv, openKey: string): Promise<void> {
+  mppMemoryOpen.delete(openKey);
+  await kvDeleteOrTombstone(env, openKey);
+}
+
+async function recordUnpaidMppIntent(env: GatewayEnv, entry: MppUnpaidEntry): Promise<void> {
+  mppMemoryUnpaid.set(entry.piId, entry);
+  if (!env.HOLOSOL_TELEMETRY_KV) return;
+  await env.HOLOSOL_TELEMETRY_KV
+    .put(MPP_UNPAID_KV_PREFIX + entry.piId, JSON.stringify(entry), { expirationTtl: 86_400 })
+    .catch(() => {});
+  try {
+    const raw = await env.HOLOSOL_TELEMETRY_KV.get(MPP_UNPAID_INDEX_KV_KEY);
+    const list: MppUnpaidEntry[] = raw ? (JSON.parse(raw) as MppUnpaidEntry[]) : [];
+    const filtered = Array.isArray(list) ? list.filter((e) => e && e.piId !== entry.piId) : [];
+    filtered.push(entry);
+    const trimmed = filtered.slice(-200);
+    await env.HOLOSOL_TELEMETRY_KV.put(MPP_UNPAID_INDEX_KV_KEY, JSON.stringify(trimmed), { expirationTtl: 86_400 });
+  } catch {
+    // best-effort index update
+  }
+}
+
+async function clearUnpaidMppIntent(env: GatewayEnv, piId: string): Promise<void> {
+  mppMemoryUnpaid.delete(piId);
+  if (!env.HOLOSOL_TELEMETRY_KV) return;
+  await kvDeleteOrTombstone(env, MPP_UNPAID_KV_PREFIX + piId);
+  try {
+    const raw = await env.HOLOSOL_TELEMETRY_KV.get(MPP_UNPAID_INDEX_KV_KEY);
+    if (raw) {
+      const list = JSON.parse(raw) as MppUnpaidEntry[];
+      if (Array.isArray(list)) {
+        const next = list.filter((e) => e && e.piId !== piId);
+        await env.HOLOSOL_TELEMETRY_KV.put(MPP_UNPAID_INDEX_KV_KEY, JSON.stringify(next), { expirationTtl: 86_400 });
+      }
+    }
+  } catch {
+    // best-effort index cleanup
+  }
+}
+
+export async function cancelExpiredUnpaidMppIntents(
+  env: GatewayEnv,
+  nowMs = Date.now()
+): Promise<{ checked: number; canceled: number; skippedSettled: number; failed: number }> {
+  const byId = new Map<string, MppUnpaidEntry>();
+  for (const [id, e] of mppMemoryUnpaid.entries()) byId.set(id, e);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(MPP_UNPAID_INDEX_KV_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw) as MppUnpaidEntry[];
+        if (Array.isArray(arr)) {
+          for (const e of arr) {
+            if (e && typeof e.piId === "string" && !byId.has(e.piId)) byId.set(e.piId, e);
+          }
+        }
+      }
+    } catch {
+      // ignore parse errors
+    }
+  }
+
+  let checked = 0;
+  let canceled = 0;
+  let skippedSettled = 0;
+  let failed = 0;
+  const remaining: MppUnpaidEntry[] = [];
+
+  for (const entry of byId.values()) {
+    if (nowMs - entry.createdAtMs < MPP_UNPAID_CANCEL_AGE_MS) {
+      remaining.push(entry);
+      continue;
+    }
+    checked += 1;
+    const alreadySettled = await loadSettledStripePi(env, entry.piId);
+    if (alreadySettled) {
+      skippedSettled += 1;
+      mppMemoryUnpaid.delete(entry.piId);
+      await kvDeleteOrTombstone(env, MPP_UNPAID_KV_PREFIX + entry.piId);
+      continue;
+    }
+    const piCheck = await stripeApiRequest(
+      env,
+      "GET",
+      `/v1/payment_intents/${encodeURIComponent(entry.piId)}`,
+      undefined,
+      STRIPE_CRYPTO_PREVIEW_VERSION
+    );
+    const status = String(piCheck.data.status ?? "");
+    if (piCheck.ok && (status === "succeeded" || status === "canceled")) {
+      if (status === "succeeded") skippedSettled += 1;
+      mppMemoryUnpaid.delete(entry.piId);
+      await kvDeleteOrTombstone(env, MPP_UNPAID_KV_PREFIX + entry.piId);
+      continue;
+    }
+    const cancelRes = await stripeApiRequest(
+      env,
+      "POST",
+      `/v1/payment_intents/${encodeURIComponent(entry.piId)}/cancel`,
+      { cancellation_reason: "abandoned" },
+      STRIPE_CRYPTO_PREVIEW_VERSION
+    );
+    if (cancelRes.ok || cancelRes.status === 400 || cancelRes.status === 404) {
+      if (cancelRes.ok) canceled += 1;
+      mppMemoryUnpaid.delete(entry.piId);
+      await kvDeleteOrTombstone(env, MPP_UNPAID_KV_PREFIX + entry.piId);
+      if (entry.openKey) await clearOpenMppIntent(env, entry.openKey);
+    } else {
+      failed += 1;
+      remaining.push(entry);
+    }
+  }
+
+  if (env.HOLOSOL_TELEMETRY_KV && byId.size > 0) {
+    await env.HOLOSOL_TELEMETRY_KV
+      .put(MPP_UNPAID_INDEX_KV_KEY, JSON.stringify(remaining.slice(-200)), { expirationTtl: 86_400 })
+      .catch(() => {});
+  }
+  return { checked, canceled, skippedSettled, failed };
+}
 
 export function buildMppChallengeEntry(opts: {
   secret: string;
@@ -569,7 +849,8 @@ function safeStripeErrMsg(data: Record<string, unknown>, fallback: string): stri
 // ============================================================================
 export async function handleStripeCheckoutPost(
   request: Request,
-  env: GatewayEnv
+  env: GatewayEnv,
+  runtime?: EdgeRuntime
 ): Promise<Response> {
   const cors = {
     "content-type": "application/json; charset=utf-8",
@@ -601,6 +882,30 @@ export async function handleStripeCheckoutPost(
       { status: 400, headers: cors }
     );
   }
+
+  // P0 #1255/#1256: Strictly per-IP rate limit (6 / 15 min, ZERO global lockout).
+  // Existing valid Holosol session holders bypass anonymous rate limit cleanly.
+  const hasSession = await hasValidHolosolSession(request, body, env, runtime);
+  if (!hasSession) {
+    const ip = getStripeClientIp(request);
+    const rl = await checkAndConsumeRateLimit(
+      env,
+      STRIPE_CS_RL_IP_PREFIX + sha256HexSync(ip).slice(0, 20),
+      STRIPE_CS_RL_IP_LIMIT,
+      STRIPE_CS_RL_IP_WINDOW_SECS
+    );
+    if (!rl.allowed) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: "Too many checkout sessions created from this IP; please retry shortly.",
+          retryAfterSecs: rl.retryAfterSecs,
+        }),
+        { status: 429, headers: { ...cors, "retry-after": String(rl.retryAfterSecs) } }
+      );
+    }
+  }
+
   const pack = resolved.pack;
   const topUpToken =
     typeof body.topUpToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(body.topUpToken.trim())
@@ -611,10 +916,12 @@ export async function handleStripeCheckoutPost(
       ? body.email.trim().slice(0, 120)
       : "";
 
+  const expiresAtUnix = Math.floor(Date.now() / 1000) + STRIPE_CHECKOUT_EXPIRES_SECS;
   const form: Record<string, string> = {
     mode: "payment",
     "line_items[0][price]": pack.stripePriceId,
     "line_items[0][quantity]": "1",
+    expires_at: String(expiresAtUnix),
     success_url: "https://holosol.xyz/pricing?session_id={CHECKOUT_SESSION_ID}",
     cancel_url: "https://holosol.xyz/pricing?canceled=1",
     "metadata[pack_id]": pack.id,
@@ -1061,6 +1368,13 @@ export async function handleMppPackRequest(
         ...minted,
       };
       await saveSettledStripePi(env, rec.paymentIntentId, { receiptHeader, body: outBody });
+      // P0 #1255: Delete open-intent reuse key and unpaid tracking immediately on settlement
+      // so a paying caller making 2 consecutive $0.01 payments immediately gets a fresh PI on payment #2!
+      const curIp = getStripeClientIp(request);
+      const curOpenKey = MPP_OPEN_KV_PREFIX + sha256HexSync(`${curIp}|${rec.packId}`).slice(0, 24);
+      if (rec.openKey) await clearOpenMppIntent(env, rec.openKey);
+      if (curOpenKey !== rec.openKey) await clearOpenMppIntent(env, curOpenKey);
+      await clearUnpaidMppIntent(env, rec.paymentIntentId);
       return new Response(JSON.stringify(outBody), {
         status: 200,
         headers: { ...baseHeaders, "payment-receipt": receiptHeader },
@@ -1092,6 +1406,63 @@ export async function handleMppPackRequest(
     );
   }
   const pack = resolved.pack;
+  const nowMs = Date.now();
+  const clientIp = getStripeClientIp(request);
+  const openKey = MPP_OPEN_KV_PREFIX + sha256HexSync(`${clientIp}|${pack.id}`).slice(0, 24);
+
+  // P0 #1255: Reuse open unexpired intent per (ip, pack) with 0 new Stripe API calls!
+  const openCached = await loadOpenMppIntent(env, openKey);
+  if (openCached && openCached.expiresAtMs > nowMs + 30_000) {
+    return new Response(openCached.bodyText, {
+      status: 402,
+      headers: {
+        ...baseHeaders,
+        "www-authenticate": openCached.wwwAuth,
+        [HEADER_PAYMENT_REQUIRED]: openCached.encodedPr,
+        "x-mpp-intent-reused": "1",
+      },
+    });
+  }
+
+  // P0 #1255/#1256: Per-IP (3 / 15m) + anonymous global (30 / 5m) rate limits on fresh PI creation.
+  // Callers presenting a valid existing Holosol session key bypass anonymous rate limits cleanly.
+  const hasSession = await hasValidHolosolSession(request, body, env, runtime);
+  if (!hasSession) {
+    const ipRl = await checkAndConsumeRateLimit(
+      env,
+      MPP_RL_IP_PREFIX + sha256HexSync(clientIp).slice(0, 20),
+      MPP_RL_IP_LIMIT,
+      MPP_RL_IP_WINDOW_SECS,
+      nowMs
+    );
+    if (!ipRl.allowed) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: "Too many MPP deposit intents requested from this IP; reuse your open challenge or retry later.",
+          retryAfterSecs: ipRl.retryAfterSecs,
+        }),
+        { status: 429, headers: { ...baseHeaders, "retry-after": String(ipRl.retryAfterSecs) } }
+      );
+    }
+    const globalRl = await checkAndConsumeRateLimit(
+      env,
+      MPP_RL_GLOBAL_KEY,
+      MPP_RL_GLOBAL_LIMIT,
+      MPP_RL_GLOBAL_WINDOW_SECS,
+      nowMs
+    );
+    if (!globalRl.allowed) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error: "Anonymous MPP deposit creation temporarily rate-limited; use /api/stripe/checkout or an existing /s/<token> session.",
+          retryAfterSecs: globalRl.retryAfterSecs,
+        }),
+        { status: 429, headers: { ...baseHeaders, "retry-after": String(globalRl.retryAfterSecs) } }
+      );
+    }
+  }
 
   // Unpaid GET/POST /api/mpp/pack -> Create & confirm fresh Stripe PaymentIntent (mode: "deposit") FIRST!
   const depositPiRes = await stripeApiRequest(
@@ -1118,11 +1489,14 @@ export async function handleMppPackRequest(
   const issuedDeposits: Array<{ method: string; network: string; address: string; amountAtomic: string; expires: string; challengeId: string }> = [];
   let stripeDepositError: string | null = null;
   let paymentIntentId: string | null = null;
+  let minDepositExpMs = nowMs + 10 * 60_000;
 
   if (depositPiRes.ok && typeof depositPiRes.data.id === "string") {
     paymentIntentId = depositPiRes.data.id;
     const deposits = extractFreshStripeDeposits(depositPiRes.data, pack);
     for (const dep of deposits) {
+      const depExpMs = Date.parse(dep.expiresIso);
+      if (Number.isFinite(depExpMs) && depExpMs < minDepositExpMs) minDepositExpMs = depExpMs;
       const built = buildMppChallengeEntry({
         secret,
         realm: "holosol.xyz",
@@ -1153,6 +1527,7 @@ export async function handleMppPackRequest(
         method: dep.method,
         depositAddress: dep.address,
         expiresAt: dep.expiresIso,
+        openKey,
       });
       challengeParts.push(built.header);
       issuedDeposits.push({
@@ -1164,7 +1539,9 @@ export async function handleMppPackRequest(
         challengeId: built.id,
       });
     }
-    if (deposits.length === 0) {
+    if (deposits.length > 0) {
+      await recordUnpaidMppIntent(env, { piId: paymentIntentId, createdAtMs: nowMs, openKey });
+    } else {
       const naKeys =
         depositPiRes.data.next_action && typeof depositPiRes.data.next_action === "object"
           ? Object.keys(depositPiRes.data.next_action as Record<string, unknown>).join(",")
@@ -1255,38 +1632,49 @@ export async function handleMppPackRequest(
     extensions: { bazaar: pr.extensions.bazaar },
   });
 
-  return new Response(
-    JSON.stringify(
-      {
-        ok: false,
-        protocol: "mpp+x402",
-        error: `Payment Required: ${pack.label} ($${pack.usd} = ${pack.credits.toLocaleString()} credits, 365d TTL)`,
-        selectedPack: pack,
-        paymentIntentId,
-        deposits: issuedDeposits,
-        ...(stripeDepositError ? { stripeDepositError } : {}),
-        mpp: {
-          spec: "draft-ryan-httpauth-payment-01",
-          mode: "fresh-payment-intent-deposit",
-          businessProfile: profileId,
-        },
-        stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
-        acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",
-        x402Version: 2,
-        accepts: compactAccepts,
-      },
-      null,
-      2
-    ),
+  const bodyText = JSON.stringify(
     {
-      status: 402,
-      headers: {
-        ...baseHeaders,
-        "www-authenticate": wwwAuth,
-        [HEADER_PAYMENT_REQUIRED]: encodedPr,
+      ok: false,
+      protocol: "mpp+x402",
+      error: `Payment Required: ${pack.label} ($${pack.usd} = ${pack.credits.toLocaleString()} credits, 365d TTL)`,
+      selectedPack: pack,
+      paymentIntentId,
+      deposits: issuedDeposits,
+      ...(stripeDepositError ? { stripeDepositError } : {}),
+      mpp: {
+        spec: "draft-ryan-httpauth-payment-01",
+        mode: "fresh-payment-intent-deposit",
+        businessProfile: profileId,
       },
-    }
+      stripeCheckoutEndpoint: "https://holosol.xyz/api/stripe/checkout",
+      acpEndpoint: "https://holosol.xyz/acp/checkout_sessions",
+      x402Version: 2,
+      accepts: compactAccepts,
+    },
+    null,
+    2
   );
+
+  // Cache open deposit intent per (ip, pack) for up to 15 min so repeat anonymous probes reuse it
+  if (paymentIntentId && issuedDeposits.length > 0) {
+    await saveOpenMppIntent(env, openKey, {
+      paymentIntentId,
+      wwwAuth,
+      encodedPr,
+      bodyText,
+      expiresAtMs: Math.min(minDepositExpMs, nowMs + MPP_OPEN_TTL_SECS * 1000),
+      createdAtMs: nowMs,
+    });
+  }
+
+  return new Response(bodyText, {
+    status: 402,
+    headers: {
+      ...baseHeaders,
+      "www-authenticate": wwwAuth,
+      [HEADER_PAYMENT_REQUIRED]: encodedPr,
+    },
+  });
 }
 
 // ============================================================================

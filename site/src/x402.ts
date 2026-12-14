@@ -224,6 +224,7 @@ const BASE58_MAP = (() => {
 export interface TelemetryKvLike {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number; metadata?: unknown }): Promise<void>;
+  delete?(key: string): Promise<void>;
   list?(options?: { prefix?: string; limit?: number }): Promise<{ keys: Array<{ name: string; metadata?: unknown }> }>;
 }
 

@@ -59,8 +59,10 @@ import {
   createFacilitatorPool,
   pickHealthyFacilitators,
   usdcMicroToChainAmount,
+  validatePaymentPayloadLocally,
   verifyWithFacilitatorPool,
 } from "./facilitators";
+import { cancelExpiredUnpaidMppIntents, resetMppFloodStateForTest } from "./stripe-commerce";
 import worker from "./index";
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -655,7 +657,10 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
       const payPayload = {
         x402Version: 2,
         accepted: baseAccept,
-        payload: { authorization: { from: "0xBasePayer" }, signature: "0xsig" },
+        payload: {
+          authorization: { from: "0x1111111111111111111111111111111111111111" },
+          signature: "0x" + "ab".repeat(65),
+        },
       };
 
       const resp = await handleRpcPost(
@@ -981,6 +986,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     }) as typeof fetch;
 
     try {
+      const mockSolTxB64 = Buffer.alloc(128, 7).toString("base64");
       const payaiPayload = {
         x402Version: 2,
         accepted: {
@@ -991,7 +997,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
           payTo: TEST_ENV.TREASURY_SOL,
           extra: { feePayer: payaiNode.solanaFeePayer, facilitator: payaiNode.url },
         },
-        payload: { transaction: "base64MockSolTx" },
+        payload: { transaction: mockSolTxB64 },
       };
       const hdrPayai = Buffer.from(JSON.stringify(payaiPayload)).toString("base64");
       const r1 = await handleRpcPost(
@@ -1019,7 +1025,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
           payTo: TEST_ENV.TREASURY_SOL,
           extra: { feePayer: dexterNode.solanaFeePayer, facilitator: dexterNode.url },
         },
-        payload: { transaction: "base64MockSolTx" },
+        payload: { transaction: mockSolTxB64 },
       };
       const rLow = await handleRpcPost(
         new Request("https://holosol.xyz/rpc", {
@@ -4515,11 +4521,15 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
   });
 
   test("#1199 + #1204 Stripe Checkout, MPP dual-rail, UCP, ACP, OpenRPC, MCP 2026-07-28 + Apps, A2A v1.0, X Layer USDt0 & Web Readiness", async () => {
+    resetMppFloodStateForTest();
     const kvStore = new Map<string, string>();
     const kvMock = {
       get: async (k: string) => kvStore.get(k) ?? null,
       put: async (k: string, v: string) => {
         kvStore.set(k, v);
+      },
+      delete: async (k: string) => {
+        kvStore.delete(k);
       },
     };
     const stripeEnv: GatewayEnv = {
@@ -4999,6 +5009,317 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(htmlTxt).toContain("registerTool");
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  test("#1255 + #1256 Stripe flood guards (open-intent reuse, delete-on-settle, 429 limits, session bypass, cron cancel) & local PAYMENT-SIGNATURE pre-flight (0 PayAI calls)", async () => {
+    resetMppFloodStateForTest();
+    const kvStore = new Map<string, string>();
+    const kvMock = {
+      get: async (k: string) => kvStore.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        kvStore.set(k, v);
+      },
+      delete: async (k: string) => {
+        kvStore.delete(k);
+      },
+    };
+    const envHard: GatewayEnv = {
+      ...TEST_ENV,
+      HOLOSOL_TELEMETRY_KV: kvMock,
+      STRIPE_SECRET_KEY: "rk_test_mock_flood_guard_123456",
+      MPP_SECRET_KEY: "mpp_test_secret_hmac_key_flood_123",
+      STRIPE_PROFILE_ID: "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm",
+    };
+
+    const origFetch = globalThis.fetch;
+    const createdPis: string[] = [];
+    const canceledPis: string[] = [];
+    const createdCheckoutBodies: string[] = [];
+    let outboundVerifyCalls = 0;
+    const settledSet = new Set<string>();
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/verify")) {
+        outboundVerifyCalls += 1;
+        return Response.json({ isValid: false, invalidReason: "should_not_have_been_called" }, { status: 200 });
+      }
+      if (url === "https://api.stripe.com/v1/checkout/sessions" && init?.method === "POST") {
+        createdCheckoutBodies.push(String(init.body ?? ""));
+        return Response.json({
+          id: `cs_test_rl_${createdCheckoutBodies.length}`,
+          url: `https://checkout.stripe.com/c/pay/cs_test_rl_${createdCheckoutBodies.length}`,
+        });
+      }
+      if (url === "https://api.stripe.com/v1/payment_intents" && init?.method === "POST") {
+        const piId = `pi_flood_${createdPis.length + 1}`;
+        createdPis.push(piId);
+        return Response.json({
+          id: piId,
+          status: "requires_action",
+          amount: 1,
+          currency: "usd",
+          next_action: {
+            type: "crypto_display_details",
+            crypto_display_details: {
+              expires_at: Math.floor(Date.now() / 1000) + 900,
+              deposit_addresses: {
+                solana: { address: `FreshSolAddr${createdPis.length}111111111111111111111111111` },
+              },
+            },
+          },
+        });
+      }
+      const getMatch = url.match(/^https:\/\/api\.stripe\.com\/v1\/payment_intents\/(pi_flood_\d+)$/);
+      if (getMatch && (!init?.method || init.method === "GET")) {
+        const piId = getMatch[1];
+        const isPaid = settledSet.has(piId);
+        return Response.json({
+          id: piId,
+          status: isPaid ? "succeeded" : "requires_action",
+          amount: 1,
+          amount_received: isPaid ? 1 : 0,
+          currency: "usd",
+        });
+      }
+      const cancelMatch = url.match(/^https:\/\/api\.stripe\.com\/v1\/payment_intents\/(pi_flood_\d+)\/cancel$/);
+      if (cancelMatch && init?.method === "POST") {
+        canceledPis.push(cancelMatch[1]);
+        return Response.json({ id: cancelMatch[1], status: "canceled" });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    try {
+      // 1. Open-intent reuse per (ip, pack): 2nd unpaid call reuses pi_flood_1 with 0 new Stripe PI calls!
+      const rOpen1 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.10" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rOpen1.status).toBe(402);
+      const jOpen1 = (await rOpen1.json()) as { paymentIntentId: string };
+      expect(jOpen1.paymentIntentId).toBe("pi_flood_1");
+      expect(createdPis.length).toBe(1);
+
+      const rOpen2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.10" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rOpen2.status).toBe(402);
+      expect(rOpen2.headers.get("x-mpp-intent-reused")).toBe("1");
+      const jOpen2 = (await rOpen2.json()) as { paymentIntentId: string };
+      expect(jOpen2.paymentIntentId).toBe("pi_flood_1");
+      expect(createdPis.length).toBe(1);
+
+      // 2. Delete-on-settle: paying pi_flood_1 clears mpp_open so payment #2 gets a fresh pi_flood_2 immediately!
+      const www1 = rOpen1.headers.get("www-authenticate") ?? "";
+      const m1 = www1.match(/Payment id="([^"]+)", realm="([^"]+)", method="solana", intent="([^"]+)", expires="([^"]+)", description="[^"]*", request="([^"]+)"/);
+      expect(m1).toBeTruthy();
+      const cred1 = btoa(
+        JSON.stringify({
+          challenge: { id: m1![1], realm: m1![2], method: "solana", intent: m1![3], expires: m1![4], request: m1![5] },
+          payload: { txSig: "sig_paid_1" },
+        })
+      ).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      settledSet.add("pi_flood_1");
+      const rSettle1 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.10",
+            authorization: `Payment ${cred1}`,
+          },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rSettle1.status).toBe(200);
+      const jSettle1 = (await rSettle1.json()) as { ok: boolean; sessionToken: string; creditsGranted: number };
+      expect(jSettle1.ok).toBe(true);
+      expect(jSettle1.creditsGranted).toBe(200);
+      const liveSessionTok = jSettle1.sessionToken;
+
+      const rFresh2 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.10" },
+          body: JSON.stringify({ pack: "micro" }),
+        }),
+        envHard
+      );
+      expect(rFresh2.status).toBe(402);
+      expect(rFresh2.headers.get("x-mpp-intent-reused")).toBeNull();
+      expect(((await rFresh2.json()) as { paymentIntentId: string }).paymentIntentId).toBe("pi_flood_2");
+      expect(createdPis.length).toBe(2);
+
+      // 3. Per-IP MPP rate limit (3 / 15m): 3 packs from same IP succeed, 4th distinct pack returns 429 + Retry-After!
+      for (const pk of ["try", "starter", "pro"]) {
+        const r = await worker.fetch(
+          new Request("https://holosol.xyz/api/mpp/pack", {
+            method: "POST",
+            headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.99" },
+            body: JSON.stringify({ pack: pk }),
+          }),
+          envHard
+        );
+        expect(r.status).toBe(402);
+      }
+      const rMpp429 = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.99" },
+          body: JSON.stringify({ pack: "scale" }),
+        }),
+        envHard
+      );
+      expect(rMpp429.status).toBe(429);
+      expect(Number(rMpp429.headers.get("retry-after"))).toBeGreaterThan(0);
+
+      // 4. Valid existing Holosol session key cleanly bypasses anonymous MPP rate limit (#1256)!
+      const rMppBypass = await worker.fetch(
+        new Request("https://holosol.xyz/api/mpp/pack", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.99",
+            "x-holosol-session": liveSessionTok,
+          },
+          body: JSON.stringify({ pack: "scale" }),
+        }),
+        envHard
+      );
+      expect(rMppBypass.status).toBe(402);
+
+      // 5. Stripe Checkout per-IP rate limit (6 / 15m, expires_at = now + 1800, ZERO global lockout, session bypass)
+      for (let i = 0; i < 6; i++) {
+        const r = await worker.fetch(
+          new Request("https://holosol.xyz/api/stripe/checkout", {
+            method: "POST",
+            headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.5" },
+            body: JSON.stringify({ packId: "try" }),
+          }),
+          envHard
+        );
+        expect(r.status).toBe(200);
+      }
+      expect(createdCheckoutBodies[0]).toContain("expires_at=");
+      const expMatch = createdCheckoutBodies[0].match(/expires_at=(\d+)/);
+      const expUnix = Number(expMatch?.[1] ?? 0);
+      const nowUnix = Math.floor(Date.now() / 1000);
+      expect(expUnix - nowUnix).toBeGreaterThanOrEqual(1780);
+      expect(expUnix - nowUnix).toBeLessThanOrEqual(1820);
+
+      const rCs429 = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/checkout", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.5" },
+          body: JSON.stringify({ packId: "try" }),
+        }),
+        envHard
+      );
+      expect(rCs429.status).toBe(429);
+      expect(Number(rCs429.headers.get("retry-after"))).toBeGreaterThan(0);
+
+      const rCsOtherIp = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/checkout", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.6" },
+          body: JSON.stringify({ packId: "try" }),
+        }),
+        envHard
+      );
+      expect(rCsOtherIp.status).toBe(200);
+
+      const rCsBypass = await worker.fetch(
+        new Request("https://holosol.xyz/api/stripe/checkout", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "203.0.113.5",
+            "x-holosol-session": liveSessionTok,
+          },
+          body: JSON.stringify({ packId: "try" }),
+        }),
+        envHard
+      );
+      expect(rCsBypass.status).toBe(200);
+
+      // 6. Cron cancelExpiredUnpaidMppIntents cancels expired (>30m) unpaid PIs and skips settled pi_flood_1!
+      const cronRes = await cancelExpiredUnpaidMppIntents(envHard, Date.now() + 31 * 60_000);
+      expect(cronRes.canceled).toBeGreaterThanOrEqual(4);
+      expect(canceledPis).not.toContain("pi_flood_1");
+      expect(canceledPis).toContain("pi_flood_2");
+
+      // 7. Local PAYMENT-SIGNATURE pre-flight rejects ALL malformed/mismatched payloads with 0 outbound PayAI /verify calls!
+      const baseReq = {
+        scheme: "exact",
+        network: "eip155:8453",
+        amount: "100",
+        asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        payTo: TEST_ENV.TREASURY_EVM!,
+      };
+      const solReq = {
+        scheme: "exact",
+        network: SOLANA_MAINNET_CAIP2,
+        amount: "100",
+        asset: USDC_MAINNET_MINT,
+        payTo: TEST_ENV.TREASURY_SOL,
+      };
+      expect(validatePaymentPayloadLocally({ x402Version: 2, accepted: baseReq, payload: {} }, baseReq).ok).toBe(false);
+      expect(
+        validatePaymentPayloadLocally(
+          { x402Version: 2, accepted: { ...baseReq, payTo: "0x000000000000000000000000000000000000dEaD" }, payload: { authorization: { from: "0x1111111111111111111111111111111111111111" }, signature: "0x" + "ab".repeat(65) } },
+          baseReq
+        ).ok
+      ).toBe(false);
+      expect(
+        validatePaymentPayloadLocally(
+          { x402Version: 2, accepted: baseReq, payload: { authorization: { from: "0x1111111111111111111111111111111111111111" }, signature: "not-hex-sig" } },
+          baseReq
+        ).ok
+      ).toBe(false);
+      expect(
+        validatePaymentPayloadLocally(
+          { x402Version: 2, accepted: solReq, payload: { transaction: "!!!not-base64-or-base58!!!" } },
+          solReq
+        ).ok
+      ).toBe(false);
+
+      outboundVerifyCalls = 0;
+      const forgedHeaders = [
+        "!!!not-base64!!!",
+        btoa("{broken json"),
+        btoa(JSON.stringify({ x402Version: 2, accepted: baseReq, payload: {} })),
+        btoa(JSON.stringify({ x402Version: 2, accepted: { ...baseReq, payTo: "0x000000000000000000000000000000000000dEaD" }, payload: { authorization: { from: "0x1111111111111111111111111111111111111111" }, signature: "0x" + "ab".repeat(65) } })),
+        btoa(JSON.stringify({ x402Version: 2, accepted: baseReq, payload: { authorization: { from: "0x1111111111111111111111111111111111111111" }, signature: "0xshort" } })),
+        btoa(JSON.stringify({ x402Version: 2, accepted: solReq, payload: { transaction: "too_short" } })),
+      ];
+      for (const badSig of forgedHeaders) {
+        const rBad = await worker.fetch(
+          new Request("https://holosol.xyz/rpc", {
+            method: "POST",
+            headers: { "content-type": "application/json", [HEADER_PAYMENT_SIGNATURE]: badSig },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+          }),
+          envHard
+        );
+        expect(rBad.status).toBe(402);
+        expect(rBad.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
+      }
+      expect(outboundVerifyCalls).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetMppFloodStateForTest();
     }
   });
 });
