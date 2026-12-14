@@ -8,7 +8,7 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "holosol-proxy": "./bin/holosol-proxy.mjs"
+    "holosol-proxy": "bin/holosol-proxy.mjs"
   },
   "exports": {
     ".": "./lib/server.mjs",
