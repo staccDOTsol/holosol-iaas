@@ -2646,7 +2646,7 @@ const txGrantRef = (chain: string, txId: string) => sha256HexSync(`grant:tx:${ch
  */
 async function txReplayState(
   env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string, token = "", proven = false
-): Promise<{ claimed: boolean; kvError?: boolean; done?: Extract<PaymentGrantResult, { state: "done" }> }> {
+): Promise<{ claimed: boolean; /** Another request is crediting it now. */ busy?: boolean; kvError?: boolean; done?: Extract<PaymentGrantResult, { state: "done" }> }> {
   let grant: PaymentGrantResult | null;
   try {
     grant = await paymentGrant(env, txGrantRef(chain, txId), { token, lease: "peek", proven, strict: true, peek: true });
@@ -2659,7 +2659,8 @@ async function txReplayState(
   // Only the caller who named this key may be told it.
   if (grant?.state === "done") return proven && grant.token === token ? { claimed: true, done: grant } : { claimed: true };
   if (grant?.state === "denied") return { claimed: true };
-  return isTxAlreadyClaimed(env, runtime, chain, txId);
+  const locked = await isTxAlreadyClaimed(env, runtime, chain, txId);
+  return grant?.state === "busy" ? { ...locked, busy: true } : locked;
 }
 
 type TxCredit =
@@ -5158,21 +5159,44 @@ function safeScalarStr(v: unknown): string {
   return "";
 }
 
-/** With `retry`, the payer has paid or may have. They must repeat this payment, not make another. */
-interface PaymentRefusal { ok: false; error: string; retry?: { code: string; afterSecs: number; pendingToken?: string } }
+/**
+ * With `retry`, the payer has paid or may have, so they must not be asked for
+ * another payment. Without `afterSecs`, repeating this one will not help either.
+ */
+interface PaymentRefusal { ok: false; error: string; retry?: { code: string; afterSecs?: number; pendingToken?: string } }
 
 /** A 402 would show a new price and invite a second payment. */
 function retryPaymentResponse(error: string, retry: NonNullable<PaymentRefusal["retry"]>, id: unknown = null): Response {
   const pending = retry.pendingToken ? { pendingToken: retry.pendingToken } : {};
   return Response.json(
     { jsonrpc: "2.0", id, error: { code: -32003, message: error, data: { code: retry.code, ...pending } }, code: retry.code, ...pending },
-    { status: 503, headers: { "access-control-allow-origin": "*", "access-control-expose-headers": "Retry-After", "cache-control": "no-store", "retry-after": String(retry.afterSecs) } }
+    {
+      status: retry.afterSecs ? 503 : 409,
+      headers: {
+        "access-control-allow-origin": "*", "access-control-expose-headers": "Retry-After", "cache-control": "no-store",
+        ...(retry.afterSecs ? { "retry-after": String(retry.afterSecs) } : {}),
+      },
+    }
   );
 }
 
 const RECORDS_DOWN: PaymentRefusal = {
   ok: false, error: "Payment records are unavailable. Send this same payment again. Do not pay again.",
   retry: { code: "CLAIM_STORE_UNAVAILABLE", afterSecs: 5 },
+};
+
+const ALREADY_SETTLED: PaymentRefusal = {
+  ok: false,
+  error: "This payment was already settled. Its credits are on the key from your earlier reply: sessionToken, or the newest pendingToken. Use that key. Pay again only for something new.",
+  retry: { code: "ALREADY_SETTLED" },
+};
+const CREDITING: PaymentRefusal = {
+  ok: false, error: "This payment is being credited. Send it again shortly. Do not pay again.",
+  retry: { code: "REPLAY_IN_FLIGHT", afterSecs: 5 },
+};
+const UNCONFIRMED: PaymentRefusal = {
+  ok: false, error: "We could not confirm this payment yet. Send this same payment again. Do not pay again unless your wallet shows that it failed.",
+  retry: { code: "PAYMENT_UNCONFIRMED", afterSecs: 5 },
 };
 
 async function mintNativeSession(
@@ -5193,10 +5217,8 @@ async function mintNativeSession(
     token, proven: false, create, credits, usd, lock, receipt: { chain, txId: canonical, payer },
   });
   if (paid.ok) return { ok: true, token: paid.session.token };
-  if (paid.reason === "busy") {
-    return { ok: false, error: "This payment is being credited. Send it again shortly. Do not pay again.", retry: { code: "REPLAY_IN_FLIGHT", afterSecs: 5 } };
-  }
-  if (paid.reason !== "unavailable") return { ok: false, error: "transaction already settled" };
+  if (paid.reason === "busy") return CREDITING;
+  if (paid.reason !== "unavailable") return ALREADY_SETTLED;
   return paid.pendingToken
     ? { ok: false, retry: { ...RECORDS_DOWN.retry!, pendingToken: paid.pendingToken },
         error: "Payment records are unavailable. Save pendingToken, then send this same payment again. Do not pay again. If it is refused as already settled, pendingToken holds your credits." }
@@ -5239,7 +5261,7 @@ async function verifyAndSettlePayment(
       return RECORDS_DOWN;
     }
     if (replayChk.claimed) {
-      return { ok: false, error: "Elysium txHash already settled" };
+      return replayChk.busy ? CREDITING : ALREADY_SETTLED;
     }
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 6000);
@@ -5263,16 +5285,17 @@ async function verifyAndSettlePayment(
         }),
       });
       if (!receiptResp.ok) {
-        return { ok: false, error: "failed to verify Elysium receipt" };
+        return UNCONFIRMED;
       }
       receiptJson = (await receiptResp.json()) as typeof receiptJson;
     } catch {
-      return { ok: false, error: "upstream Elysium verification request failed" };
+      return UNCONFIRMED;
     } finally {
       clearTimeout(timer);
     }
     const r = receiptJson.result;
-    if (!r || r.status !== "0x1" || !Array.isArray(r.logs)) {
+    if (!r) return UNCONFIRMED;
+    if (r.status !== "0x1" || !Array.isArray(r.logs)) {
       return { ok: false, error: "Elysium transaction not confirmed" };
     }
     const targetCa = env.NOFLOWERS_CA.toLowerCase();
@@ -5326,7 +5349,7 @@ async function verifyAndSettlePayment(
       return RECORDS_DOWN;
     }
     if (replayChk.claimed) {
-      return { ok: false, error: "Solana tx signature already settled" };
+      return replayChk.busy ? CREDITING : ALREADY_SETTLED;
     }
     const solCandidates = selectSolanaReadCandidates(
       env,
@@ -5345,7 +5368,7 @@ async function verifyAndSettlePayment(
       }
     }
     if (solCandidates.length === 0) {
-      return { ok: false, error: "upstream Solana RPC unavailable for exact verification" };
+      return UNCONFIRMED;
     }
     if (payTo && payTo !== env.TREASURY_SOL) {
       return { ok: false, error: "payTo mismatch" };
@@ -5387,11 +5410,9 @@ async function verifyAndSettlePayment(
         clearTimeout(timer);
       }
     }
-    if (!txData) {
-      return { ok: false, error: "upstream Solana verification request failed" };
-    }
-    const meta = txData.result?.meta;
-    if (!meta || meta.err !== null) {
+    const meta = txData?.result?.meta;
+    if (!txData || !meta) return UNCONFIRMED;
+    if (meta.err !== null) {
       return { ok: false, error: "Solana transaction not confirmed or failed" };
     }
     const keys = (txData.result?.transaction?.message?.accountKeys ?? []).map((k) =>
@@ -8665,6 +8686,10 @@ export async function handleSnapshotEdgeRequest(
     );
     return method === "HEAD" ? new Response(null, { status: f402.status, headers: f402.headers }) : f402;
   };
+  // A HEAD reply has no body, so it could deliver neither the snapshot nor a key.
+  if (method === "HEAD") {
+    return new Response(null, { status: 405, headers: { allow: "GET", "access-control-allow-origin": "*", "cache-control": "no-store", "x-holosol-credits-charged": "0" } });
+  }
 
   let payPayload: PaymentPayloadInput | null = null;
   try {

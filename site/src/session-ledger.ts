@@ -65,8 +65,9 @@ const COPY_WAIT_MS = 1_500;
 // KV can serve an old value for a minute. An older release may have written just
 // before this object started, so no copy may overwrite KV until that is visible.
 const START_HOLD_MS = 90_000;
-// Longer than KV can show an old copy, and never fewer than the newest few.
-const SENT_KEPT_MS = 120_000;
+// Longer than the start hold plus the time KV can show an old copy, and never
+// fewer than the newest few. Age counts from the change, not from the copy.
+const SENT_KEPT_MS = 240_000;
 const SENT_KEPT = 12;
 // An older release keeps grantRefs, so this says which copy it started from.
 const COPY_MARK = "copy:";

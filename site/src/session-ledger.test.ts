@@ -558,7 +558,7 @@ test("a paid call that fails always says which key holds the credits", async () 
     t.objects.fault.match = undefined;
     const held = await loadSessionByToken(t.env, createEdgeRuntime(), String(receipt.sessionToken));
     expect(held!.credits).toBe(20_000);
-    expect((await paidCall(t.env)).status).toBe(402);
+    expect((await paidCall(t.env)).status).toBe(409);
   }
 }, 20_000);
 
@@ -1003,4 +1003,38 @@ test("a busy key keeps a sale that the older release made from a copy up to a mi
   for (let i = 0; i < 200; i++) { now += 2_500; await spend(t.env, 1); await t.objects.alarms(); }
   expect(JSON.stringify([...t.objects.objects.get("session:" + KEY)!.data]).length).toBeLessThan(10_000);
   expect((await load(t.env))!.credits).toBe(20_776);
+});
+
+test("an already settled payment is not offered a new price", async () => {
+  for (const send of [paidCall, paidSnapshot]) {
+    const t = setup(); t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "after" : undefined;
+    const { pendingToken } = (await (await send(t.env)).json()) as { pendingToken: string };
+    t.objects.fault.match = undefined; later(16_000);
+    const r = await send(t.env), body = await r.text();
+    expect([r.status, r.headers.get("payment-required"), JSON.parse(body).code]).toEqual([409, null, "ALREADY_SETTLED"]);
+    expect(body).not.toContain("accepts"); expect(body).not.toContain(pendingToken);
+    expect(t.keys()).toHaveLength(1);
+    Date.now = realNow;
+  }
+}, 30_000);
+
+test("a payment the chain cannot confirm yet is asked for again, and a failed one is not", async () => {
+  const t = setup(), good = chain;
+  for (const result of [null, { blockTime: 1 }]) {
+    chain = () => Response.json({ jsonrpc: "2.0", id: 1, result });
+    const r = await paidCall(t.env);
+    expect([r.status, ((await r.json()) as { code?: string }).code]).toEqual([503, "PAYMENT_UNCONFIRMED"]);
+  }
+  chain = () => Response.json({ jsonrpc: "2.0", id: 1, result: { blockTime: 1, meta: { err: { failed: 1 } }, transaction: { message: { accountKeys: [] } } } });
+  expect((await paidCall(t.env)).status).toBe(402);
+  expect(t.keys()).toHaveLength(0);
+  chain = good; expect((await paidCall(t.env)).status).toBe(200);
+});
+
+test("a HEAD request never spends a payment", async () => {
+  const t = setup();
+  const r = await handleSnapshotEdgeRequest(new Request("https://holosol.xyz/snapshot.tar.bz2", { method: "HEAD", headers: { "payment-signature": direct } }),
+    t.env, createEdgeRuntime(), 1, { upstreamPath: "/snapshot.tar.bz2" });
+  expect([r.status, r.headers.get("allow")]).toEqual([405, "GET"]); expect(t.keys()).toHaveLength(0);
+  expect((await paidSnapshot(t.env)).status).toBe(200);
 });

@@ -14,7 +14,7 @@ import {
 } from "./x402";
 import { cardCharge } from "./card-charge";
 import { PREPAID_KEY_TTL_DAYS } from "./pricing";
-import { recordTrialConversionIfApplicable } from "./trial-keys";
+import { normalizeTrialClientIp, recordTrialConversionIfApplicable } from "./trial-keys";
 import { paymentGrant, recordRailFunnelDelta } from "./funnel-do";
 import { ledgerPay } from "./session-ledger";
 
@@ -1310,10 +1310,18 @@ type CardResult =
  * Following up a purchase that already started is never limited.
  */
 async function mayStartCard(request: Request, env: GatewayEnv, purchaseId: string): Promise<{ allowed: boolean; retryAfterSecs: number }> {
-  const known = await cardCharge(env, purchaseId, { op: "peek" }).catch(() => null);
+  let known;
+  try {
+    known = await cardCharge(env, purchaseId, { op: "peek" });
+  } catch {
+    // It may have started, so do not say that nothing was charged. The next step
+    // needs the same record, and refuses without charging.
+    return { allowed: true, retryAfterSecs: 0 };
+  }
   if (known && known.state !== "none") return { allowed: true, retryAfterSecs: 0 };
+  // One IPv6 customer has many addresses, so count the whole network.
   return checkAndConsumeRateLimit(
-    env, CARD_RL_IP_PREFIX + sha256HexSync(getStripeClientIp(request)).slice(0, 20), CARD_RL_IP_LIMIT, CARD_RL_IP_WINDOW_SECS
+    env, CARD_RL_IP_PREFIX + sha256HexSync(normalizeTrialClientIp(getStripeClientIp(request))).slice(0, 20), CARD_RL_IP_LIMIT, CARD_RL_IP_WINDOW_SECS
   );
 }
 
@@ -1352,6 +1360,8 @@ async function chargeCard(
         "automatic_payment_methods[enabled]": "true",
         "automatic_payment_methods[allow_redirects]": "never",
         "payment_method_data[type]": "card",
+        // Lets support find a charge whose reply was lost.
+        "metadata[holosol_purchase]": purchaseId,
         ...form,
       }, undefined, `holosol:${purchaseId}:${by}`)
   ).catch(() => null);
