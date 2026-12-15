@@ -12,10 +12,12 @@ import http from "node:http";
 import {
   HOLOSOL_DEFAULT_UPSTREAM,
   HOLOSOL_EVM_CHAINS,
+  HOLOSOL_SOLANA_RPC_URL,
   HolosolX402Client,
   redactSecrets,
   resolveEvmChain,
 } from "./x402.mjs";
+import { parseTrustedOrigins } from "./policy.mjs";
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
 
@@ -37,36 +39,90 @@ function readRequestBody(req) {
   });
 }
 
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function hostnameOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
+}
+
+const EXTENSION_ORIGIN = /^(chrome|moz|safari-web)-extension:\/\/[a-z0-9-]+$/i;
+
+/** Sites (http or https) and exact browser extension IDs. No wildcards. */
+export function parseCallerOrigins(list = []) {
+  return list.map((entry) => {
+    const value = String(entry).replace(/\/$/, "");
+    return EXTENSION_ORIGIN.test(value) ? value.toLowerCase() : parseTrustedOrigins([entry])[0];
+  });
+}
+
+/**
+ * The proxy holds a wallet or session, so it serves only local callers:
+ * command-line tools (no Origin header), pages on this computer, and origins the user allowed.
+ */
+function refuseReason(req, { bindIsLocal, allowOrigins }) {
+  if (bindIsLocal && !LOOPBACK.has(hostnameOf(`http://${req.headers.host ?? ""}`))) return "Host not allowed";
+  const origin = req.headers.origin;
+  if (origin === undefined || allowOrigins.includes(origin) || allowOrigins.includes(origin.toLowerCase())) return null;
+  return /^https?:\/\//.test(origin) && LOOPBACK.has(hostnameOf(origin)) ? null : "Origin not allowed";
+}
+
 function writeJson(res, status, obj, extraHeaders = {}) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
-    "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key",
     ...extraHeaders,
   });
   res.end(body);
 }
 
 export function createHolosolProxyServers(opts = {}) {
-  const upstreamBase = (opts.upstream ?? HOLOSOL_DEFAULT_UPSTREAM).replace(/\/$/, "");
+  const hasExplicitUpstream = typeof opts.upstream === "string" && opts.upstream.trim().length > 0;
+  const upstreamBase = (hasExplicitUpstream ? opts.upstream : HOLOSOL_DEFAULT_UPSTREAM).replace(/\/$/, "");
+  const solanaUpstream = (opts.solanaUpstream ?? (hasExplicitUpstream ? `${upstreamBase}/rpc` : HOLOSOL_SOLANA_RPC_URL)).replace(/\/$/, "");
   const host = opts.host ?? "127.0.0.1";
   const solanaPort = opts.solanaPort ?? 8899;
   const evmPort = opts.evmPort ?? 8545;
   const log = opts.log ?? (() => {});
+  const allowOrigins = parseCallerOrigins(opts.allowOrigins ?? []);
+  const bindIsLocal = LOOPBACK.has(host) || host === "::1";
+
+  function admit(req, res) {
+    const reason = refuseReason(req, { bindIsLocal, allowOrigins });
+    if (reason) {
+      req.resume();
+      writeJson(res, 403, { jsonrpc: "2.0", id: null, error: { code: -32003, message: `${reason}. Use --allow-origin to permit a site or extension.` } });
+      return false;
+    }
+    if (req.headers.origin) {
+      res.setHeader("access-control-allow-origin", req.headers.origin);
+      res.setHeader("vary", "Origin");
+    }
+    return true;
+  }
 
   const client =
     opts.client instanceof HolosolX402Client
       ? opts.client
       : new HolosolX402Client({
-          sessionToken: opts.sessionToken,
+          sessionToken: opts.sessionToken ?? opts.apiKey ?? process.env.HOLOSOL_API_KEY ?? process.env.HOLOSOL_SESSION_TOKEN ?? null,
           payerKeypair: opts.payerKeypair,
           payHandler: opts.payHandler,
           facilitator: opts.facilitator ?? "auto",
           asset: opts.asset ?? "usdc",
           simulateOnly: opts.simulateOnly ?? false,
-          maxPaymentUsd: opts.maxPaymentUsd ?? 0.05,
+          autoTrial: opts.autoTrial,
+          trialKeyUrl: opts.trialKeyUrl,
+          fallbackRpcUrl: opts.fallbackRpcUrl,
+          stickyFallbackTtlMs: opts.stickyFallbackTtlMs,
+          maxPaymentUsd: opts.maxPaymentUsd,
+          maxPaymentSol: opts.maxPaymentSol,
+          maxTotalUsd: opts.maxTotalUsd,
+          maxTotalSol: opts.maxTotalSol,
+          trustedOrigins: [upstreamBase, solanaUpstream], // the upstream the user chose
           blockhashRpcUrls: opts.blockhashRpcUrls,
           fetchFn: opts.fetchFn,
           onQuote: opts.onQuote,
@@ -76,9 +132,8 @@ export function createHolosolProxyServers(opts = {}) {
   async function forwardJsonRpc(req, res, upstreamUrl) {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
-        "access-control-allow-origin": "*",
         "access-control-allow-methods": "GET, POST, OPTIONS",
-        "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key",
+        "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key, x-payment, payment-signature",
       });
       res.end();
       return;
@@ -102,10 +157,8 @@ export function createHolosolProxyServers(opts = {}) {
       if (req.headers["authorization"]) forwardHeaders["authorization"] = req.headers["authorization"];
       if (req.headers["x-holosol-session"]) forwardHeaders["x-holosol-session"] = req.headers["x-holosol-session"];
       if (req.headers["x-api-key"]) forwardHeaders["x-api-key"] = req.headers["x-api-key"];
-      if (req.headers["x-holosol-force-402"]) forwardHeaders["x-holosol-force-402"] = req.headers["x-holosol-force-402"];
-      if (req.headers["x-holosol-trial"]) forwardHeaders["x-holosol-trial"] = req.headers["x-holosol-trial"];
+      if (req.headers["x-payment"]) forwardHeaders["x-payment"] = req.headers["x-payment"];
       if (req.headers["payment-signature"]) forwardHeaders["payment-signature"] = req.headers["payment-signature"];
-      if (req.headers["user-agent"]) forwardHeaders["user-agent"] = req.headers["user-agent"];
 
       const upstreamResp = await client.fetch(upstreamUrl, {
         method: "POST",
@@ -116,14 +169,11 @@ export function createHolosolProxyServers(opts = {}) {
       const respBuf = Buffer.from(await upstreamResp.arrayBuffer());
       const outHeaders = {
         "content-type": upstreamResp.headers.get("content-type") || "application/json; charset=utf-8",
-        "access-control-allow-origin": "*",
         "x-holosol-proxy": "1",
       };
       for (const passthrough of [
         "x-holosol-credits-charged",
         "x-holosol-credits-required",
-        "x-holosol-credits-remaining",
-        "x-holosol-trial-remaining",
         "x-holosol-fee-usd",
         "x-holosol-cache",
         "x-holosol-plane",
@@ -147,22 +197,24 @@ export function createHolosolProxyServers(opts = {}) {
   }
 
   const solanaServer = http.createServer(async (req, res) => {
+    if (!admit(req, res)) return;
     const urlObj = new URL(req.url || "/", `http://${host}:${solanaPort}`);
     if (req.method === "GET" && (urlObj.pathname === "/health" || urlObj.pathname === "/status")) {
       writeJson(res, 200, {
         ok: true,
         service: "holosol-proxy",
         family: "solana",
-        upstream: `${upstreamBase}/rpc`,
+        upstream: solanaUpstream,
         ...client.getSessionStatus(),
       });
       return;
     }
-    const target = `${upstreamBase}/rpc${urlObj.search}`;
+    const target = `${solanaUpstream}${urlObj.search}`;
     await forwardJsonRpc(req, res, target);
   });
 
   const evmServer = http.createServer(async (req, res) => {
+    if (!admit(req, res)) return;
     const urlObj = new URL(req.url || "/", `http://${host}:${evmPort}`);
     const segs = urlObj.pathname.split("/").filter(Boolean);
 

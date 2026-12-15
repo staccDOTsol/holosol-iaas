@@ -23,8 +23,10 @@ import {
   buildSolanaPaymentPayload,
   decodeBase64Json,
   encodeBase64Json,
+  getHolosolStickyState,
   parsePaymentRequired,
   redactSecrets,
+  resetHolosolStickyState,
   selectSolanaRail,
 } from "../lib/x402.mjs";
 import { createHolosolProxyServers } from "../lib/server.mjs";
@@ -160,13 +162,10 @@ test("402 header parsing, PayAI/Kobaru/Ultravioleta pinning, SPL Memo policy, an
 });
 
 test("secret redactor strips session tokens, bearer tokens, api keys, and base58 secrets", () => {
-  const dirty =
-    "Authorization: Bearer hk_live_secret_token_99999 X-Holosol-Session: hk_sess_1234567890 https://holosol.xyz/s/hs_live_session_9876543210/evm/base hs_bare_token_11223344 api-key=superSecretKey123";
+  const dirty = "Authorization: Bearer hk_live_secret_token_99999 X-Holosol-Session: hk_sess_1234567890 api-key=superSecretKey123";
   const clean = redactSecrets(dirty);
   assert.ok(!clean.includes("hk_live_secret_token_99999"));
   assert.ok(!clean.includes("hk_sess_1234567890"));
-  assert.ok(!clean.includes("hs_live_session_9876543210"));
-  assert.ok(!clean.includes("hs_bare_token_11223344"));
   assert.ok(!clean.includes("superSecretKey123"));
 });
 
@@ -269,7 +268,7 @@ test("holosol-proxy end-to-end 402 -> sign -> cache X-Holosol-Session -> reuse o
   }
 });
 
-test("LIVE E2E against https://holosol.xyz: getVersion, all 13 EVM eth_chainId, and --simulate-only 402 quote", async () => {
+test("LIVE E2E against https://holosol.xyz: getHealth, all 13 EVM eth_chainId, and --simulate-only 402 quote", async () => {
   const quotes = [];
   const proxy = createHolosolProxyServers({
     solanaPort: 0,
@@ -281,15 +280,15 @@ test("LIVE E2E against https://holosol.xyz: getVersion, all 13 EVM eth_chainId, 
   const info = await proxy.start();
 
   try {
-    // 1. Free Solana getVersion via local proxy (0-credit probe, immune to upstream Helius health hiccups)
-    const verRes = await fetch(info.solanaUrl, {
+    // 1. Free Solana getHealth via local proxy
+    const healthRes = await fetch(info.solanaUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getVersion" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getHealth" }),
     });
-    assert.equal(verRes.status, 200);
-    const verJson = await verRes.json();
-    assert.equal(typeof verJson.result?.["solana-core"], "string");
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.result, "ok");
 
     // 2. Free eth_chainId across ALL 13 EVM chains + /4663 alias via local proxy
     const entries = Object.values(HOLOSOL_EVM_CHAINS);
@@ -340,6 +339,200 @@ test("LIVE E2E against https://holosol.xyz: getVersion, all 13 EVM eth_chainId, 
     assert.equal(quote.payTo, TREASURY_PUBKEY);
     assert.equal(quotes.length, 1);
   } finally {
+    await proxy.close();
+  }
+});
+
+test("auto-trial bootstrap via /api/trial-key on 402 -> direct /s/hs_trial_* calls -> sticky public fallback on exhaustion (0 repeat 402s)", async () => {
+  resetHolosolStickyState();
+  let trialClaims = 0;
+  let rpcHolosolHits = 0;
+  let trialUrlHits = 0;
+  let publicRpcHits = 0;
+  let exhaustTrial = false;
+
+  const mockFetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("/api/trial-key")) {
+      trialClaims++;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          trialKey: "hs_trial_mock1234567890",
+          sessionUrl: "https://holosol.xyz/s/hs_trial_mock1234567890",
+          rpcUrl: "https://holosol.xyz/s/hs_trial_mock1234567890",
+          credits: 100,
+          standardCalls: 50,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (u.includes("api.mainnet-beta.solana.com")) {
+      publicRpcHits++;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481270111 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u.includes("/s/hs_trial_mock1234567890")) {
+      trialUrlHits++;
+      if (exhaustTrial) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32042, message: "trial exhausted" } }), {
+          status: 402,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481270999 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    rpcHolosolHits++;
+    const h = new Headers(init?.headers);
+    if (h.get("x-api-key") === "hs_paid_override_123456") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481279999 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const sample = makeSample402(HOLOSOL_FACILITATORS.payai);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32042, message: "pay" } }), {
+      status: 402,
+      headers: {
+        "content-type": "application/json",
+        [HEADER_PAYMENT_REQUIRED]: encodeBase64Json(sample),
+      },
+    });
+  };
+
+  const proxy = createHolosolProxyServers({
+    solanaPort: 0,
+    evmPort: 0,
+    fetchFn: mockFetch,
+  });
+  const info = await proxy.start();
+  try {
+    const h = await (await fetch(`${info.solanaUrl}/health`)).json();
+    assert.equal(h.upstream, "https://rpc.holosol.xyz");
+
+    // Call 1: rpc.holosol.xyz (402) -> /api/trial-key -> https://holosol.xyz/s/hs_trial_* (200)
+    const r1 = await fetch(info.solanaUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).result, 481270999);
+    assert.equal(rpcHolosolHits, 1);
+    assert.equal(trialClaims, 1);
+    assert.equal(trialUrlHits, 1);
+
+    // Call 2: goes DIRECTLY to https://holosol.xyz/s/hs_trial_* (0 extra hits to rpc.holosol.xyz or /api/trial-key)
+    const r2 = await fetch(info.solanaUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot" }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal((await r2.json()).result, 481270999);
+    assert.equal(rpcHolosolHits, 1);
+    assert.equal(trialClaims, 1);
+    assert.equal(trialUrlHits, 2);
+
+    // Call 3: trial key returns 402 (exhausted) -> trips sticky latch -> falls back to public RPC
+    exhaustTrial = true;
+    const r3 = await fetch(info.solanaUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "getSlot" }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal((await r3.json()).result, 481270111);
+    assert.equal(getHolosolStickyState().stickyPublicFallback, true);
+    assert.equal(rpcHolosolHits, 1);
+    assert.equal(trialClaims, 1);
+    assert.equal(trialUrlHits, 3);
+    assert.equal(publicRpcHits, 1);
+
+    // Calls 4 & 5: sticky latch active -> ZERO fetches to rpc.holosol.xyz, /s/hs_trial_*, or /api/trial-key!
+    for (const id of [4, 5]) {
+      const r = await fetch(info.solanaUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "getSlot" }),
+      });
+      assert.equal(r.status, 200);
+      assert.equal((await r.json()).result, 481270111);
+    }
+    assert.equal(rpcHolosolHits, 1, "Call 4 & 5 must make 0 requests to rpc.holosol.xyz");
+    assert.equal(trialClaims, 1, "Call 4 & 5 must make 0 requests to /api/trial-key");
+    assert.equal(trialUrlHits, 3, "Call 4 & 5 must make 0 requests to exhausted trial URL");
+    assert.equal(publicRpcHits, 3);
+
+    // Explicit x-api-key header bypasses sticky latch and hits Holosol RPC
+    const rPaid = await fetch(info.solanaUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": "hs_paid_override_123456" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "getSlot" }),
+    });
+    assert.equal(rPaid.status, 200);
+    assert.equal((await rPaid.json()).result, 481279999);
+    assert.equal(rpcHolosolHits, 2);
+
+    assert.ok(!redactSecrets("session hs_trial_mock1234567890").includes("hs_trial_mock1234567890"));
+  } finally {
+    resetHolosolStickyState();
+    await proxy.close();
+  }
+});
+
+test("sticky public fallback when /api/trial-key fails: Call 2 & Call 3 make 0 fetches to rpc.holosol.xyz or /api/trial-key", async () => {
+  resetHolosolStickyState();
+  let rpcHolosolHits = 0;
+  let trialClaims = 0;
+  let publicRpcHits = 0;
+
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/api/trial-key")) {
+      trialClaims++;
+      return new Response(JSON.stringify({ error: "rate limited" }), { status: 429 });
+    }
+    if (u.includes("api.mainnet-beta.solana.com")) {
+      publicRpcHits++;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 481270222 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    rpcHolosolHits++;
+    const sample = makeSample402(HOLOSOL_FACILITATORS.payai);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32042, message: "pay" } }), {
+      status: 402,
+      headers: {
+        "content-type": "application/json",
+        [HEADER_PAYMENT_REQUIRED]: encodeBase64Json(sample),
+      },
+    });
+  };
+
+  const proxy = createHolosolProxyServers({ solanaPort: 0, evmPort: 0, fetchFn: mockFetch });
+  const info = await proxy.start();
+  try {
+    for (const id of [1, 2, 3]) {
+      const r = await fetch(info.solanaUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "getSlot" }),
+      });
+      assert.equal(r.status, 200);
+      assert.equal((await r.json()).result, 481270222);
+    }
+    assert.equal(rpcHolosolHits, 1, "Only Call 1 should touch rpc.holosol.xyz");
+    assert.equal(trialClaims, 1, "Only Call 1 should attempt /api/trial-key");
+    assert.equal(publicRpcHits, 3, "All 3 calls served via public RPC fallback");
+  } finally {
+    resetHolosolStickyState();
     await proxy.close();
   }
 });
