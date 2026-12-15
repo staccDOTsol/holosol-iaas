@@ -398,6 +398,13 @@ export type TrialClaimDoResult =
   | { ok: true; idempotent: boolean; token: string; createdAtMs: number; expiresAtMs: number }
   | { ok: false; rateLimited: true; reason: "global_hourly_cap" | "asn_hourly_cap"; retryAfterSecs: number };
 
+const PAYMENT_GRANT_LEASE_MS = 15_000;
+interface PaymentGrantRequest { ref: string; token: string; lease: string; nowMs: number; remaining?: number; release?: boolean }
+interface PaymentGrantRecord { token: string; lease: string; leaseUntilMs: number; remaining: number | null }
+export type PaymentGrantResult =
+  | { state: "grant" | "busy"; token: string }
+  | { state: "done"; token: string; remaining: number };
+
 export class HolosolFunnelDO {
   private readonly state: DurableObjectStateLike;
   private initializedSql = false;
@@ -405,6 +412,7 @@ export class HolosolFunnelDO {
   private memTrialClaims = new Map<string, { token: string; createdAtMs: number; expiresAtMs: number }>();
   private memTrialBuckets = new Map<string, { count: number; expiresAtMs: number }>();
   private startedAtIso: string | null = null;
+  private memGrants = new Map<string, string>();
 
   constructor(state: DurableObjectStateLike) {
     this.state = state;
@@ -429,6 +437,35 @@ export class HolosolFunnelDO {
       this.initializedSql = true;
     }
     return true;
+  }
+
+  /** One object per payment. The first caller fixes the key and holds the lease. */
+  private paymentGrantAtomic(req: PaymentGrantRequest): PaymentGrantResult {
+    const sql = this.ensureSqlTables() ? this.state.storage.sql! : null;
+    const key = "payment_grant:" + req.ref;
+    const raw = sql
+      ? sql.exec("SELECT val FROM rail_meta WHERE key = ?", key).toArray()[0]?.val
+      : this.memGrants.get(key);
+    const save = (r: PaymentGrantRecord) => {
+      const text = JSON.stringify(r);
+      if (sql) sql.exec("INSERT INTO rail_meta (key, val) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET val = excluded.val", key, text);
+      else this.memGrants.set(key, text);
+    };
+    const rec: PaymentGrantRecord = raw
+      ? (JSON.parse(String(raw)) as PaymentGrantRecord)
+      : { token: req.token, lease: "", leaseUntilMs: 0, remaining: null };
+    if (rec.remaining !== null) return { state: "done", token: rec.token, remaining: rec.remaining };
+    if (typeof req.remaining === "number") {
+      // Credits are already saved, so this is recorded whoever holds the lease.
+      rec.remaining = req.remaining;
+      save(rec);
+      return { state: "done", token: rec.token, remaining: req.remaining };
+    }
+    if (rec.leaseUntilMs > req.nowMs && rec.lease !== req.lease) return { state: "busy", token: rec.token };
+    rec.lease = req.lease;
+    rec.leaseUntilMs = req.release ? 0 : req.nowMs + PAYMENT_GRANT_LEASE_MS;
+    save(rec);
+    return { state: "grant", token: rec.token };
   }
 
   private claimTrialKeyAtomic(req: TrialClaimDoRequest): TrialClaimDoResult {
@@ -671,6 +708,13 @@ export class HolosolFunnelDO {
       const res = this.claimTrialKeyAtomic(body);
       return Response.json(res, { status: 200 });
     }
+    if (request.method === "POST" && url.pathname === "/payment-grant") {
+      const body = (await request.json().catch(() => null)) as PaymentGrantRequest | null;
+      if (!body || typeof body.ref !== "string" || !body.ref || typeof body.token !== "string" || typeof body.lease !== "string" || !body.lease || typeof body.nowMs !== "number") {
+        return Response.json({ ok: false, error: "invalid grant" }, { status: 400 });
+      }
+      return Response.json(this.paymentGrantAtomic(body), { status: 200 });
+    }
     if (request.method === "GET" && url.pathname === "/snapshot") {
       const [startedAt, flat] = await Promise.all([this.ensureStartedAt(), this.readAllFlat()]);
       const snap: CumulativeRailFunnelSnapshot = {
@@ -687,6 +731,24 @@ export class HolosolFunnelDO {
 
 export function resetFunnelDoSeedFlagForTest(): void {
   // Clean v2 DO baseline does not seed pre-v2 smoke-test KV counts
+}
+
+/** Null when no Durable Object is bound. Throws when one is bound but cannot answer. */
+export async function paymentGrant(
+  env: GatewayEnv,
+  grantRef: string,
+  req: Omit<PaymentGrantRequest, "nowMs" | "ref">
+): Promise<PaymentGrantResult | null> {
+  if (!env.FUNNEL_DO) return null;
+  const stub = env.FUNNEL_DO.get(env.FUNNEL_DO.idFromName("payment-grant:" + grantRef));
+  const res = await stub.fetch("https://funnel-do/payment-grant", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...req, ref: grantRef, nowMs: Date.now() }),
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) throw new Error("Payment record unavailable");
+  return (await res.json()) as PaymentGrantResult;
 }
 
 export async function claimTrialKeyInDo(

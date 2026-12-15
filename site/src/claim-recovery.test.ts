@@ -1,7 +1,8 @@
 // One Stripe payment, one grant. Every provider and store here is in memory.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createEdgeRuntime, type EdgeRuntime, type GatewayEnv } from "./x402";
-import { handleStripeClaimGet, resetMppFloodStateForTest } from "./stripe-commerce";
+import { handleStripeClaimGet, mintPrepaidSessionKey, resetMppFloodStateForTest } from "./stripe-commerce";
+import { HolosolFunnelDO } from "./funnel-do";
 
 const ID = "cs_live_fixture0000000001";
 const CREDITS = 20_000;
@@ -177,4 +178,138 @@ test("unpaid, wrong currency, bad amounts and provider faults issue nothing", as
   expect(await claim(env, createEdgeRuntime())).toMatchObject({ status: 502, body: { ok: false } });
   expect((await claim(env, createEdgeRuntime(), "cs_bogus")).status).toBe(400);
   expect(kv.data.size).toBe(0);
+});
+
+// Findings from the independent review, each reproduced before it was fixed.
+function grantObjects(fault: { down?: boolean; failDone?: boolean } = {}) {
+  const objects = new Map<string, HolosolFunnelDO>();
+  return {
+    fault,
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (url: string, init?: RequestInit) => {
+        if (fault.down) throw new Error("object unavailable");
+        if (fault.failDone && String(init?.body).includes('"remaining"')) throw new Error("object unavailable");
+        if (!objects.has(name)) objects.set(name, new HolosolFunnelDO({ storage: {} } as any));
+        return objects.get(name)!.fetch(new Request(url, init));
+      },
+    }),
+  };
+}
+const withObjects = (kv: ReturnType<typeof store>, objects = grantObjects()) =>
+  ({ ...makeEnv(kv), FUNNEL_DO: objects }) as unknown as GatewayEnv;
+const balance = (kv: ReturnType<typeof store>, token: string) => JSON.parse(kv.data.get("session:" + token)!).credits;
+const held = (token: string, credits: number, over = {}) =>
+  JSON.stringify({ token, payer: "p", credits, createdAtMs: 1, updatedAtMs: 1, ...over });
+
+test("40 claims across separate servers credit one key once", async () => {
+  const kv = store(); const env = withObjects(kv);
+  const all = await Promise.all(Array.from({ length: 40 }, () => claim(env, createEdgeRuntime())));
+  expect(new Set(all.map((r) => r.status))).toEqual(new Set([200]));
+  expect(new Set(all.map((r) => r.body.sessionToken)).size).toBe(1);
+  expect(all.filter((r) => r.body.idempotent === false)).toHaveLength(1);
+  expect(sessions(kv).map((s) => s.credits)).toEqual([CREDITS]);
+});
+
+test("one payment aimed at many keys credits only the first", async () => {
+  const kv = store(); const env = withObjects(kv);
+  const grants = await Promise.all(Array.from({ length: 12 }, (_, i) => mintPrepaidSessionKey({
+    env, runtime: createEdgeRuntime(), credits: CREDITS, usd: 1, sourceChain: "mpp-base", payerLabel: "mpp:x",
+    topUpToken: "hs_target_fixture_" + String(i).padStart(4, "0"), grantId: "mpp:pi_fixture",
+  })));
+  expect(new Set(grants.map((g) => g.sessionToken)).size).toBe(1);
+  expect(grants.filter((g) => !g.alreadyGranted)).toHaveLength(1);
+  expect(sessions(kv).reduce((n, s) => n + s.credits, 0)).toBe(CREDITS);
+});
+
+test("a second read failure cannot erase a balance being topped up", async () => {
+  for (const objects of [undefined, grantObjects()]) {
+    const kv = store(); kv.data.set("session:" + TOP_UP, held(TOP_UP, 90_000));
+    provider = () => Response.json(paid({ metadata: { top_up_token: TOP_UP } }));
+    let reads = 0; const get = kv.get;
+    kv.get = async (key) => { if (key === "session:" + TOP_UP && ++reads === 2) throw new Error("KV read unavailable"); return get(key); };
+    const env = objects ? withObjects(kv, objects) : makeEnv(kv);
+    const r = await claim(env, createEdgeRuntime());
+    expect(r.status).toBe(200);
+    expect(balance(kv, TOP_UP)).toBe(90_000 + CREDITS);
+  }
+});
+
+test("a damaged balance record is left alone", async () => {
+  const kv = store(); kv.data.set("session:" + TOP_UP, "{broken");
+  provider = () => Response.json(paid({ metadata: { top_up_token: TOP_UP } }));
+  expect((await claim(withObjects(kv), createEdgeRuntime())).status).toBe(503);
+  expect(kv.data.get("session:" + TOP_UP)).toBe("{broken");
+});
+
+test("a spent key whose marker an older release dropped is not refilled", async () => {
+  for (const atomic of [false, true]) {
+    const kv = store(); const env = atomic ? withObjects(kv) : makeEnv(kv);
+    const { body } = await claim(env, createEdgeRuntime());
+    kv.data.set("session:" + body.sessionToken, held(body.sessionToken, 19_998, { updatedAtMs: Date.now() + 1 }));
+    kv.data.delete("stripe_cs:" + ID);
+    const again = await claim(env, createEdgeRuntime());
+    expect(again.body.sessionToken).toBe(body.sessionToken);
+    expect(balance(kv, body.sessionToken)).toBe(19_998);
+  }
+});
+
+test("a repeat claim that sees an old balance does not write it back", async () => {
+  for (const atomic of [false, true]) {
+    const kv = store(); const env = atomic ? withObjects(kv) : makeEnv(kv);
+    const { body } = await claim(env, createEdgeRuntime());
+    const key = "session:" + body.sessionToken, old = kv.data.get(key)!;
+    kv.data.delete("stripe_cs:" + ID);
+    kv.data.set(key, held(body.sessionToken, 40, { updatedAtMs: Date.now() + 5 }));
+    const get = kv.get; kv.get = async (k) => (k === key ? old : get(k));
+    expect((await claim(env, createEdgeRuntime())).status).toBe(200);
+    expect(balance(kv, body.sessionToken)).toBe(40);
+  }
+});
+
+test("changing the provider secret does not issue a second key", async () => {
+  const kv = store(); const env = withObjects(kv);
+  const first = await claim(env, createEdgeRuntime());
+  kv.data.delete("stripe_cs:" + ID);
+  const second = await claim({ ...env, STRIPE_SECRET_KEY: "rotated" } as GatewayEnv, createEdgeRuntime());
+  expect(second.body.sessionToken).toBe(first.body.sessionToken);
+  expect(sessions(kv)).toHaveLength(1);
+});
+
+test("an unavailable payment record pauses the claim, then recovers", async () => {
+  const kv = store(); const objects = grantObjects({ down: true }); const env = withObjects(kv, objects);
+  expect((await claim(env, createEdgeRuntime())).status).toBe(503);
+  expect(sessions(kv)).toHaveLength(0);
+  objects.fault.down = false;
+  expect((await claim(env, createEdgeRuntime())).body.creditsRemaining).toBe(CREDITS);
+});
+
+test("a failed save on one server is retried in full, even on that server", async () => {
+  const kv = store({ failPut: /^session:/ }); const env = withObjects(kv); const rt = createEdgeRuntime();
+  kv.data.set("session:" + TOP_UP, held(TOP_UP, 500));
+  provider = () => Response.json(paid({ metadata: { top_up_token: TOP_UP } }));
+  expect((await claim(env, rt)).status).toBe(503);
+  kv.fault.failPut = undefined;
+  const r = await claim(env, rt);
+  expect(r.body.creditsRemaining).toBe(500 + CREDITS);
+  expect(balance(kv, TOP_UP)).toBe(500 + CREDITS);
+});
+
+test("a credit whose completion was not recorded is not repeated", async () => {
+  const kv = store(); const objects = grantObjects({ failDone: true }); const env = withObjects(kv, objects);
+  kv.data.set("session:" + TOP_UP, held(TOP_UP, 500));
+  provider = () => Response.json(paid({ metadata: { top_up_token: TOP_UP } }));
+  await claim(env, createEdgeRuntime());
+  kv.data.delete("stripe_cs:" + ID); objects.fault.failDone = false;
+  const now = Date.now; Date.now = () => now() + 20_000;
+  try { await claim(env, createEdgeRuntime()); } finally { Date.now = now; }
+  expect(balance(kv, TOP_UP)).toBe(500 + CREDITS);
+});
+
+test("paying for an expired trial key gives a full paid key", async () => {
+  const kv = store(), token = "hs_trial_fixture_expired_01"; const env = withObjects(kv);
+  kv.data.set("session:" + token, held(token, 3, { isTrial: true, expiresAtMs: 5 }));
+  provider = () => Response.json(paid({ metadata: { top_up_token: token } }));
+  expect((await claim(env, createEdgeRuntime())).status).toBe(200);
+  expect(JSON.parse(kv.data.get("session:" + token)!)).toMatchObject({ credits: CREDITS, isTrial: false });
 });

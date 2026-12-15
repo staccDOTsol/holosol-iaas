@@ -2178,6 +2178,30 @@ export function isFreeTrialSession(sess: SessionLedgerEntry | null | undefined):
   );
 }
 
+export function parseSessionEntry(raw: string | null): SessionLedgerEntry | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<SessionLedgerEntry>;
+    if (!parsed || typeof parsed.token !== "string" || typeof parsed.credits !== "number") return null;
+    return {
+      token: parsed.token,
+      payer: typeof parsed.payer === "string" ? parsed.payer : "solana-payer",
+      credits: Math.max(0, Math.floor(parsed.credits)),
+      createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now(),
+      updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : (parsed.createdAtMs ?? 0),
+      ...(parsed.rail ? { rail: parsed.rail } : {}),
+      ...(parsed.sourceChain ? { sourceChain: parsed.sourceChain } : {}),
+      ...(typeof parsed.usdDeposited === "number" ? { usdDeposited: parsed.usdDeposited } : {}),
+      ...(typeof parsed.totalDepositedUsd === "number" ? { totalDepositedUsd: parsed.totalDepositedUsd } : {}),
+      ...(typeof parsed.isTrial === "boolean" ? { isTrial: parsed.isTrial } : {}),
+      ...(typeof parsed.expiresAtMs === "number" ? { expiresAtMs: parsed.expiresAtMs } : {}),
+      ...(Array.isArray(parsed.grantRefs) ? { grantRefs: parsed.grantRefs.filter((r) => typeof r === "string") } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function loadSessionByToken(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -2189,37 +2213,13 @@ export async function loadSessionByToken(
   const mem = runtime.sessions.get(clean);
   if (mem) candidates.push(mem);
 
-  const parseEntry = (raw: string | null): SessionLedgerEntry | null => {
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw) as Partial<SessionLedgerEntry>;
-      if (!parsed || typeof parsed.token !== "string" || typeof parsed.credits !== "number") return null;
-      return {
-        token: parsed.token,
-        payer: typeof parsed.payer === "string" ? parsed.payer : "solana-payer",
-        credits: Math.max(0, Math.floor(parsed.credits)),
-        createdAtMs: typeof parsed.createdAtMs === "number" ? parsed.createdAtMs : Date.now(),
-        updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : (parsed.createdAtMs ?? 0),
-        ...(parsed.rail ? { rail: parsed.rail } : {}),
-        ...(parsed.sourceChain ? { sourceChain: parsed.sourceChain } : {}),
-        ...(typeof parsed.usdDeposited === "number" ? { usdDeposited: parsed.usdDeposited } : {}),
-        ...(typeof parsed.totalDepositedUsd === "number" ? { totalDepositedUsd: parsed.totalDepositedUsd } : {}),
-        ...(typeof parsed.isTrial === "boolean" ? { isTrial: parsed.isTrial } : {}),
-        ...(typeof parsed.expiresAtMs === "number" ? { expiresAtMs: parsed.expiresAtMs } : {}),
-        ...(Array.isArray(parsed.grantRefs) ? { grantRefs: parsed.grantRefs.filter((r) => typeof r === "string") } : {}),
-      };
-    } catch {
-      return null;
-    }
-  };
-
   if (clean.startsWith("hs_")) {
     const edgeCache = getColoEdgeCache();
     if (edgeCache) {
       try {
         const hit = await edgeCache.match(new Request(`https://holosol.xyz/__edge_sess/${encodeURIComponent(clean)}`));
         if (hit) {
-          const parsed = parseEntry(await hit.text());
+          const parsed = parseSessionEntry(await hit.text());
           if (parsed) candidates.push(parsed);
         }
       } catch {
@@ -2229,7 +2229,7 @@ export async function loadSessionByToken(
     if (env.HOLOSOL_TELEMETRY_KV) {
       try {
         const raw = await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + clean);
-        const parsed = parseEntry(raw);
+        const parsed = parseSessionEntry(raw);
         if (parsed) candidates.push(parsed);
       } catch {
         // ignore KV read error
@@ -3644,6 +3644,16 @@ export function decodeHeaderJson<T>(header: string): T {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return JSON.parse(new TextDecoder().decode(bytes)) as T;
+}
+
+/** The PAYMENT-SIGNATURE header, or null when it is not a readable payment. */
+function parsePaymentSignature(header: string): PaymentPayloadInput | null {
+  try {
+    const value = decodeHeaderJson<PaymentPayloadInput | null>(header);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 export function buildVoucherCanonicalMessage(v: {

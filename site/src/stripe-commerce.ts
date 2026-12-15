@@ -4,6 +4,7 @@ import {
   GatewayEnv,
   HEADER_PAYMENT_SIGNATURE,
   loadSessionByToken,
+  parseSessionEntry,
   redactSecrets,
   saveSessionToKv,
   SESSION_KV_PREFIX,
@@ -13,7 +14,7 @@ import {
 } from "./x402";
 import { PREPAID_KEY_TTL_DAYS } from "./pricing";
 import { recordTrialConversionIfApplicable } from "./trial-keys";
-import { recordRailFunnelDelta } from "./funnel-do";
+import { paymentGrant, recordRailFunnelDelta } from "./funnel-do";
 
 export const DEFAULT_STRIPE_PROFILE_ID = "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm";
 export const BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -815,52 +816,91 @@ export async function mintPrepaidSessionKey(params: {
   const grantToken = grantId
     ? "hs_" + sha256HexSync(`holosol-grant:v1:${env.STRIPE_SECRET_KEY ?? ""}:${grantId}`).slice(0, 32)
     : "";
-  const target = cleanTopUp || grantToken;
-
-  let session: SessionLedgerEntry | null = null;
-  if (target) {
-    // loadSessionByToken treats an unreadable store as "no session". Here that
-    // would replace an existing balance, so let the read failure surface.
-    if (grantId && env.HOLOSOL_TELEMETRY_KV) await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + target);
-    session = await loadSessionByToken(env, runtime, target);
-  }
-  const alreadyGranted = Boolean(grantRef && session?.grantRefs?.includes(grantRef));
-  if (session && !alreadyGranted) {
-    session.credits += credits;
-    session.totalDepositedUsd = Number(((session.totalDepositedUsd ?? 0) + usd).toFixed(6));
-    session.updatedAtMs = nowMs;
-    if (session.isTrial) {
-      session.isTrial = false;
-      delete session.expiresAtMs;
-    }
-    if (grantRef) session.grantRefs = [...(session.grantRefs ?? []), grantRef].slice(-50);
-  } else if (!session) {
-    const token = target || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
-    session = {
-      token,
-      credits,
-      totalDepositedUsd: Number(usd.toFixed(6)),
-      createdAtMs: nowMs,
-      updatedAtMs: nowMs,
-      sourceChain,
-      payer: payerLabel,
-      ...(grantRef ? { grantRefs: [grantRef] } : {}),
-    };
-  }
-  runtime.sessions.set(session.token, session);
-  const saved = await saveSessionToKv(env, session);
-  if (grantId && !saved) throw new Error("Session store unavailable");
-  const urls = buildSessionUrls(session.token, "https://holosol.xyz");
-  return {
-    sessionToken: session.token,
-    rpcUrl: urls.rpcUrl,
-    evmUrls: urls.evmUrls,
+  let target = cleanTopUp || grantToken;
+  const result = (token: string, remaining: number, alreadyGranted: boolean) => ({
+    sessionToken: token,
+    ...buildSessionUrls(token, "https://holosol.xyz"),
     creditsGranted: credits,
-    creditsRemaining: session.credits,
+    creditsRemaining: remaining,
     ttlDays: PREPAID_KEY_TTL_DAYS,
     sessionTtlSecs: SESSION_KV_TTL_SECS,
     ...(alreadyGranted ? { alreadyGranted: true as const } : {}),
-  };
+  });
+
+  // KV cannot decide which of two simultaneous claims is first. The payment's
+  // own Durable Object does: one caller credits, the rest wait for its result.
+  const lease = crypto.randomUUID();
+  let atomic = grantId ? await paymentGrant(env, grantRef, { token: target, lease }) : null;
+  for (let i = 0; atomic?.state === "busy" && i < 20; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    atomic = await paymentGrant(env, grantRef, { token: target, lease });
+  }
+  if (atomic) {
+    if (atomic.state === "busy") throw new Error("Payment is being credited");
+    target = atomic.token;
+    if (atomic.state === "done") {
+      const current = await loadSessionByToken(env, runtime, target);
+      return result(target, current?.credits ?? atomic.remaining, true);
+    }
+  }
+
+  try {
+    let session: SessionLedgerEntry | null = null;
+    let stored: SessionLedgerEntry | null = null;
+    if (target) {
+      if (grantId && env.HOLOSOL_TELEMETRY_KV) {
+        // loadSessionByToken treats an unreadable or damaged record as "no
+        // session", which here would replace an existing balance.
+        const raw = await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + target);
+        stored = parseSessionEntry(raw);
+        if (raw !== null && stored?.token !== target) throw new Error("Session record unreadable");
+      }
+      session = await loadSessionByToken(env, runtime, target);
+      const live = stored && !(typeof stored.expiresAtMs === "number" && stored.expiresAtMs <= nowMs) ? stored : null;
+      if (live && (!session || (live.updatedAtMs ?? 0) > (session.updatedAtMs ?? 0))) session = live;
+    }
+    // A key derived from this payment exists only because it was credited.
+    const credited = (s: SessionLedgerEntry | null) =>
+      Boolean(grantRef && s && (s.grantRefs?.includes(grantRef) || s.token === grantToken));
+    const alreadyGranted = credited(session);
+    const alreadySaved = credited(stored);
+    if (session && !alreadyGranted) {
+      session.credits += credits;
+      session.totalDepositedUsd = Number(((session.totalDepositedUsd ?? 0) + usd).toFixed(6));
+      session.updatedAtMs = nowMs;
+      if (session.isTrial || session.token.startsWith("hs_trial_") || session.expiresAtMs) {
+        session.isTrial = false;
+        delete session.expiresAtMs;
+      }
+      if (grantRef) session.grantRefs = [...(session.grantRefs ?? []), grantRef].slice(-50);
+    } else if (!session) {
+      const token = target || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+      session = {
+        token,
+        credits,
+        totalDepositedUsd: Number(usd.toFixed(6)),
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        sourceChain,
+        payer: payerLabel,
+        // An expired trial key that is paid for is no longer a trial.
+        ...(token.startsWith("hs_trial_") ? { isTrial: false } : {}),
+        ...(grantRef ? { grantRefs: [grantRef] } : {}),
+      };
+    }
+    // Saving a saved grant again would stamp an old balance as the newest one.
+    if (!alreadySaved) {
+      runtime.sessions.set(session.token, session);
+      const saved = await saveSessionToKv(env, session);
+      if (grantId && !saved) throw new Error("Session store unavailable");
+    }
+    // If this fails the credit is still marked by grantRefs, so a retry is safe.
+    if (atomic) await paymentGrant(env, grantRef, { token: target, lease, remaining: session.credits }).catch(() => null);
+    return result(session.token, session.credits, alreadySaved);
+  } catch (error) {
+    if (atomic) await paymentGrant(env, grantRef, { token: target, lease, release: true }).catch(() => null);
+    throw error;
+  }
 }
 
 // ============================================================================
@@ -1462,7 +1502,7 @@ export async function handleMppPackRequest(
       const verifiedUsd = Number((verifiedCents / 100).toFixed(2));
       const verifiedCredits = creditsFromVerifiedUsdCents(verifiedCents);
       const matchedPack = MPP_ALL_PACKS.find((p) => p.cents === verifiedCents);
-      const minted = await mintPrepaidSessionKey({
+      const grant = await mintPrepaidSessionKey({
         env,
         runtime,
         credits: verifiedCredits,
@@ -1470,21 +1510,31 @@ export async function handleMppPackRequest(
         sourceChain: `mpp-${method}`,
         payerLabel: `mpp:${rec.paymentIntentId}`,
         topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
-      });
-      await recordTrialConversionIfApplicable(env, runtime, {
-        topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
-        request,
-      });
-      await recordRailFunnelDelta(
-        env,
-        runtime,
-        {
-          "mpp.settlementsSucceeded": 1,
-          "mpp.usdSettled": verifiedUsd,
-          "mpp.creditsMinted": verifiedCredits,
-        },
-        request
-      );
+        grantId: "mpp:" + rec.paymentIntentId,
+      }).catch(() => null);
+      if (!grant) {
+        return new Response(
+          JSON.stringify({ ok: false, code: "CLAIM_STORE_UNAVAILABLE", error: "Payment records are unavailable. Retry this credential. Do not pay again.", paymentIntentId: rec.paymentIntentId }),
+          { status: 503, headers: { ...baseHeaders, "retry-after": "5" } }
+        );
+      }
+      const { alreadyGranted, ...minted } = grant;
+      if (!alreadyGranted) {
+        await recordTrialConversionIfApplicable(env, runtime, {
+          topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
+          request,
+        });
+        await recordRailFunnelDelta(
+          env,
+          runtime,
+          {
+            "mpp.settlementsSucceeded": 1,
+            "mpp.usdSettled": verifiedUsd,
+            "mpp.creditsMinted": verifiedCredits,
+          },
+          request
+        );
+      }
       const receiptObj = {
         status: "success",
         method,
