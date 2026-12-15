@@ -7,7 +7,7 @@
  */
 
 import type { EdgeRuntime, GatewayEnv } from "./x402";
-import { selectSolanaReadCandidates } from "./x402";
+import { ownedOnly, selectSolanaReadCandidates } from "./x402";
 
 export const X402_SETTLEMENT_PROGRAM_ID = "HKiSnPXaozmjKS3LavS4ic6w5JghC15gQKX7RYAwC24V";
 export const X402_GENESIS_MINT = "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D";
@@ -591,11 +591,11 @@ async function fetchSolanaAccountBase64(
   const cands = selectSolanaReadCandidates(env, runtime, syntheticReq);
   const rpcList = [
     ...cands,
-    {
+    ...(ownedOnly(env, "solana") ? [] : [{
       url: "https://solana-rpc.publicnode.com",
       planeLabel: "solana-publicnode",
       headers: { "content-type": "application/json", "user-agent": "curl/8.7.1" },
-    },
+    }]),
   ];
   const body = JSON.stringify(syntheticReq[0]);
   let lastErr = "Solana RPC unavailable";

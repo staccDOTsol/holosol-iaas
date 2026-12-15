@@ -29,6 +29,10 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_OWNED_UPSTREAMS", value_delimiter = ',')]
     pub owned_upstreams: Vec<String>,
 
+    /// Site endpoint that moves credits from a holosol.xyz key to this server. Needs HOLO_FLEET_TOKEN.
+    #[arg(long, env = "HOLO_SESSION_DRAW_URL")]
+    pub session_draw_url: Option<String>,
+
     /// Lanes that may only use HOLO_OWNED_UPSTREAMS: `solana`, `evm`
     #[arg(long, env = "HOLO_OWNED_ONLY", value_delimiter = ',')]
     pub owned_only: Vec<String>,
