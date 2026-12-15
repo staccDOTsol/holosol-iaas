@@ -5146,90 +5146,9 @@ async function verifyAndSettlePayment(
   const payToEvm = (env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT).toLowerCase();
 
   if (scheme === "batch-settlement" && network === SOLANA_MAINNET_CAIP2) {
-    const channelPda = safeScalarStr(p.channelPda);
-    const payer = safeScalarStr(p.payer);
-    const payee = safeScalarStr(p.payee);
-    const vAsset = safeScalarStr(p.asset);
-    const signature = safeScalarStr(p.signature);
-    if (!channelPda || !payer || !payee || !vAsset || !signature) {
-      return { ok: false, error: "missing voucher fields" };
-    }
-    if (payee !== env.TREASURY_SOL) {
-      return { ok: false, error: "voucher payee does not match treasury" };
-    }
-    if (vAsset !== USDC_MAINNET_MINT && vAsset !== NATIVE_SOL_ASSET) {
-      return { ok: false, error: "unsupported voucher asset" };
-    }
-    let seq: bigint;
-    let cumulative: bigint;
-    let expiryUnix: bigint;
-    try {
-      seq = BigInt(safeScalarStr(p.seq) || "0");
-      cumulative = BigInt(safeScalarStr(p.cumulativeAmount) || "0");
-      expiryUnix = BigInt(safeScalarStr(p.expiryUnix) || "0");
-    } catch {
-      return { ok: false, error: "malformed integer fields in voucher" };
-    }
-    const prev = runtime.voucherSeqByChannel.get(channelPda);
-    if (prev && seq <= prev.seq) {
-      return { ok: false, error: "voucher seq must be strictly monotonic" };
-    }
-    const delta = prev ? cumulative - prev.cumulative : cumulative;
-    const minNeeded =
-      vAsset === USDC_MAINNET_MINT ? BigInt(quote.usdcMicroAmount) : BigInt(quote.solLamportsAmount);
-    if (delta < minNeeded) {
-      return { ok: false, error: "voucher delta below required live dynamic fee" };
-    }
-    let validSig = false;
-    try {
-      validSig = await verifyEd25519Voucher({
-        channelPda,
-        payer,
-        payee,
-        asset: vAsset,
-        seq,
-        cumulativeAmount: cumulative,
-        expiryUnix,
-        signature,
-      });
-    } catch {
-      return { ok: false, error: "malformed voucher encoding" };
-    }
-    if (!validSig) {
-      return { ok: false, error: "invalid or expired Ed25519 voucher signature" };
-    }
-
-    runtime.voucherSeqByChannel.set(channelPda, { seq, cumulative });
-    const unitPrice =
-      vAsset === USDC_MAINNET_MINT ? BigInt(pricing.microUsdcPerCredit) : BigInt(pricing.lamportsPerCredit);
-    const creditsMinted = Math.max(quote.totalCredits, Number(delta / unitPrice));
-    const usdSettled =
-      vAsset === USDC_MAINNET_MINT
-        ? Number(delta) / 1_000_000
-        : (Number(delta) / 1e9) * SOL_USD_REF;
-    if (vAsset === USDC_MAINNET_MINT) {
-      runtime.metrics.usdcMicroSettled += Number(delta);
-    } else {
-      runtime.metrics.solLamportsSettled += Number(delta);
-    }
-    // Derived from the signed voucher, so another server cannot credit it again.
-    const token = "hs_" + sha256HexSync(`holosol-voucher:v1:${channelPda}:${seq}:${signature}`).slice(0, 32);
-    const voucherSession = { token, payer, credits: creditsMinted, createdAtMs: Date.now() };
-    if (usesLedger(env, token)) await createSession(env, runtime, voucherSession);
-    else runtime.sessions.set(token, voucherSession);
-    runtime.metrics.x402Settlements += 1;
-    runtime.metrics.settledRevenueUsd += usdSettled;
-    return {
-      ok: true,
-      settlement: {
-        sessionToken: token,
-        payer,
-        transaction: `voucher:${channelPda}:${seq.toString()}`,
-        network: SOLANA_MAINNET_CAIP2,
-        creditsMinted,
-        usdSettled,
-      },
-    };
+    // A voucher proves who signed it, not that its channel holds any money.
+    // Nothing here can check the deposit, so crediting one gives credits away.
+    return { ok: false, error: "voucher deposit cannot be verified; use an exact payment" };
   }
 
   if (scheme === "exact" && network === ELYSIUM_CAIP2) {
