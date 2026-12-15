@@ -2646,7 +2646,7 @@ const txGrantRef = (chain: string, txId: string) => sha256HexSync(`grant:tx:${ch
  */
 async function txReplayState(
   env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string, token = "", proven = false
-): Promise<{ claimed: boolean; /** Another request is crediting it now. */ busy?: boolean; kvError?: boolean; done?: Extract<PaymentGrantResult, { state: "done" }> }> {
+): Promise<{ claimed: boolean; kvError?: boolean; done?: Extract<PaymentGrantResult, { state: "done" }> }> {
   let grant: PaymentGrantResult | null;
   try {
     grant = await paymentGrant(env, txGrantRef(chain, txId), { token, lease: "peek", proven, strict: true, peek: true });
@@ -2659,8 +2659,7 @@ async function txReplayState(
   // Only the caller who named this key may be told it.
   if (grant?.state === "done") return proven && grant.token === token ? { claimed: true, done: grant } : { claimed: true };
   if (grant?.state === "denied") return { claimed: true };
-  const locked = await isTxAlreadyClaimed(env, runtime, chain, txId);
-  return grant?.state === "busy" ? { ...locked, busy: true } : locked;
+  return isTxAlreadyClaimed(env, runtime, chain, txId);
 }
 
 type TxCredit =
@@ -5185,10 +5184,10 @@ const RECORDS_DOWN: PaymentRefusal = {
   retry: { code: "CLAIM_STORE_UNAVAILABLE", afterSecs: 5 },
 };
 
-const ALREADY_SETTLED: PaymentRefusal = {
+const PAYMENT_USED: PaymentRefusal = {
   ok: false,
-  error: "This payment was already settled. Its credits are on the key from your earlier reply: sessionToken, or the newest pendingToken. Use that key. Pay again only for something new.",
-  retry: { code: "ALREADY_SETTLED" },
+  error: "This payment was already used or is reserved by a claim. Do not pay again for the same purchase. If you claimed it, repeat that claim with the same claimSecret or topUpToken. If a reply gave you a sessionToken or pendingToken, use the newest one. Otherwise contact support with the transaction ID.",
+  retry: { code: "PAYMENT_ALREADY_USED" },
 };
 const CREDITING: PaymentRefusal = {
   ok: false, error: "This payment is being credited. Send it again shortly. Do not pay again.",
@@ -5218,10 +5217,10 @@ async function mintNativeSession(
   });
   if (paid.ok) return { ok: true, token: paid.session.token };
   if (paid.reason === "busy") return CREDITING;
-  if (paid.reason !== "unavailable") return ALREADY_SETTLED;
+  if (paid.reason !== "unavailable") return PAYMENT_USED;
   return paid.pendingToken
     ? { ok: false, retry: { ...RECORDS_DOWN.retry!, pendingToken: paid.pendingToken },
-        error: "Payment records are unavailable. Save pendingToken, then send this same payment again. Do not pay again. If it is refused as already settled, pendingToken holds your credits." }
+        error: "Payment records are unavailable. Save pendingToken, then send this same payment again. Do not pay again. If it is refused as already used, pendingToken holds your credits." }
     : RECORDS_DOWN;
 }
 
@@ -5261,7 +5260,7 @@ async function verifyAndSettlePayment(
       return RECORDS_DOWN;
     }
     if (replayChk.claimed) {
-      return replayChk.busy ? CREDITING : ALREADY_SETTLED;
+      return PAYMENT_USED;
     }
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 6000);
@@ -5349,7 +5348,7 @@ async function verifyAndSettlePayment(
       return RECORDS_DOWN;
     }
     if (replayChk.claimed) {
-      return replayChk.busy ? CREDITING : ALREADY_SETTLED;
+      return PAYMENT_USED;
     }
     const solCandidates = selectSolanaReadCandidates(
       env,
@@ -5374,6 +5373,7 @@ async function verifyAndSettlePayment(
       return { ok: false, error: "payTo mismatch" };
     }
     let txData: {
+      error?: { code?: number };
       result?: {
         blockTime?: number | null;
         meta?: {
@@ -5411,6 +5411,9 @@ async function verifyAndSettlePayment(
       }
     }
     const meta = txData?.result?.meta;
+    if (!meta && (txData as { error?: { code?: number } } | null)?.error?.code === -32602) {
+      return { ok: false, error: "provide a valid Solana transaction signature" };
+    }
     if (!txData || !meta) return UNCONFIRMED;
     if (meta.err !== null) {
       return { ok: false, error: "Solana transaction not confirmed or failed" };

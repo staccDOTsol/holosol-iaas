@@ -1395,7 +1395,8 @@ export function getHolosolMcpToolsList() {
 function mcpPaymentHeaders(response: Response, cors: Record<string, string>) {
   const header = response.status === 402 ? HEADER_PAYMENT_REQUIRED : HEADER_PAYMENT_RESPONSE;
   const value = response.headers.get(header);
-  return value && (response.status === 402 || response.ok) ? { ...cors, [header]: value } : cors;
+  // A paid call that then fails still has a receipt, and only it names the key.
+  return value ? { ...cors, [header]: value } : cors;
 }
 
 export async function handleMcpPost(
@@ -2013,6 +2014,8 @@ export async function handleMcpPost(
             feePerCallUsd: number;
             methodUsageMult: number;
             callerTierMult: number;
+            code?: string;
+            pendingToken?: string;
           };
         };
         freeTrial?: FreeTrial402Offer;
@@ -2029,14 +2032,20 @@ export async function handleMcpPost(
       }
 
       if (isError) {
+        const retryAfter = Number(rpcResp.headers.get("retry-after"));
+        const refusal = rpcResp.status === 503 || rpcResp.status === 409 ? rpcJson.error?.data : undefined;
         const out = {
           ok: false,
           paymentRequired: false,
           httpStatus: rpcResp.status,
           endpoint,
+          ...(typeof refusal?.code === "string" ? { code: refusal.code } : {}),
+          // The only copy of this key. The message tells the payer to save it.
+          ...(typeof refusal?.pendingToken === "string" ? { pendingToken: refusal.pendingToken } : {}),
+          ...(refusal && retryAfter > 0 ? { retryAfterSecs: retryAfter } : {}),
           rpcError: {
             code: rpcJson.error?.code ?? -32603,
-            message: redactSecrets(typeof rpcJson.error?.message === "string" ? rpcJson.error.message : "Invalid upstream RPC response").slice(0, 300),
+            message: redactSecrets(typeof rpcJson.error?.message === "string" ? rpcJson.error.message : "Invalid upstream RPC response").slice(0, 400),
           },
         };
         return Response.json(

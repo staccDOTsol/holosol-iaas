@@ -1011,7 +1011,7 @@ test("an already settled payment is not offered a new price", async () => {
     const { pendingToken } = (await (await send(t.env)).json()) as { pendingToken: string };
     t.objects.fault.match = undefined; later(16_000);
     const r = await send(t.env), body = await r.text();
-    expect([r.status, r.headers.get("payment-required"), JSON.parse(body).code]).toEqual([409, null, "ALREADY_SETTLED"]);
+    expect([r.status, r.headers.get("payment-required"), JSON.parse(body).code]).toEqual([409, null, "PAYMENT_ALREADY_USED"]);
     expect(body).not.toContain("accepts"); expect(body).not.toContain(pendingToken);
     expect(t.keys()).toHaveLength(1);
     Date.now = realNow;
@@ -1037,4 +1037,51 @@ test("a HEAD request never spends a payment", async () => {
     t.env, createEdgeRuntime(), 1, { upstreamPath: "/snapshot.tar.bz2" });
   expect([r.status, r.headers.get("allow")]).toEqual([405, "GET"]); expect(t.keys()).toHaveLength(0);
   expect((await paidSnapshot(t.env)).status).toBe(200);
+});
+
+// The Worker keeps its memory between tests, so each test uses its own transaction.
+const mcpCall = async (env: GatewayEnv, sig: string) => {
+  const payment = btoa(atob(direct).replace(SIG, sig.repeat(88)));
+  const r = await worker.fetch(new Request("https://holosol.xyz/mcp", {
+    method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "payment-signature": payment },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "holosol_rpc_call", arguments: { chain: "solana", method: "getBalance", params: ["EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"] } } }),
+  }), env as unknown as Parameters<typeof worker.fetch>[1]);
+  const out = ((await r.json()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } }).result;
+  const receipt = r.headers.get("payment-response");
+  return { isError: out.isError, ...out.structuredContent, receipt: receipt ? JSON.parse(atob(receipt)) as Record<string, unknown> : null } as Record<string, unknown> & { receipt: Record<string, unknown> | null };
+};
+
+test("a paid MCP call that fails still gives the payer its key", async () => {
+  const t = setup(), good = globalThis.fetch; // The payment is confirmed, but the network call fails.
+  Date.now = () => realNow() - 60_000; // So the servers it marks as down have recovered for later tests.
+  globalThis.fetch = (async (u: unknown, i?: RequestInit) => String(i?.body).includes("getTransaction")
+    ? good(u as string, i) : new Response("down", { status: 500 })) as unknown as typeof fetch;
+  const r = await mcpCall(t.env, "6");
+  expect(r.isError).toBe(true); expect(r.receipt?.sessionToken).toBe(t.keys()[0].token);
+  expect(JSON.stringify({ ...r, receipt: null })).not.toContain(t.keys()[0].token);
+  globalThis.fetch = good; Date.now = realNow;
+  const again = await mcpCall(t.env, "6");
+  expect([again.httpStatus, again.code, again.pendingToken]).toEqual([409, "PAYMENT_ALREADY_USED", undefined]);
+}, 30_000);
+
+test("an unconfirmed MCP payment gives the payer its key, and records being down asks for the same payment", async () => {
+  const t = setup(); t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "after" : undefined;
+  expect(await mcpCall(t.env, "7")).toMatchObject({ isError: true, httpStatus: 503, pendingToken: t.keys()[0].token, retryAfterSecs: 5 });
+  const d = setup(); d.objects.fault.outdated = /^payment-grant:/;
+  const r = await mcpCall(d.env, "8");
+  expect(r).toMatchObject({ isError: true, httpStatus: 503, code: "CLAIM_STORE_UNAVAILABLE" }); expect(r.pendingToken).toBeUndefined();
+}, 30_000);
+
+test("a payment reserved by a claim that failed is not described as credited, and the claim can finish", async () => {
+  const t = setup(); t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "before" : undefined;
+  const claim = () => claimSession(t.env, createEdgeRuntime(), 1, { chain: "solana", txSig: SIG, claimSecret: "ab".repeat(32) });
+  expect((await claim()).ok).toBe(false); t.objects.fault.match = undefined;
+  const r = await paidCall(t.env), body = await r.text();
+  expect(r.status).toBe(409); expect(body).toContain("repeat that claim"); expect(body).not.toContain("hs_");
+  expect((await claim()).ok).toBe(true); expect(t.keys()).toHaveLength(1);
+}, 30_000);
+
+test("a transaction ID the network calls invalid is refused", async () => {
+  const t = setup(); chain = () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Invalid param: WrongSize" } });
+  expect((await paidCall(t.env)).status).toBe(402); expect(t.keys()).toHaveLength(0);
 });
