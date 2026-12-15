@@ -460,7 +460,7 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
     expect(toolNames).toContain("holosol_rpc_quote");
   });
 
-  test("verified Ed25519 voucher forwards and caches subsequent call at 1 cr", async () => {
+  test("a signed voucher with no verifiable deposit gets no service and no credits", async () => {
     const rt = createEdgeRuntime();
     const kp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
     const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
@@ -514,27 +514,10 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
         envWithUpstream,
         rt
       );
-      expect(resp1.status).toBe(200);
-      expect(resp1.headers.get("x-holosol-cache")).toBe("MISS");
-      expect(upstreamCalls).toBe(1);
-
-      const pr1 = decodeHeaderJson<{ sessionToken: string }>(resp1.headers.get(HEADER_PAYMENT_RESPONSE)!);
-      const resp2 = await handleRpcPost(
-        new Request("https://holosol.xyz/rpc", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${pr1.sessionToken}`,
-          },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "getSlot", params: [] }),
-        }),
-        envWithUpstream,
-        rt
-      );
-      expect(resp2.status).toBe(200);
-      expect(resp2.headers.get("x-holosol-cache")).toBe("HIT");
-      expect(resp2.headers.get("x-holosol-credits-charged")).toBe("1");
-      expect(upstreamCalls).toBe(1);
+      expect(resp1.status).toBe(402);
+      expect(resp1.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
+      expect(upstreamCalls).toBe(0);
+      expect(rt.sessions.size).toBe(0);
     } finally {
       globalThis.fetch = origFetch;
     }
