@@ -49,7 +49,10 @@ beforeEach(() => {
     return provider();
   }) as typeof fetch;
 });
-afterEach(() => { globalThis.fetch = original; });
+const realNow = Date.now;
+afterEach(() => { globalThis.fetch = original; Date.now = realNow; });
+// KV can show an old value for a minute, so a key that moved over is copied back after that.
+const settle = async (objects: { alarms(): Promise<void> }) => { Date.now = () => realNow() + 200_000; await objects.alarms(); };
 
 async function claim(env: GatewayEnv, rt: EdgeRuntime, id = ID) {
   const res = await handleStripeClaimGet(
@@ -224,7 +227,8 @@ test("a second read failure cannot erase a balance being topped up", async () =>
     const env = objects ? withObjects(kv, objects) : makeEnv(kv);
     const r = await claim(env, createEdgeRuntime());
     expect(r.status).toBe(200);
-    await objects?.alarms();
+    // The first copy meets the failure and is tried again.
+    if (objects) { await settle(objects); await settle(objects); }
     expect(balance(kv, TOP_UP)).toBe(90_000 + CREDITS);
   }
 });
@@ -285,7 +289,7 @@ test("a failed KV copy does not lose or repeat a credit", async () => {
   for (let i = 0; i < 2; i++) expect((await claim(env, rt)).body.creditsRemaining).toBe(500 + CREDITS);
   expect(balance(kv, TOP_UP)).toBe(500);
   kv.fault.failPut = undefined;
-  await objects.alarms();
+  await settle(objects);
   expect(balance(kv, TOP_UP)).toBe(500 + CREDITS);
 });
 
@@ -297,13 +301,15 @@ test("a credit whose completion was not recorded is not repeated", async () => {
   kv.data.delete("stripe_cs:" + ID); objects.fault.failDone = false;
   const now = Date.now; Date.now = () => now() + 20_000;
   try { await claim(env, createEdgeRuntime()); } finally { Date.now = now; }
+  await settle(objects);
   expect(balance(kv, TOP_UP)).toBe(500 + CREDITS);
 });
 
 test("paying for an expired trial key gives a full paid key", async () => {
-  const kv = store(), token = "hs_trial_fixture_expired_01"; const env = withObjects(kv);
+  const kv = store(), objects = grantObjects(), token = "hs_trial_fixture_expired_01"; const env = withObjects(kv, objects);
   kv.data.set("session:" + token, held(token, 3, { isTrial: true, expiresAtMs: 5 }));
   provider = () => Response.json(paid({ metadata: { top_up_token: token } }));
   expect((await claim(env, createEdgeRuntime())).status).toBe(200);
+  await settle(objects);
   expect(JSON.parse(kv.data.get("session:" + token)!)).toMatchObject({ credits: CREDITS, isTrial: false });
 });

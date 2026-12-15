@@ -12,6 +12,7 @@ import {
   SessionLedgerEntry,
   USDC_MAINNET_MINT,
 } from "./x402";
+import { cardCharge } from "./card-charge";
 import { PREPAID_KEY_TTL_DAYS } from "./pricing";
 import { recordTrialConversionIfApplicable } from "./trial-keys";
 import { paymentGrant, recordRailFunnelDelta } from "./funnel-do";
@@ -1297,21 +1298,70 @@ async function saveSettledStripePi(
   }
 }
 
-/**
- * Charges a single-use card token. Asking again returns the first charge, so a
- * buyer whose credits could not be saved retries without paying twice.
- */
-async function chargeOnce(env: GatewayEnv, chargeId: string, form: Record<string, string>, paidPi?: string) {
-  return paidPi
-    ? stripeApiRequest(env, "GET", `/v1/payment_intents/${encodeURIComponent(paidPi)}`)
-    : stripeApiRequest(env, "POST", "/v1/payment_intents", form, undefined, "holosol:" + chargeId);
-}
+type CardResult =
+  | { ok: true; piId: string; cents: number }
+  | { ok: false; status: number; code: string; error: string; piId?: string };
 
-// A charge that has no key yet, kept for longer than Stripe remembers the request.
-const rememberCharge = (env: GatewayEnv, chargeId: string, piId: string) =>
-  saveSettledStripePi(env, "paid:" + chargeId, { receiptHeader: piId, body: {} });
-const rememberedCharge = async (env: GatewayEnv, chargeId: string) =>
-  (await loadSettledStripePi(env, "paid:" + chargeId))?.receiptHeader;
+/**
+ * Charges one purchase to one card token, once. The purchase is recorded before
+ * the card is charged, so a lost reply is followed up and never charged again.
+ */
+async function chargeCard(
+  env: GatewayEnv, purchaseId: string, by: string, cents: number, form: Record<string, string>
+): Promise<CardResult> {
+  if (!env.STRIPE_SECRET_KEY?.trim()) {
+    return { ok: false, status: 503, code: "stripe_unavailable", error: "Card payments are unavailable. Nothing was charged." };
+  }
+  let known;
+  try {
+    known = await cardCharge(env, purchaseId, { op: "begin", by });
+  } catch {
+    return { ok: false, status: 503, code: "payment_records_unavailable", error: "Payment records are unavailable. This attempt did not charge your card. Send the same request again." };
+  }
+  if (known?.state === "other") {
+    return { ok: false, status: 409, code: "payment_in_progress", error: "A payment for this purchase already started with another card token. Send that same request again." };
+  }
+  if (known?.state === "cancelled") {
+    return { ok: false, status: 409, code: "session_canceled", error: "Canceled session cannot be completed" };
+  }
+  if (known?.state === "stale") {
+    return { ok: false, status: 409, code: "payment_unconfirmed", error: "An earlier payment for this purchase was never confirmed. Contact support before paying again." };
+  }
+  const note = (op: Parameters<typeof cardCharge>[2]) => cardCharge(env, purchaseId, op).catch(() => null);
+  const res = await (known?.piId
+    ? stripeApiRequest(env, "GET", `/v1/payment_intents/${encodeURIComponent(known.piId)}`)
+    : stripeApiRequest(env, "POST", "/v1/payment_intents", {
+        amount: String(cents),
+        currency: "usd",
+        confirm: "true",
+        "automatic_payment_methods[enabled]": "true",
+        "automatic_payment_methods[allow_redirects]": "never",
+        "payment_method_data[type]": "card",
+        ...form,
+      }, undefined, `holosol:${purchaseId}:${by}`)
+  ).catch(() => null);
+  const pi = res?.data ?? {};
+  const piId = known?.piId ?? (typeof pi.id === "string" ? pi.id : "");
+  const got = Number(pi.amount_received);
+  if (res?.ok && piId && pi.status === "succeeded") {
+    await note({ op: "result", by, piId, paid: true });
+    if (String(pi.currency ?? "").toLowerCase() === "usd" && Number.isInteger(got) && got >= cents) return { ok: true, piId, cents: got };
+    return { ok: false, status: 402, code: "stripe_payment_failed", error: "The payment does not match this purchase. Contact support.", piId };
+  }
+  const refusal = (pi.error as { type?: unknown } | undefined)?.type;
+  const declined = res?.ok
+    ? ["requires_payment_method", "requires_action", "requires_confirmation", "canceled"].includes(String(pi.status))
+    : Boolean(res && !known?.piId && res.status >= 400 && res.status < 500 && ![408, 409, 429].includes(res.status) && refusal !== "idempotency_error");
+  if (declined) {
+    await note({ op: "declined", by });
+    return { ok: false, status: 402, code: "stripe_payment_failed", error: safeStripeErrMsg(pi, "Stripe card payment failed") };
+  }
+  if (piId && !known?.piId) await note({ op: "result", by, piId, paid: false });
+  return {
+    ok: false, status: 503, code: "payment_unconfirmed", ...(piId ? { piId } : {}),
+    error: "We could not confirm whether the card was charged. Send this same request again. It will not charge you twice.",
+  };
+}
 
 export async function handleMppPackRequest(
   request: Request,
@@ -1380,13 +1430,26 @@ export async function handleMppPackRequest(
     }
     const cardToken = String(cred.payload.spt ?? cred.payload.shared_payment_granted_token ?? cred.payload.token ?? "").trim();
     const cardChargeId = (cents: number) => `spt_${sha256HexSync(`${cents}:${cardToken}`).slice(0, 24)}`;
-    // Money already taken under this offer is still honoured after it ends.
-    const offered = decodeB64UrlJson<{ amount?: string }>(ch.request);
-    const alreadyCharged = async () => {
-      const id = cardChargeId(Number(offered?.amount ?? 0));
-      return method === "stripe" && Boolean((await rememberedCharge(env, id)) ?? (await loadSettledStripePi(env, id)));
+    // A payment started under this offer is still honoured after it ends.
+    const started = async () => {
+      if (method !== "stripe" || !cardToken) return false;
+      const id = cardChargeId(Number(decodeB64UrlJson<{ amount?: string }>(ch.request ?? "")?.amount ?? 0));
+      const card = await cardCharge(env, id, { op: "peek" });
+      return card?.state === "charging" || card?.state === "paid" || Boolean(await loadSettledStripePi(env, id));
     };
-    if (!Number.isFinite(Date.parse(ch.expires)) || (Date.parse(ch.expires) < Date.now() && !(await alreadyCharged()))) {
+    const endsAt = Date.parse(ch.expires);
+    let usable = endsAt >= Date.now();
+    if (!usable && Number.isFinite(endsAt)) {
+      try {
+        usable = await started();
+      } catch {
+        return new Response(
+          JSON.stringify({ ok: false, code: "payment_records_unavailable", error: "Payment records are unavailable. Send this same request again." }),
+          { status: 503, headers: { ...baseHeaders, "retry-after": "5" } }
+        );
+      }
+    }
+    if (!usable) {
       return new Response(
         JSON.stringify({ ok: false, error: "Expired MPP challenge" }),
         { status: 402, headers: baseHeaders }
@@ -1419,31 +1482,16 @@ export async function handleMppPackRequest(
           headers: { ...baseHeaders, "payment-receipt": existing.receiptHeader },
         });
       }
-      const piRes = await chargeOnce(env, idempKey, {
-        amount: String(signedCents),
-        currency: "usd",
-        confirm: "true",
-        "automatic_payment_methods[enabled]": "true",
-        "automatic_payment_methods[allow_redirects]": "never",
-        "payment_method_data[type]": "card",
+      const charge = await chargeCard(env, idempKey, "spt", signedCents, {
         "payment_method_data[shared_payment_granted_token]": spt,
-      }, await rememberedCharge(env, idempKey));
-      const piCur = String(piRes.data.currency ?? "").trim().toLowerCase();
-      const verifiedCents = Number(piRes.data.amount_received);
-      if (
-        !piRes.ok ||
-        piRes.data.status !== "succeeded" ||
-        piCur !== "usd" ||
-        !Number.isInteger(verifiedCents) ||
-        verifiedCents < signedCents ||
-        verifiedCents <= 0
-      ) {
+      });
+      if (!charge.ok) {
         return new Response(
-          JSON.stringify({ ok: false, error: safeStripeErrMsg(piRes.data, "Stripe SPT charge failed") }),
-          { status: 402, headers: baseHeaders }
+          JSON.stringify({ ok: false, code: charge.code, error: charge.error, ...(charge.piId ? { paymentIntentId: charge.piId } : {}) }),
+          { status: charge.status, headers: { ...baseHeaders, ...(charge.status === 503 ? { "retry-after": "5" } : {}) } }
         );
       }
-      const piId = String(piRes.data.id ?? `pi_${crypto.randomUUID().slice(0, 12)}`);
+      const { piId, cents: verifiedCents } = charge;
       const verifiedUsd = Number((verifiedCents / 100).toFixed(2));
       const verifiedCredits = creditsFromVerifiedUsdCents(verifiedCents);
       const matchedPack = MPP_ALL_PACKS.find((p) => p.cents === verifiedCents);
@@ -1458,7 +1506,6 @@ export async function handleMppPackRequest(
         grantId: "mpp:" + piId,
       }).catch(() => null);
       if (!grant) {
-        await rememberCharge(env, idempKey, piId);
         return new Response(
           JSON.stringify({ ok: false, code: "CLAIM_STORE_UNAVAILABLE", error: "Your card was charged, but the credits could not be saved. Send this same request again. It will not charge you twice.", paymentIntentId: piId }),
           { status: 503, headers: { ...baseHeaders, "retry-after": "5" } }
@@ -2242,12 +2289,24 @@ export async function handleAcpRequest(
     return new Response(JSON.stringify(renderAcpSessionJson(env, sess), null, 2), { status: 200, headers });
   }
 
-  // Money was taken but the key is not saved yet. Only completing again may follow.
-  if (action !== "complete" && request.method === "POST" && sess.status === "ready_for_payment" && sess.paymentIntentId) {
-    return new Response(
-      JSON.stringify({ type: "invalid_request", code: "payment_received", message: "Payment received. Complete this checkout again to get the key." }),
-      { status: 409, headers }
-    );
+  // Once a payment has started, only completing with the same card token may follow.
+  if (action !== "complete" && request.method === "POST" && sess.status === "ready_for_payment") {
+    let card;
+    try {
+      card = await cardCharge(env, sess.id, { op: action === "cancel" ? "cancel" : "peek" });
+    } catch {
+      return new Response(
+        JSON.stringify({ type: "processing_error", code: "payment_records_unavailable", message: "Payment records are unavailable. Send this same request again." }),
+        { status: 503, headers: { ...headers, "retry-after": "5" } }
+      );
+    }
+    if (card?.state === "charging" || card?.state === "paid") {
+      return new Response(
+        JSON.stringify({ type: "invalid_request", code: "payment_started", message: "A payment has started. Complete this checkout again with the same card token." }),
+        { status: 409, headers }
+      );
+    }
+    if (card?.state === "cancelled" && action !== "cancel") sess.status = "canceled";
   }
 
   // POST /acp/checkout_sessions/:id (update)
@@ -2332,39 +2391,19 @@ export async function handleAcpRequest(
       );
     }
 
-    const piRes = await chargeOnce(env, `${sess.id}:${sha256HexSync(spt).slice(0, 24)}`, {
-      amount: String(sess.amountCents),
-      currency: "usd",
-      confirm: "true",
-      "automatic_payment_methods[enabled]": "true",
-      "automatic_payment_methods[allow_redirects]": "never",
-      "payment_method_data[type]": "card",
+    const charge = await chargeCard(env, sess.id, sha256HexSync(`${sess.amountCents}:${spt}`).slice(0, 24), sess.amountCents, {
       "payment_method_data[shared_payment_granted_token]": spt,
       "metadata[acp_session_id]": sess.id,
       "metadata[pack_id]": sess.packId,
       "metadata[credits]": String(sess.credits),
-    }, sess.paymentIntentId);
-    const piCur = String(piRes.data.currency ?? "").trim().toLowerCase();
-    const verifiedCents = Number(piRes.data.amount_received);
-    if (
-      !piRes.ok ||
-      piRes.data.status !== "succeeded" ||
-      piCur !== "usd" ||
-      !Number.isInteger(verifiedCents) ||
-      verifiedCents < sess.amountCents ||
-      verifiedCents <= 0
-    ) {
+    });
+    if (!charge.ok) {
       return new Response(
-        JSON.stringify({
-          type: "payment_error",
-          code: "stripe_payment_failed",
-          message: safeStripeErrMsg(piRes.data, "Stripe SPT PaymentIntent failed"),
-        }),
-        { status: 402, headers }
+        JSON.stringify({ type: charge.status === 402 ? "payment_error" : charge.status === 409 ? "invalid_request" : "processing_error", code: charge.code, message: charge.error }),
+        { status: charge.status, headers: { ...headers, ...(charge.status === 503 ? { "retry-after": "5" } : {}) } }
       );
     }
-
-    const piId = String(piRes.data.id ?? `pi_${crypto.randomUUID().slice(0, 12)}`);
+    const { piId, cents: verifiedCents } = charge;
     const verifiedCredits = creditsFromVerifiedUsdCents(verifiedCents);
     const minted = await mintPrepaidSessionKey({
       env,
@@ -2376,8 +2415,6 @@ export async function handleAcpRequest(
       grantId: "acp:" + piId,
     }).catch(() => null);
     if (!minted) {
-      sess.paymentIntentId = piId;
-      await saveAcpSession(env, sess);
       return new Response(
         JSON.stringify({ type: "processing_error", code: "credits_not_saved", message: "The card was charged, but the key could not be saved. Complete this checkout again. It will not charge twice." }),
         { status: 503, headers: { ...headers, "retry-after": "5" } }

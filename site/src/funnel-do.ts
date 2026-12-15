@@ -1,4 +1,5 @@
 import type { EdgeRuntime, GatewayEnv } from "./x402";
+import { CardCharge } from "./card-charge";
 import { SessionLedger } from "./session-ledger";
 
 export interface DurableObjectStubLike {
@@ -21,6 +22,7 @@ interface DurableObjectStorageLike {
   get?<T = unknown>(key: string): Promise<T | undefined>;
   put?(entries: Record<string, unknown>): Promise<void>;
   put?(key: string, value: unknown): Promise<void>;
+  delete?(key: string): Promise<unknown>;
   getAlarm?(): Promise<number | null>;
   setAlarm?(atMs: number): Promise<void>;
 }
@@ -430,15 +432,17 @@ export class HolosolFunnelDO {
   private memGrants = new Map<string, string>();
 
   private readonly ledger: SessionLedger;
+  private readonly card: CardCharge;
 
   constructor(state: DurableObjectStateLike, env?: Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV">) {
     this.state = state;
     this.ledger = new SessionLedger(state, env);
+    this.card = new CardCharge(state);
   }
 
   /** Only key ledgers set alarms. */
-  alarm(): Promise<void> {
-    return this.ledger.alarm();
+  async alarm(): Promise<void> {
+    if (!(await this.card.alarm())) await this.ledger.alarm();
   }
 
   private ensureSqlTables(): boolean {
@@ -754,7 +758,8 @@ export class HolosolFunnelDO {
       return Response.json(res, { status: 200 });
     }
     if (request.method === "POST" && url.pathname === "/ledger") return this.ledger.handle(request);
-    if (request.method === "POST" && url.pathname === "/payment-grant") {
+    if (request.method === "POST" && url.pathname === "/card-charge") return this.card.handle(request);
+    if (request.method === "POST" && (url.pathname === "/payment-grant" || url.pathname === "/tx-grant")) {
       const body = (await request.json().catch(() => null)) as PaymentGrantRequest | null;
       if (!body || typeof body.ref !== "string" || !body.ref || typeof body.token !== "string" || typeof body.lease !== "string" || !body.lease || typeof body.nowMs !== "number") {
         return Response.json({ ok: false, error: "invalid grant" }, { status: 400 });
@@ -791,7 +796,9 @@ export async function paymentGrant(
     if (attempt) await new Promise((r) => setTimeout(r, 150 * attempt));
     try {
       const stub = env.FUNNEL_DO.get(env.FUNNEL_DO.idFromName("payment-grant:" + grantRef));
-      const res = await stub.fetch("https://funnel-do/payment-grant", {
+      // An object still running the older release would ignore `strict` and name
+      // the key. It does not know this path, so it refuses instead.
+      const res = await stub.fetch(`https://funnel-do/${req.strict ? "tx-grant" : "payment-grant"}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...req, ref: grantRef, nowMs: Date.now() }),

@@ -164,7 +164,7 @@ test("a top-up by the old release during the switch is kept, even if KV served a
   expect((await load(t.env))!.credits).toBe(20_090);
   expect((await load(t.env))!.credits).toBe(20_090);
   const u = setup(); u.old.write(100, 5); await spend(u.env, 10); u.old.write(20_100, 50);
-  await u.objects.alarms();
+  later(91_000); await u.objects.alarms();
   expect(u.copy()!.credits).toBe(20_090);
 });
 
@@ -176,31 +176,36 @@ test("the first copy waits until KV can no longer be serving an old value", asyn
 
 test("rollback and roll forward keep every charge and top-up exactly once", async () => {
   const t = setup(); t.old.write(1_000, 5);
-  await spend(t.env, 100); await pay(t.env, "new-release", 500); await t.objects.alarms();
+  await spend(t.env, 100); await pay(t.env, "new-release", 500);
+  const day = (n: number) => { Date.now = () => realNow() + n * 100_000; };
+  day(1); await t.objects.alarms();
   expect(t.copy()!.credits).toBe(1_400);
   // Roll back: the old code spends and sells from the KV copy.
   const s = (await loadSessionByToken(t.old.env, t.old.runtime, KEY))!;
   expect(s.credits).toBe(1_400);
-  Date.now = () => realNow() + 5_000;
+  day(2);
   await debitSession(t.old.env, t.old.runtime, s, 50);
-  Date.now = () => realNow() + 6_000;
+  day(3);
   await mintPrepaidSessionKey({ env: t.old.env, runtime: t.old.runtime, credits: 2_000, usd: 1, sourceChain: "x", payerLabel: "p", topUpToken: KEY });
   // Roll forward.
-  t.objects.restart(); Date.now = () => realNow() + 9_000;
+  t.objects.restart(); day(4);
   expect((await load(t.env))!.credits).toBe(3_350);
-  await spend(t.env, 50); await t.objects.alarms();
+  await spend(t.env, 50); day(5); await t.objects.alarms();
   expect(t.copy()!.credits).toBe(3_300);
   expect((await pay(t.env, "new-release", 500)).applied).toBe(false);
 });
 
-test("a purchase is copied to KV at once, so a rollback never hides it", async () => {
+test("a new key is copied to KV at once, and a top-up as soon as KV is settled", async () => {
+  const n = setup(); await pay(n.env, "first", 20_000);
+  expect(n.copy()!.credits).toBe(20_000);
   const t = setup(); t.old.write(100, 5);
-  await pay(t.env, "topup", 20_000);
+  await pay(t.env, "early", 1); expect(t.copy()!.credits).toBe(100);
+  later(91_000); await pay(t.env, "topup", 19_999);
   expect(t.copy()!.credits).toBe(20_100);
 });
 
 test("a charge right after a purchase reaches KV within seconds", async () => {
-  const t = setup(); t.old.write(100, 5); await pay(t.env, "topup", 900); await spend(t.env, 1);
+  const t = setup(); await pay(t.env, "topup", 1_000); await spend(t.env, 1);
   expect(t.objects.objects.get("session:" + KEY)!.alarmAt! - Date.now()).toBeLessThanOrEqual(2_000);
   await t.objects.alarms();
   expect(t.copy()!.credits).toBe(999);
@@ -211,7 +216,7 @@ test("a failed copy retries after a restart with the newest balance", async () =
   await pay(t.env, "topup", 900); await spend(t.env, 1);
   expect(t.copy()!.credits).toBe(100);
   t.objects.restart(); t.fault.put = undefined;
-  await t.objects.alarms(); await t.objects.alarms();
+  later(200_000); await t.objects.alarms(); later(200_000); await t.objects.alarms();
   expect(t.copy()!.credits).toBe(999);
 });
 
@@ -362,8 +367,9 @@ test("random outages never lose, repeat or invent a credit", async () => {
     const credits = (await load(t.env))!.credits;
     // A charge whose four replies were all lost may have applied. It is never applied twice.
     expect([seed, credits <= total, credits >= total - 7 * unsure.length]).toEqual([seed, true, true]);
-    await t.objects.alarms(); await t.objects.alarms();
+    later(200_000); await t.objects.alarms(); later(200_000); await t.objects.alarms();
     expect(t.copy()!.credits).toBe(credits);
+    Date.now = realNow;
   }
 }, 60_000);
 
@@ -651,6 +657,7 @@ test("an agent checkout charged during an outage completes on retry, and cannot 
     expect([name, first.status]).toEqual([name, 503]);
     mend(t);
     expect((await card.acp(at + "/cancel")).status).toBe(409);
+    expect((await card.acp(at + "/complete", { payment_data: { token: "spt_fixture_other" } })).status).toBe(409);
     expect((await card.acp(at, { items: [{ id: "scale", quantity: 1 }] })).status).toBe(409);
     for (let i = 0; i < 2; i++) {
       const done = await card.acp(at + "/complete", token);
@@ -690,3 +697,221 @@ test("claims of made-up transactions store nothing", async () => {
   }
   expect(t.data.size).toBe(0);
 });
+
+// --- While Cloudflare is still updating objects ------------------------------
+
+const CALLERS = [{}, { claimSecret: SECRET }, { claimSecret: "cd".repeat(32) }];
+
+test("an object that is not updated yet refuses claims, names no key, and loses nothing", async () => {
+  for (const kind of [/^payment-grant:/, /^session:/]) for (const over of CALLERS) {
+    const t = setup(); t.objects.fault.outdated = kind;
+    const refused = await t.claim(over);
+    expect(refused).toMatchObject({ ok: false, status: 503 });
+    expect(refused).not.toHaveProperty("token");
+    expect(t.keys()).toHaveLength(0);
+    t.objects.fault.outdated = undefined; later(16_000);
+    expect(await t.claim(over)).toMatchObject({ ok: true, creditsRemaining: 20_000 });
+    expect(t.keys()).toHaveLength(1);
+    Date.now = realNow;
+  }
+}, 60_000);
+
+test("a credited payment names its key only to the caller who named it", async () => {
+  const t = setup(); const mine = await t.claim({ claimSecret: SECRET }); if (!mine.ok) throw new Error(mine.error);
+  for (const outdated of [undefined, /^payment-grant:/]) for (const over of [{}, { claimSecret: "cd".repeat(32) }]) {
+    t.objects.fault.outdated = outdated;
+    expect(JSON.stringify(await t.claim(over))).not.toContain(mine.token);
+  }
+  t.objects.fault.outdated = undefined;
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: true, token: mine.token });
+}, 30_000);
+
+test("one payment fills one key when the older release also handles it", async () => {
+  const t = setup(); t.fault.put = /./;
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: false, status: 503 });
+  t.fault.put = undefined;
+  const old = await claimSession(t.old.env, t.old.runtime, 1, { chain: "solana", txSig: SIG });
+  expect(old.ok).toBe(true);
+  later(16_000);
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: false, code: "REPLAY_REJECTED" });
+  expect(t.keys()).toHaveLength(0);
+});
+
+test("the ledger's own lock does not block its retry", async () => {
+  const t = setup(); t.objects.fault.match = (n) => n.startsWith("session:") ? "before" : undefined;
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: false, status: 503 });
+  t.objects.fault.match = undefined; later(16_000);
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: true, creditsRemaining: 20_000 });
+}, 20_000);
+
+test("balances stay exact when a KV write lands but is reported as failed", async () => {
+  const t = setup(); t.old.write(100, 5); await load(t.env);
+  later(100_000);
+  const put = t.kv.put; t.kv.put = async (k: string, v: string) => { await put(k, v); if (k.startsWith("session:")) throw new Error("reply lost"); };
+  await pay(t.env, "topup", 20_000);
+  expect(t.copy()!.credits).toBe(20_100);
+  t.kv.put = put; later(100_000);
+  const s = (await loadSessionByToken(t.old.env, createEdgeRuntime(), KEY))!;
+  await debitSession(t.old.env, t.old.runtime, s, 1);
+  later(100_000); t.objects.restart();
+  for (let i = 0; i < 3; i++) expect((await load(t.env))!.credits).toBe(20_099);
+  later(100_000); await t.objects.alarms();
+  expect(t.copy()!.credits).toBe(20_099);
+});
+
+test("a sale by the older release survives a KV that still shows the old balance", async () => {
+  for (const op of ["pay", "spend"] as const) {
+    const t = setup(); t.old.write(1_000, 5); await load(t.env);
+    later(100_000); await spend(t.env, 1); later(100_000); await t.objects.alarms();
+    expect(t.copy()!.credits).toBe(999);
+    // The older release sells 20,000, then this one starts again.
+    const before = t.data.get("session:" + KEY)!; later(100_000);
+    await mintPrepaidSessionKey({ env: t.old.env, runtime: createEdgeRuntime(), credits: 20_000, usd: 1, sourceChain: "x", payerLabel: "p", topUpToken: KEY });
+    const sold = t.data.get("session:" + KEY)!;
+    t.objects.restart(); t.data.set("session:" + KEY, before);
+    if (op === "pay") await pay(t.env, "second", 100); else await spend(t.env, 100);
+    await t.objects.alarms();
+    expect(t.data.get("session:" + KEY)).toBe(before);
+    t.data.set("session:" + KEY, sold); later(91_000); await t.objects.alarms();
+    expect([op, t.copy()!.credits]).toEqual([op, op === "pay" ? 21_099 : 20_899]);
+    expect((await load(t.env))!.credits).toBe(op === "pay" ? 21_099 : 20_899);
+    Date.now = realNow;
+  }
+});
+
+// --- Payments sent through a payment service ---------------------------------
+
+const sponsored = (agoSecs: number) => () => {
+  const bal = (accountIndex: number, owner: string, amount: string) => ({ accountIndex, owner, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount } });
+  return Response.json({ jsonrpc: "2.0", id: 1, result: { blockTime: Math.floor(Date.now() / 1000) - agoSecs,
+    meta: { err: null, preBalances: [], postBalances: [], preTokenBalances: [bal(2, "buyer", "1000000")], postTokenBalances: [bal(2, "buyer", "0"), bal(1, TREASURY, "1000000")] },
+    transaction: { message: { accountKeys: ["service", "treasury-ata", "buyer-ata"] } } } });
+};
+
+test("a payment sent by a payment service waits before it can become credits, and is never lost", async () => {
+  const t = setup(); chain = sponsored(5);
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: false, status: 503, code: "PAYMENT_SETTLING" });
+  expect(t.keys()).toHaveLength(0);
+  chain = sponsored(121);
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: true, creditsRemaining: 20_000 });
+});
+
+test("a payment the buyer sent is credited without waiting", async () => {
+  const t = setup();
+  chain = () => Response.json({ jsonrpc: "2.0", id: 1, result: { blockTime: Math.floor(Date.now() / 1000) - 5, meta: { err: null, preBalances: [], postBalances: [],
+    preTokenBalances: [{ accountIndex: 2, owner: "buyer", mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }],
+    postTokenBalances: [{ accountIndex: 1, owner: TREASURY, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }] },
+    transaction: { message: { accountKeys: ["buyer", "ata", "buyer-ata"] } } } });
+  expect(await t.claim()).toMatchObject({ ok: true, creditsRemaining: 20_000 });
+});
+
+test("a snapshot paid on chain charges its price and returns the key with the rest", async () => {
+  for (const status of [200, 500]) {
+    const t = setup();
+    globalThis.fetch = (async (_: unknown, i?: RequestInit) => String(i?.body).includes("getTransaction") ? usdc(1_000_000)
+      : new Response("SNAPSHOT", { status })) as unknown as typeof fetch;
+    const r = await handleSnapshotEdgeRequest(new Request("https://holosol.xyz/snapshot.tar.bz2", { headers: { "payment-signature": direct } }),
+      t.env, createEdgeRuntime(), 1, { upstreamPath: "/snapshot.tar.bz2" });
+    expect(r.status).toBe(status);
+    const left = t.keys()[0].credits, receipt = receiptOf(r)!;
+    expect(receipt).toMatchObject({ sessionToken: t.keys()[0].token, creditsRemaining: left });
+    expect(left + Number(receipt.creditsCharged)).toBe(20_000);
+    expect(Number(receipt.creditsCharged) > 0).toBe(status === 200);
+  }
+});
+
+test("a claim whose result is unknown gives its caller the key that may hold the credits", async () => {
+  const t = setup(); t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "after" : undefined;
+  const r = await t.claim(); if (r.ok) throw new Error("expected a retry");
+  expect(r).toMatchObject({ status: 503, pendingToken: t.keys()[0].token });
+  t.objects.fault.match = undefined;
+  expect((await loadSessionByToken(t.env, createEdgeRuntime(), r.pendingToken!))!.credits).toBe(20_000);
+  later(16_000);
+  expect(JSON.stringify(await t.claim())).not.toContain(r.pendingToken!);
+  expect(t.keys()).toHaveLength(1);
+  const u = setup(); u.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "after" : undefined;
+  expect(await u.claim({ claimSecret: SECRET })).not.toHaveProperty("pendingToken");
+}, 30_000);
+
+// --- Card purchases whose reply is lost ----------------------------------------
+
+const loseCardReply = () => {
+  const real = globalThis.fetch; let lost = false;
+  globalThis.fetch = (async (u: unknown, i?: RequestInit) => {
+    const r = await real(u as string, i);
+    if (!lost && i?.method === "POST" && String(i.body).includes("shared_payment_granted_token")) { lost = true; throw new Error("reply lost"); }
+    return r;
+  }) as unknown as typeof fetch;
+};
+
+test("an agent checkout whose card reply is lost is charged once and delivers one key", async () => {
+  const t = setup(); const card = cardFixture(t);
+  const at = "/" + (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+  const mine = { payment_data: { token: "spt_fixture_000001" } }, other = { payment_data: { token: "spt_fixture_000002" } };
+  loseCardReply();
+  expect((await card.acp(at + "/complete", mine)).status).toBe(503);
+  expect((await card.acp(at + "/complete", other)).status).toBe(409);
+  expect((await card.acp(at + "/cancel")).status).toBe(409);
+  expect((await card.acp(at, { items: [{ id: "scale", quantity: 1 }] })).status).toBe(409);
+  expect((await card.acp(at + "/complete", mine)).body.status).toBe("completed");
+  expect([card.charges.size, t.keys().length, t.keys()[0].credits]).toEqual([1, 1, 20_000]);
+}, 20_000);
+
+test("simultaneous completions with different cards charge one card", async () => {
+  const t = setup(); const card = cardFixture(t);
+  const at = "/" + (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+  const all = await Promise.all(["1", "2", "3"].map((n) => card.acp(at + "/complete", { payment_data: { token: "spt_fixture_00000" + n } })));
+  expect(all.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+  expect([card.charges.size, t.keys().length]).toEqual([1, 1]);
+});
+
+test("a declined card charges nothing and leaves the checkout open to another", async () => {
+  const t = setup(); const card = cardFixture(t), good = globalThis.fetch;
+  const at = "/" + (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+  globalThis.fetch = (async () => Response.json({ error: { type: "card_error", message: "declined" } }, { status: 402 })) as unknown as typeof fetch;
+  expect((await card.acp(at + "/complete", { payment_data: { token: "spt_fixture_000001" } })).status).toBe(402);
+  globalThis.fetch = good;
+  expect((await card.acp(at + "/complete", { payment_data: { token: "spt_fixture_000002" } })).body.status).toBe("completed");
+  expect(card.charges.size).toBe(1);
+});
+
+test("a cancelled checkout charges nothing, even before KV shows it, and is later forgotten", async () => {
+  const t = setup(); const card = cardFixture(t);
+  const id = (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+  const name = [...t.data.keys()].find((k) => k.includes(id))!, open = t.data.get(name)!;
+  expect((await card.acp(`/${id}/cancel`)).body.status).toBe("canceled");
+  t.data.set(name, open);
+  expect((await card.acp(`/${id}/complete`, { payment_data: { token: "spt_fixture_000001" } })).status).toBe(409);
+  expect(card.charges.size).toBe(0);
+  await t.objects.alarms();
+  expect(t.objects.objects.get("card-charge:" + id)!.data.size).toBe(0);
+});
+
+test("a card pack whose reply is lost is honoured after its offer ends, on any server, with KV down", async () => {
+  const t = setup(); const card = cardFixture(t), ch = await card.challenge();
+  t.fault.get = t.fault.put = /./; loseCardReply();
+  expect((await card.mpp(ch)).status).toBe(503);
+  t.fault.get = t.fault.put = undefined; later(11 * 60_000);
+  expect((await card.mpp(ch)).status).toBe(200);
+  expect([card.charges.size, t.keys().length, t.keys()[0].credits]).toEqual([1, 1, 20_000]);
+});
+
+test("an unconfirmed card payment is never sent again after Stripe has forgotten it", async () => {
+  const t = setup(); const card = cardFixture(t), ch = await card.challenge();
+  loseCardReply(); expect((await card.mpp(ch)).status).toBe(503);
+  later(24 * 3_600_000); card.charges.clear();
+  expect(await card.mpp(ch)).toMatchObject({ status: 409, body: { code: "payment_unconfirmed" } });
+  expect(card.charges.size).toBe(0);
+});
+
+test("no card is charged while payment records are unavailable or not updated yet", async () => {
+  for (const outdated of [undefined, /^card-charge:/]) {
+    const t = setup(); const card = cardFixture(t), ch = await card.challenge();
+    const at = "/" + (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+    if (outdated) t.objects.fault.outdated = outdated; else t.objects.fault.down = true;
+    expect((await card.mpp(ch)).status).toBe(503);
+    expect((await card.acp(at + "/complete", { payment_data: { token: "spt_fixture_000001" } })).status).toBe(503);
+    expect((await card.acp(at + "/cancel")).status).toBe(503);
+    expect(card.charges.size).toBe(0);
+  }
+}, 20_000);

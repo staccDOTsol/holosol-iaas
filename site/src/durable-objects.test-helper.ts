@@ -11,13 +11,16 @@ export function fakeObjects(kv?: unknown) {
   const objects = new Map<string, Slot>();
   const ns = {
     kv,
-    fault: {} as { down?: boolean; match?: (name: string, path: string, body: string) => "before" | "after" | undefined },
+    fault: {} as { down?: boolean; outdated?: RegExp; match?: (name: string, path: string, body: string) => "before" | "after" | undefined },
     objects,
     idFromName: (name: string) => name,
     get: (id: unknown) => ({
       fetch: async (url: RequestInfo | URL, init?: RequestInit) => {
         const name = String(id);
-        const kind = ns.fault.down ? "before" : ns.fault.match?.(name, new URL(String(url)).pathname, String(init?.body ?? ""));
+        const path = new URL(String(url)).pathname;
+        // An object that Cloudflare has not updated yet knows only the old paths.
+        if (ns.fault.outdated?.test(name) && /^\/(ledger|tx-grant|card-charge)$/.test(path)) return new Response("Not Found", { status: 404 });
+        const kind = ns.fault.down ? "before" : ns.fault.match?.(name, path, String(init?.body ?? ""));
         if (kind === "before") throw new Error("object unavailable");
         if (!objects.has(name)) objects.set(name, ns.start(new Map(), new Database(":memory:"), null));
         const res = await objects.get(name)!.object.fetch(new Request(url, init));
@@ -41,6 +44,7 @@ export function fakeObjects(kv?: unknown) {
             live();
             for (const [key, val] of typeof k === "string" ? [[k, v] as const] : Object.entries(k)) data.set(key, structuredClone(val));
           },
+          delete: async (k: string) => { live(); return data.delete(k); },
           getAlarm: async () => slot.alarmAt,
           setAlarm: async (at: number) => { live(); slot.alarmAt = at; },
         },

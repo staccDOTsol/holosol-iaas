@@ -39,9 +39,15 @@ type Reply =
 interface LedgerRecord {
   session: SessionLedgerEntry;
   rev: number;
-  /** Revision and content of the last copy known to be in KV. */
+  /** Revision of the last copy known to be in KV. */
   copiedRev: number;
-  base: { credits: number; updatedAtMs: number };
+  /** No copy before this time. */
+  copyAfterMs?: number;
+  /**
+   * What KV held at each revision offered to it, saved before the write because
+   * its acknowledgement can be lost. 0 is what an older release wrote itself.
+   */
+  sent: Record<number, { credits: number; updatedAtMs: number }>;
 }
 
 /** Payment `by` attempt. Zero credits marks a payment this key may never take. */
@@ -56,10 +62,17 @@ const PERIODS = 5;
 const COPY_DELAY_MS = 2_000;
 // The caller waits this long for the KV copy. It finishes by itself after that.
 const COPY_WAIT_MS = 1_500;
-// KV can serve an old value for a minute. Until then a copy could overwrite a
-// balance that the previous release wrote just before the switch.
-const IMPORT_HOLD_MS = 90_000;
+// KV can serve an old value for a minute. An older release may have written just
+// before this object started, so no copy may overwrite KV until that is visible.
+const START_HOLD_MS = 90_000;
+const SENT_KEPT = 12;
+// An older release keeps grantRefs, so this says which copy it started from.
+const COPY_MARK = "copy:";
 const COPY_RETRY_MS = 10_000;
+
+const markOf = (kv: SessionLedgerEntry) =>
+  Number((kv.grantRefs ?? []).filter((r) => r.startsWith(COPY_MARK)).pop()?.slice(COPY_MARK.length) ?? 0);
+const withoutMarks = (refs: string[] | undefined) => (refs ?? []).filter((r) => !r.startsWith(COPY_MARK));
 
 const whole = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
 
@@ -68,6 +81,7 @@ export class SessionLedger {
   private tail: Promise<unknown> = Promise.resolve();
   private memory = new Map<string, unknown>();
   private copying: Promise<void> | null = null;
+  private holdUntilMs: number | null = null;
 
   constructor(
     private readonly state: DurableObjectStateLike,
@@ -100,8 +114,9 @@ export class SessionLedger {
     }
     const result = await this.locked(() => this.apply(req)).catch(() => null);
     if (!result) return Response.json({ error: "ledger failed" }, { status: 500 });
-    const { reply, copy } = result;
-    if (copy === "now") {
+    const { reply, copy, copyAfterMs } = result;
+    if (copyAfterMs > Date.now()) await this.wake(copyAfterMs);
+    else if (copy === "now") {
       // Backs up the copy, and must not delay the copy of a charge that follows.
       await this.wake(req.nowMs + COPY_DELAY_MS);
       await Promise.race([this.copyToKv(req.nowMs), new Promise((r) => setTimeout(r, COPY_WAIT_MS))]);
@@ -109,22 +124,22 @@ export class SessionLedger {
     return Response.json(reply);
   }
 
-  private async apply(req: Request_): Promise<{ reply: Reply; copy?: "now" | number }> {
+  private async apply(req: Request_): Promise<{ reply: Reply; copy?: "now" | number; copyAfterMs: number }> {
+    this.holdUntilMs ??= Date.now() + START_HOLD_MS;
     let rec = await this.get<LedgerRecord>(KEY);
     if ((rec && rec.session.token !== req.token) || (req.kv && req.kv.token !== req.token)) {
       throw new Error("ledger holds a different key");
     }
     let changed = false;
-    let hold = 0;
     if (!rec) {
-      if (req.kv === undefined) return { reply: { state: "need-kv" } };
+      if (req.kv === undefined) return { reply: { state: "need-kv" }, copyAfterMs: 0 };
       if (req.kv) {
         rec = {
-          session: req.kv, rev: 1, copiedRev: 0,
-          base: { credits: req.kv.credits, updatedAtMs: req.kv.updatedAtMs ?? req.kv.createdAtMs },
+          session: { ...req.kv, ...(req.kv.grantRefs ? { grantRefs: withoutMarks(req.kv.grantRefs) } : {}) },
+          rev: 1, copiedRev: 0,
+          sent: { [markOf(req.kv)]: { credits: req.kv.credits, updatedAtMs: req.kv.updatedAtMs ?? req.kv.createdAtMs } },
         };
         changed = true;
-        hold = IMPORT_HOLD_MS;
       }
     } else if (req.kv) {
       changed = adoptOlderRelease(rec, req.kv);
@@ -133,19 +148,24 @@ export class SessionLedger {
     const write: Record<string, unknown> = {};
     const finish = async (reply: Reply, copy?: "now" | number) => {
       if (changed && rec) {
+        rec.copyAfterMs = Math.max(rec.copyAfterMs ?? 0, this.holdUntilMs ?? 0);
         rec.rev += 1;
         rec.session.updatedAtMs = Math.max(req.nowMs, (rec.session.updatedAtMs ?? 0) + 1);
         await this.put({ ...write, [KEY]: rec });
-        return { reply, copy: copy ?? (hold || COPY_DELAY_MS) };
+        return { reply, copy: copy ?? COPY_DELAY_MS, copyAfterMs: rec.copyAfterMs };
       }
-      return { reply };
+      return { reply, copyAfterMs: 0 };
     };
     const expired = rec && typeof rec.session.expiresAtMs === "number" && rec.session.expiresAtMs <= req.nowMs;
-    const fresh = (session: SessionLedgerEntry, credits: number): LedgerRecord => ({
-      session: { ...session, token: req.token, credits },
-      rev: rec?.rev ?? 0, copiedRev: rec?.copiedRev ?? 0,
-      base: rec?.base ?? { credits: 0, updatedAtMs: 0 },
-    });
+    const fresh = (session: SessionLedgerEntry, credits: number): LedgerRecord => {
+      // No older release can have written a key that did not exist.
+      if (!rec) this.holdUntilMs = 0;
+      return {
+        session: { ...session, token: req.token, credits },
+        rev: rec?.rev ?? 0, copiedRev: rec?.copiedRev ?? 0,
+        sent: rec?.sent ?? { 0: { credits: 0, updatedAtMs: 0 } },
+      };
+    };
 
     if (req.op === "create") {
       if (rec) return finish(expired ? { state: "missing" } : { state: "ok", session: rec.session, applied: false });
@@ -228,6 +248,7 @@ export class SessionLedger {
     if (!kv) return;
     const first = await this.get<LedgerRecord>(KEY);
     if (!first || first.rev === first.copiedRev) return;
+    if ((first.copyAfterMs ?? 0) > Date.now()) return this.wake(first.copyAfterMs!);
     const name = SESSION_KV_PREFIX + first.session.token;
     const held = parseSessionEntry(await kv.get(name));
     const rec = await this.locked(async () => {
@@ -235,18 +256,21 @@ export class SessionLedger {
       if (held && adoptOlderRelease(r, held)) {
         r.rev += 1;
         r.session.updatedAtMs = Math.max(nowMs, (r.session.updatedAtMs ?? 0) + 1);
-        await this.put({ [KEY]: r });
       }
+      r.sent[r.rev] = { credits: r.session.credits, updatedAtMs: r.session.updatedAtMs ?? nowMs };
+      const copies = Object.keys(r.sent).map(Number).filter((n) => n > 0).sort((a, b) => b - a);
+      for (const old of copies.slice(SENT_KEPT)) delete r.sent[old];
+      await this.put({ [KEY]: r });
       return r;
     });
     const s = rec.session;
     if (typeof s.expiresAtMs !== "number" || s.expiresAtMs > nowMs) {
-      await kv.put(name, JSON.stringify({ ...s, ledgerRev: rec.rev }), { expirationTtl: sessionKvTtlSecs(s, nowMs) });
+      const grantRefs = [...(s.grantRefs ?? []).slice(-49), COPY_MARK + rec.rev];
+      await kv.put(name, JSON.stringify({ ...s, grantRefs, ledgerRev: rec.rev }), { expirationTtl: sessionKvTtlSecs(s, nowMs) });
     }
     const behind = await this.locked(async () => {
       const r = (await this.get<LedgerRecord>(KEY))!;
       r.copiedRev = rec.rev;
-      r.base = { credits: s.credits, updatedAtMs: s.updatedAtMs ?? nowMs };
       await this.put({ [KEY]: r });
       return r.rev !== rec.rev;
     });
@@ -256,14 +280,16 @@ export class SessionLedger {
 
 /**
  * A KV record without ledgerRev was written by a release that predates this
- * ledger, during the switch or after a rollback. Apply only what it changed.
+ * ledger, during the switch or after a rollback. Apply only what it changed
+ * since the copy it started from.
  */
 function adoptOlderRelease(rec: LedgerRecord, kv: SessionLedgerEntry): boolean {
   if (kv.ledgerRev !== undefined || kv.token !== rec.session.token) return false;
-  if ((kv.updatedAtMs ?? 0) <= rec.base.updatedAtMs) return false;
+  const mark = markOf(kv), from = rec.sent[mark];
+  if (!from || (kv.updatedAtMs ?? 0) <= from.updatedAtMs) return false;
   const s = rec.session;
-  s.credits = Math.max(0, s.credits + kv.credits - rec.base.credits);
-  s.grantRefs = [...new Set([...(s.grantRefs ?? []), ...(kv.grantRefs ?? [])])].slice(-50);
+  s.credits = Math.max(0, s.credits + kv.credits - from.credits);
+  s.grantRefs = [...new Set([...(s.grantRefs ?? []), ...withoutMarks(kv.grantRefs)])].slice(-50);
   for (const f of ["usdDeposited", "totalDepositedUsd"] as const) {
     if ((kv[f] ?? 0) > (s[f] ?? 0)) s[f] = kv[f];
   }
@@ -271,7 +297,7 @@ function adoptOlderRelease(rec: LedgerRecord, kv: SessionLedgerEntry): boolean {
     s.isTrial = false;
     delete s.expiresAtMs;
   }
-  rec.base = { credits: kv.credits, updatedAtMs: kv.updatedAtMs ?? 0 };
+  rec.sent[mark] = { credits: kv.credits, updatedAtMs: kv.updatedAtMs ?? 0 };
   return true;
 }
 

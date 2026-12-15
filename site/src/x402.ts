@@ -2396,11 +2396,16 @@ export interface ClaimSessionResult {
   idempotent?: true;
 }
 
+/** Longer than a facilitator may take to settle (8 s) and the lock to be saved. */
+const FACILITATED_CLAIM_WAIT_SECS = 120;
+
 export interface ClaimSessionError {
   ok: false;
   status: number;
   error: string;
   code?: string;
+  /** Key of an attempt whose result is unknown. Only the caller who made it sees this. */
+  pendingToken?: string;
   treasurySol?: string;
   treasuryUsdcAta?: string;
   treasuryUsdtAta?: string;
@@ -2614,6 +2619,15 @@ async function lockFacilitatedTx(
   ]);
 }
 
+/** A lock that no ledger claim wrote means the payment was used without its record. */
+async function lockedElsewhere(env: GatewayEnv, chain: string, txId: string): Promise<boolean> {
+  const kv = env.HOLOSOL_TELEMETRY_KV;
+  if (!kv) return false;
+  const raw = (await kv.get(`${CLAIMED_TX_KV_PREFIX}${chain}:${txId}`)) ??
+    (chain === "solana" ? await kv.get(`${CLAIMED_TX_KV_PREFIX}${txId}`) : null);
+  return raw !== null && !raw.includes('"ledger":1');
+}
+
 const txGrantRef = (chain: string, txId: string) => sha256HexSync(`grant:tx:${chain}:${txId}`).slice(0, 32);
 
 /**
@@ -2630,15 +2644,18 @@ async function txReplayState(
   } catch {
     return { claimed: false, kvError: true };
   }
-  if (grant?.state === "open") return { claimed: false };
-  if (grant?.state === "done") return { claimed: true, done: grant };
+  if (grant?.state === "open") {
+    return lockedElsewhere(env, chain, txId).then((claimed) => ({ claimed }), () => ({ claimed: false, kvError: true }));
+  }
+  // Only the caller who named this key may be told it.
+  if (grant?.state === "done") return proven && grant.token === token ? { claimed: true, done: grant } : { claimed: true };
   if (grant?.state === "denied") return { claimed: true };
   return isTxAlreadyClaimed(env, runtime, chain, txId);
 }
 
 type TxCredit =
   | { ok: true; session: SessionLedgerEntry; credited: number; applied: boolean }
-  | { ok: false; reason: "claimed" | "busy" | "unavailable" };
+  | { ok: false; reason: "claimed" | "busy" | "unavailable"; /** May hold the credits. */ pendingToken?: string };
 
 /**
  * Credits one verified transaction to one key, once, on every server. Any
@@ -2663,16 +2680,18 @@ async function creditTransaction(
   if (grant?.state === "busy") return { ok: false, reason: "busy" };
   if (!grant || grant.state !== "grant") return { ok: false, reason: "claimed" };
   const release = () => paymentGrant(env, ref, { ...ask, release: true }).catch(() => null);
-  if (!(await lockClaimedTxInKv(env, runtime, chain, txId, p.lock, true))) {
+  const elsewhere = await lockedElsewhere(env, chain, txId).catch(() => null);
+  if (elsewhere !== false || !(await lockClaimedTxInKv(env, runtime, chain, txId, { ...p.lock, ledger: 1 }, true))) {
     await release();
-    return { ok: false, reason: "unavailable" };
+    return { ok: false, reason: elsewhere ? "claimed" : "unavailable" };
   }
+  let asked = false;
   try {
     if (grant.token !== p.token) {
       // An earlier attempt that proved nothing stopped before recording its
       // result. If its key was credited, this caller must not learn the key. If
       // not, close it to this payment and use the caller's own.
-      const earlier = await ledgerVoid(env, runtime, grant.token, ref);
+      const earlier = grant.token ? await ledgerVoid(env, runtime, grant.token, ref) : null;
       if (earlier) {
         await paymentGrant(env, ref, { ...ask, remaining: earlier.credits }).catch(() => null);
         return { ok: false, reason: "claimed" };
@@ -2680,6 +2699,7 @@ async function creditTransaction(
       const moved = await paymentGrant(env, ref, { ...ask, replace: true });
       if (moved?.state !== "grant" || moved.token !== p.token) return { ok: false, reason: "busy" };
     }
+    asked = true;
     const paid = await ledgerPay(env, runtime, p.token, {
       ref, credits: p.credits, usd: p.usd, usdField: "usdDeposited", create: p.create,
     });
@@ -2693,7 +2713,8 @@ async function creditTransaction(
     return { ok: true, session: paid.session, credited: paid.credited, applied: paid.applied };
   } catch {
     await release();
-    return { ok: false, reason: "unavailable" };
+    // The credit may have landed on a key this caller was never told.
+    return { ok: false, reason: "unavailable", ...(asked && !p.proven ? { pendingToken: p.token } : {}) };
   }
 }
 
@@ -2833,6 +2854,8 @@ export async function claimSession(
     let assetSymbol = "";
     let payer = isSolana ? "solana-payer" : "evm-payer";
     let usdCredited = 0;
+    /** Set when someone other than the token's owner submitted the payment. */
+    let submittedForPayerAt = 0;
     let deltaMicroUsdcToMetric = 0;
     let deltaLamportsToMetric = 0;
     let deltaNoflowersWeiToMetric = 0n;
@@ -2941,6 +2964,9 @@ export async function claimSession(
         ...(meta.loadedAddresses?.readonly ?? []),
       ];
       payer = staticKeys[0] || "solana-payer";
+      const after = new Map((meta.postTokenBalances ?? []).map((b) => [b.accountIndex, BigInt(b.uiTokenAmount?.amount ?? "0")]));
+      if ((meta.preTokenBalances ?? []).some((b) => b.owner && b.owner !== staticKeys[0] &&
+        BigInt(b.uiTokenAmount?.amount ?? "0") > (after.get(b.accountIndex) ?? 0n))) submittedForPayerAt = blockTime;
 
       const solStables: Array<{ symbol: "USDC" | "USDT" | "USDG"; mint: string; ata: string; decimals: number }> = [
         { symbol: "USDC", mint: USDC_MAINNET_MINT, ata: TREASURY_USDC_ATA, decimals: 6 },
@@ -3192,6 +3218,7 @@ export async function claimSession(
 
         const amt = parseHexBigIntStrict(log.data);
         if (amt <= 0n) continue;
+        if (fromAddr !== String(receipt.from ?? txObj?.from ?? "").toLowerCase()) submittedForPayerAt = blockTsUnix;
 
         if (spec.symbol === "NOFLOWERS") {
           usdCredited += Number(amt) / NOFLOWERS_WEI_PER_USD;
@@ -3229,6 +3256,16 @@ export async function claimSession(
       rail = `${canonicalChain}:${matchedParts.map((s) => s.toLowerCase()).join("+")}`;
     }
 
+    // A payment service submits the transaction, then tells us. Until then the
+    // payment may be buying a call, and must not buy credits as well. After that
+    // a payer whose call never arrived can still claim it.
+    if (submittedForPayerAt && nowUnix - submittedForPayerAt < FACILITATED_CLAIM_WAIT_SECS) {
+      return {
+        ok: false, status: 503, code: "PAYMENT_SETTLING",
+        error: "This payment was sent through a payment service and may still be buying a call. Claim it again in two minutes. Do not pay again.",
+      };
+    }
+
     const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
     const creditsMinted = Math.floor(usdCredited / pricing.liveUsdPerCredit);
     if (creditsMinted < 1) {
@@ -3258,7 +3295,9 @@ export async function claimSession(
       });
       if (!credit.ok) {
         return credit.reason === "unavailable"
-          ? { ok: false, status: 503, error: "Payment records are unavailable. Retry the same transaction. Do not pay again.", code: "CLAIM_STORE_UNAVAILABLE" }
+          ? { ok: false, status: 503, code: "CLAIM_STORE_UNAVAILABLE", ...(credit.pendingToken
+              ? { error: "Payment records are unavailable. Save pendingToken, then retry the same transaction. Do not pay again. If the retry says it was already claimed, pendingToken holds your credits.", pendingToken: credit.pendingToken }
+              : { error: "Payment records are unavailable. Retry the same transaction. Do not pay again." }) }
           : credit.reason === "busy"
             ? { ok: false, status: 409, error: "tx claim already in progress", code: "REPLAY_IN_FLIGHT" }
             : { ok: false, status: 409, error: "tx already claimed; only the claimSecret or topUpToken it was claimed with returns the key", code: "REPLAY_REJECTED" };
@@ -5133,7 +5172,8 @@ async function mintNativeSession(
   return {
     ok: false,
     error: paid.reason === "unavailable"
-      ? "payment records unavailable; retry the same payment"
+      ? "payment records unavailable; retry the same payment" +
+        (paid.pendingToken ? `. If it is refused as already settled, session key ${paid.pendingToken} holds the credits` : "")
       : "transaction already settled",
   };
 }
@@ -8714,9 +8754,25 @@ export async function handleSnapshotEdgeRequest(
       nativeReceipt
     );
   }
+  let paidSession: SessionLedgerEntry | null = null;
+  if (nativeReceipt) {
+    // The payment went onto a new key, so the snapshot is charged to that key.
+    try {
+      paidSession = await loadSessionByToken(env, runtime, String(nativeReceipt.sessionToken));
+      if (!paidSession || !(await debitSession(env, runtime, paidSession, snapCredits, true))) throw new SessionStoreUnavailable();
+    } catch {
+      return withFailedCallReceipt(
+        Response.json({ error: "Balance service unavailable. Your credits are on the key in PAYMENT-RESPONSE." },
+          { status: 503, headers: { "access-control-allow-origin": "*", "retry-after": "5" } }),
+        nativeReceipt
+      );
+    }
+    settleCreditsRem = paidSession.credits;
+  }
   fwdHeaders.set("x-holosol-fleet-token", fleetToken);
   fwdHeaders.set("authorization", `Bearer ${fleetToken}`);
   const payResp = {
+    ...(nativeReceipt ? { sessionToken: nativeReceipt.sessionToken } : {}),
     success: true,
     transaction: settleTx,
     network: settleNet,
@@ -8729,5 +8785,9 @@ export async function handleSnapshotEdgeRequest(
     "x-holosol-credits-charged": String(snapCredits),
     "x-holosol-credits-remaining": String(settleCreditsRem),
   });
-  return sent.status >= 400 ? withFailedCallReceipt(sent, nativeReceipt) : sent;
+  if (sent.status < 400 || !paidSession || !nativeReceipt) return sent;
+  const refunded = await refundSession(env, runtime, paidSession, snapCredits).then(() => true, () => false);
+  return withFailedCallReceipt(sent, {
+    ...nativeReceipt, creditsRemaining: paidSession.credits, ...(refunded ? {} : { creditsCharged: snapCredits }),
+  });
 }
