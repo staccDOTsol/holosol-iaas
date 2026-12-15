@@ -24,7 +24,7 @@ struct FinalizedBlock: Sendable {
 }
 
 enum CheckFailure: Error, Equatable {
-    case unavailable, limited, inconsistent, stale, timeout, offline
+    case unavailable, limited, noFreeRead, inconsistent, stale, timeout, offline
 }
 
 enum Evidence {
@@ -105,6 +105,7 @@ enum Evidence {
     }
 
     private static func validated(_ reply: RPCReply, id: String) throws -> (Any, [String: String]) {
+        if reply.status == 402 { throw CheckFailure.noFreeRead }
         if reply.status == 429 { throw CheckFailure.limited }
         guard reply.status == 200, reply.body.count <= maximumBytes else { throw CheckFailure.unavailable }
         var headers: [String: String] = [:]

@@ -6,27 +6,41 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 import vm from "node:vm";
 
-const source=readFileSync("src/x402.ts","utf8");
-assert.equal(createHash("sha256").update(source).digest("hex"),
-  "438f955e4602eb07c26000d06bf013f10261d733fc4e57e385dfd13311cee05b");
-const lines=(i,j)=>source.split("\n").slice(i-1,j).join("\n").replace(/^export /gm,"");
+// Reads the real Worker source. Regions are found by unique text, so an edit
+// inside one is tested and a moved or renamed boundary stops the run.
+const workerPath=process.env.HOLOSOL_WORKER_SOURCE??new URL("../../site/src/x402.ts",import.meta.url);
+const source=readFileSync(workerPath,"utf8");
+console.log("worker sha256 "+createHash("sha256").update(source).digest("hex"));
+const region=(from,to,after=0)=>{
+ const i=source.indexOf(from,after);
+ assert.ok(i>=0,"missing: "+from);
+ if(!after) assert.equal(source.indexOf(from,i+1),-1,"ambiguous: "+from);
+ const j=source.indexOf(to,i+from.length);
+ assert.ok(j>i,"missing: "+to);
+ return source.slice(i,j).replace(/^export /gm,"");
+};
+const handler=source.indexOf("// Free 5-call first-contact dev trial");
+assert.ok(handler>0);
 // Only the opt-in tests, method list, trial quota branch and HTTP response
 // builder run. No upstream, KV, billing or telemetry. Ineligible calls stop
 // before challenge creation. A 402 body must never become a test dependency.
 const code=[
- lines(61,73),lines(458,459),lines(476,482),
+ region("function hasExplicitTrialOptIn(","export const JSONRPC_ERR_PAYMENT_REQUIRED"),
+ region("export const FREE_TRIAL_LIMIT","export const DROPOFF_ACTIVE_WINDOW_MS"),
+ region("export const SOLANA_TRIAL_READ_METHODS","export const EVM_TRIAL_READ_METHODS"),
  `const TRIAL_KV_PREFIX='fixture/', getTrialClientIpHash=()=>'local',getColoEdgeCache=()=>null;
    async function run(request,runtime,reqs,external,available,nowMs,responseBody) {
     const env={},authorizedByInternalKey=false,activeSession=null,pendingFacilitatorSettle=null;
     const classification={bucket:external?'external':'internal'},upstreamUrl=available;
     const isEvmRoute=false,wasSynthesizedEmptyProbe=false,isBatch=reqs.length!==1;
     const plainUrlToken=false,hasAnyPaymentOrAuth=false;`,
- lines(6642,6741),
+ region("let isDevTrial = false;","if (!authorizedByInternalKey && !activeSession && !pendingFacilitatorSettle && !isDevTrial) {",handler),
  `if(!isDevTrial) return null;
    const isTrialSession=false,cacheHit=false,resolvedPlaneLabel='local',payResp=null;
    const pricing={liveUsdPerCredit:0},getRuntimeTopEvHeader=()=>'unused',autoChunks=0;
    const resolvedShardPlane=null,quote={methodUsageMult:1,callerTierMult:1};`,
- lines(7163,7164),lines(7331,7369),"run"
+ region("const creditsCharged = isDevTrial","if (pendingFacilitatorSettle)",handler),
+ region("const outHeaders: Record<string, string> = {","export async function handleArenaAllocatePost",handler),"run"
 ].join("\n");
 const rpc=vm.runInNewContext(stripTypeScriptTypes(code),{Request,Response},
  {timeout:1000,contextCodeGeneration:{strings:false,wasm:false}});
@@ -40,7 +54,8 @@ const invoke=({runtime={trialUsage:new Map()},method="getLatestBlockhash",id=1,
 test("Only an eligible anonymous request gets the trial path",async()=>{
  for(const option of [{headers:{}},{external:false},{available:false},{count:2},
    {method:"getGenesisHash"},{method:"getBlock"},
-   {headers:{"x-holosol-trial":"1","x-holosol-app":"internal"}}]){
+   {headers:{"x-holosol-trial":"1","x-holosol-app":"internal"}},
+   {headers:{"x-holosol-trial":"1","user-agent":"holosol-probe/1"}}]){
    assert.equal(await invoke(option),null);
  }
 });

@@ -6,6 +6,9 @@ protocol Transport: Sendable {
 
 // One ephemeral session per call. Never negotiate authentication or follow a redirect.
 final class PublicHTTPS: NSObject, Transport, URLSessionTaskDelegate {
+    private let protocols: [AnyClass]?
+    init(protocols: [AnyClass]? = nil) { self.protocols = protocols }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
@@ -33,11 +36,13 @@ final class PublicHTTPS: NSObject, Transport, URLSessionTaskDelegate {
         config.timeoutIntervalForRequest = 7
         config.timeoutIntervalForResource = 9
         config.waitsForConnectivity = false
+        if let protocols { config.protocolClasses = protocols }
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (stream, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, http.url == url else { throw CheckFailure.unavailable }
         // Do not consume error bodies, including payment offers.
+        if http.statusCode == 402 { throw CheckFailure.noFreeRead }
         if http.statusCode == 429 { throw CheckFailure.limited }
         guard http.statusCode == 200, http.mimeType == "application/json",
               http.expectedContentLength <= Int64(Evidence.maximumBytes) else { throw CheckFailure.unavailable }
@@ -67,7 +72,9 @@ struct Receipt: Identifiable, Sendable {
 
 struct MonitorRPC: Sendable {
     static let holosol = URL(string: "https://holosol.xyz/rpc")!
-    static let solana = URL(string: "https://api.mainnet-beta.solana.com")!
+    // Keep the trailing slash. URLSession reports the response URL with it, and
+    // PublicHTTPS accepts a reply only from the exact URL it asked for.
+    static let solana = URL(string: "https://api.mainnet-beta.solana.com/")!
     let transport: any Transport
 
     private func request(_ method: String, params: [Any], id: String) throws -> URLRequest {

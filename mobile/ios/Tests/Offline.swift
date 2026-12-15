@@ -32,8 +32,8 @@ private actor Capture: Transport {
     func send(_ request: URLRequest) async throws -> RPCReply {
         let index = ids.count
         let methods = ["getLatestBlockhash", "getGenesisHash", "getBlock"]
-        let paths = ["https://holosol.xyz/rpc", "https://api.mainnet-beta.solana.com",
-                     "https://api.mainnet-beta.solana.com"]
+        let paths = ["https://holosol.xyz/rpc", "https://api.mainnet-beta.solana.com/",
+                     "https://api.mainnet-beta.solana.com/"]
         guard index < 3, let body = request.httpBody, body.count < 2048,
               let json = try JSONSerialization.jsonObject(with: body) as? [String: Any],
               let id = json["id"] as? String, !id.isEmpty, !ids.contains(id),

@@ -27,7 +27,7 @@ aab=Holosol-1.0-unsigned.aab
 "$TOOLS/zipalign" -c 4 "$apk"
 "$TOOLS/aapt2" dump badging "$apk"
 "$AAPT" compile --dir "$SOURCE/res" -o proto.zip
-"$AAPT" link --proto-format -I "$android" --manifest "$SOURCE/AndroidManifest.xml" --java generated-proto -o base-proto.apk proto.zip
+"$AAPT" link --proto-format --exclude-sources -I "$android" --manifest "$SOURCE/AndroidManifest.xml" --java generated-proto -o base-proto.apk proto.zip
 cmp generated/xyz/holosol/rpc/R.java generated-proto/xyz/holosol/rpc/R.java
 unzip -q base-proto.apk -d base
 mkdir base/manifest base/dex
@@ -46,5 +46,9 @@ for artifact in "$apk" "$aab"; do
   unzip -tq "$artifact"
   unzip -Z1 "$artifact"
   if unzip -Z1 "$artifact" | grep -Ei '(assets/|tests/|fixture|sample|META-INF/|[.]pem$|[.]jks$|[.]keystore$|[.]so$)'; then exit 1; fi
+done
+# A bundle must not carry the builder's file paths.
+for entry in base/resources.pb base/dex/classes.dex base/manifest/AndroidManifest.xml; do
+  if unzip -p "$aab" "$entry" | grep -aq '/Users/'; then echo "Local path in $entry" >&2; exit 1; fi
 done
 shasum -a 256 "$apk" "$aab"

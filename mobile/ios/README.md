@@ -32,4 +32,4 @@ The script makes a private build directory, denies networking, restricts writes 
 
 ## Review boundaries
 
-The device build uses the Xcode compilers directly. The IDE project was syntax-checked separately. No simulator, device, live RPC, Apple account, signing, upload or store process ran. The tests validate requests and responses in memory. They cannot establish provider availability, on-device appearance, real TLS behavior or distribution readiness.
+The device build uses the Xcode compilers directly. The IDE project was syntax-checked separately. No physical device, Apple account, signing, upload or store process ran. The tests validate requests and responses in memory. They cannot establish provider availability, on-device appearance, real TLS behavior or distribution readiness.

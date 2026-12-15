@@ -12,7 +12,7 @@ actor Circuit: Transport {
         let i = calls
         calls += 1
         precondition(i < 3 && request.httpMethod == "POST")
-        precondition(request.url?.absoluteString == (i == 0 ? "https://holosol.xyz/rpc" : "https://api.mainnet-beta.solana.com"))
+        precondition(request.url?.absoluteString == (i == 0 ? "https://holosol.xyz/rpc" : "https://api.mainnet-beta.solana.com/"))
         precondition(request.value(forHTTPHeaderField:"X-Holosol-Trial") == (i == 0 ? "1" : nil))
         precondition(!request.httpShouldHandleCookies)
         for name in ["Authorization","Cookie","X-Payment","Payment-Signature","X-Holosol-Session"] {

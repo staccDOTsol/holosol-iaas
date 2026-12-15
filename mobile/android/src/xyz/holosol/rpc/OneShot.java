@@ -27,6 +27,9 @@ import javax.net.ssl.SSLSocketFactory;
  * Trust and hostname checks use the platform TLS implementation.
  */
 final class OneShot implements Monitor.Transport, Closeable {
+    /** The server answered, but has no read to give right now. */
+    static final class Limited extends IOException {}
+
     private static final int MAX_BYTES = 65536;
     private volatile boolean closed;
     private volatile Socket active;
@@ -85,6 +88,7 @@ final class OneShot implements Monitor.Transport, Closeable {
     static Monitor.Reply read(InputStream stream) throws IOException {
         // Never inspect a payment challenge, redirect or error response body.
         String status = line(stream, 512);
+        if (status.matches("HTTP/1\\.[01] (402|429)( .*)?")) throw new Limited();
         check(status.matches("HTTP/1\\.[01] 200( .*)?"));
         InputStream in = new BufferedInputStream(stream);
         Map<String,List<String>> headers = new LinkedHashMap<>();

@@ -53,6 +53,7 @@ private extension CheckFailure {
         case .offline: "No connection. Check your network."
         case .timeout: "A source took too long to respond."
         case .limited: "A source reached its request limit. Try again later."
+        case .noFreeRead: "No free read is available right now. Try again later."
         case .inconsistent: "The two sources could not confirm the same finalized block."
         case .stale: "This block is outside the verification window."
         case .unavailable: "The free check could not be completed."
@@ -66,6 +67,7 @@ private struct MonitorScreen: View {
     @LocalState private var failure: CheckFailure?
     @LocalState private var history: [Receipt] = []
     @LocalState private var selected: Receipt?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
@@ -80,6 +82,8 @@ private struct MonitorScreen: View {
                 TimelineView(.periodic(from: .now, by: 1)) { tick in
                     overview(now: tick.date)
                 }
+                // At accessibility sizes a pinned disclosure would cover the result.
+                if typeSize.isAccessibilitySize { disclosure }
                 receiptList
             }
             .padding(.horizontal, 20)
@@ -137,10 +141,14 @@ private struct MonitorScreen: View {
         .overlay(RoundedRectangle(cornerRadius: 24).stroke(Theme.mint.opacity(0.18)))
     }
 
+    private var disclosure: some View {
+        Text("Uses one free Holosol read when available. Cross-checks with Solana’s public RPC. No payments.")
+            .font(.footnote).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+    }
+
     private var action: some View {
         VStack(spacing: 13) {
-            Text("Uses one free Holosol read when available. Cross-checks with Solana’s public RPC. No payments.")
-                .font(.footnote).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            if !typeSize.isAccessibilitySize { disclosure }
             Button {
                 Task { await check() }
             } label: {
@@ -192,7 +200,12 @@ private struct MonitorScreen: View {
         busy = true
         result = nil
         failure = nil
-        defer { busy = false }
+        defer {
+            busy = false
+            let spoken = result.map { "Verified. Slot \($0.observation.slot)" }
+                ?? "Unavailable. \((failure ?? .unavailable).message)"
+            AccessibilityNotification.Announcement(spoken).post()
+        }
         do {
             let receipt = try await MonitorRPC(transport: PublicHTTPS()).check()
             guard receipt.block.fresh(at: Date()) else { throw CheckFailure.stale }

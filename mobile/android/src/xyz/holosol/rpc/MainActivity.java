@@ -38,6 +38,8 @@ public final class MainActivity extends Activity {
     private static final int WARN = 0xffffbf88;
     private static final int FILL = -1, WRAP = -2;
     private static final int MAX_RECEIPTS = 5;
+    private static final String UNVERIFIED = "No verified result. A free read may have been used.";
+    private static final String LIMITED = "No free read is available right now. Try again later.";
     private static final Monitor.Clock TIME = new Monitor.Clock() {
         public long wallSeconds() { return System.currentTimeMillis() / 1000; }
         public long monotonicMs() { return SystemClock.elapsedRealtime(); }
@@ -54,7 +56,7 @@ public final class MainActivity extends Activity {
         if (current != null) {
             current.close();
             current = null;
-            unavailable();
+            unavailable(UNVERIFIED);
         }
     };
     private final Runnable expire = this::idle;
@@ -145,8 +147,8 @@ public final class MainActivity extends Activity {
         show("SOLANA  /  FINALIZED SLOT", "Ready", "Tap to check mainnet and verify the block.", MINT);
     }
 
-    private void unavailable() {
-        show("SOLANA  /  MAINNET", "Unavailable", "No verified result. A free read may have been used.", WARN);
+    private void unavailable(String reason) {
+        show("SOLANA  /  MAINNET", "Unavailable", reason, WARN);
     }
 
     private void show(String label, String number, String line, int accent) {
@@ -172,22 +174,24 @@ public final class MainActivity extends Activity {
         io.execute(() -> {
             try {
                 Monitor.Receipt receipt = Monitor.check(job, TIME);
-                ui.post(() -> finishCheck(job, receipt));
+                ui.post(() -> finishCheck(job, receipt, null));
+            } catch (OneShot.Limited limited) {
+                ui.post(() -> finishCheck(job, null, LIMITED));
             } catch (IOException | RuntimeException failure) {
-                ui.post(() -> finishCheck(job, null));
+                ui.post(() -> finishCheck(job, null, UNVERIFIED));
             } finally {
                 job.close();
             }
         });
     }
 
-    private void finishCheck(OneShot job, Monitor.Receipt r) {
+    private void finishCheck(OneShot job, Monitor.Receipt r, String reason) {
         if (current != job) return;
         current = null;
         ui.removeCallbacks(timeout);
         long now = TIME.wallSeconds();
         if (r == null || now - r.blockTime > 120 || now - r.blockTime < -15) {
-            unavailable();
+            unavailable(reason == null ? UNVERIFIED : reason);
             return;
         }
         receipts.add(0, r);
@@ -250,7 +254,7 @@ public final class MainActivity extends Activity {
         if (current != null) {
             current.close();
             current = null;
-            unavailable();
+            unavailable(UNVERIFIED);
         } else idle();
         super.onPause();
     }

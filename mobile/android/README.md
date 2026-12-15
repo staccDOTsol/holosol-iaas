@@ -44,10 +44,10 @@ Two clean builds produced byte-identical unsigned APKs and AABs. **132 offline a
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `Holosol-1.0-unsigned.apk` | 19,824 | `1d343d2f01495d35485b2d156428d5e97a6a79d1c10d3271ba32074b05df339f` |
-| `Holosol-1.0-unsigned.aab` | 19,436 | `846deb7df5aaaf7d3aeda205a91071a26f0f8398c5859889fd369d4db6e2976d` |
+| `Holosol-1.0-unsigned.apk` | 20,191 | `8994119a5163b05fff8cb578f277d04718a530b9fab576e15db3704525150048` |
+| `Holosol-1.0-unsigned.aab` | 19,638 | `1ad32eb8dc90b771d21d7d4377e1e6b1811a48e6c943b2ffb406133702fe5be0` |
 
-The APK has five entries covering its manifest, vector, adaptive icon, resource table and DEX. The AAB has their equivalents plus bundle configuration. Both DEX files have SHA-256 `c48b614eda0b1ffd7d87290eb0085342566c779cc14e8b079edd5ccb4c72ced6`. The compiled class list contains the application, generated resources and compiler helpers. The archives exclude tests, sample assets, native libraries and credentials. The app disables backup and cleartext traffic.
+The APK has five entries covering its manifest, vector, adaptive icon, resource table and DEX. The AAB has their equivalents plus bundle configuration. Both archives carry the same DEX bytes. The compiled class list contains the application, generated resources and compiler helpers. The archives exclude tests, sample assets, native libraries and credentials. The app disables backup and cleartext traffic.
 
 ## Release limits
 
