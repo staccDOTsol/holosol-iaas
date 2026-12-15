@@ -8,6 +8,8 @@ import {
   refreshFacilitatorSupported,
   verifyWithFacilitatorPool,
 } from "./facilitators";
+import { ledgerCreate, ledgerDebit, ledgerPay, ledgerRead, ledgerRefund, usesLedger } from "./session-ledger";
+import { sha256HexSync } from "./stripe-commerce";
 import { buildOpenRpcDocument } from "./protocols-2026";
 import {
   build402FreeTrialOffer,
@@ -16,6 +18,8 @@ import {
   type FreeTrial402Offer,
 } from "./trial-keys";
 import {
+  paymentGrant,
+  type PaymentGrantResult,
   createEmptyRailFunnelCounters,
   recordRailFunnelDelta,
   type CumulativeRailFunnelCounters,
@@ -720,6 +724,8 @@ export interface SessionLedgerEntry {
   expiresAtMs?: number;
   /** Payments already credited here. Saved with the credits so a retry cannot apply one twice. */
   grantRefs?: string[];
+  /** Set on KV copies written by the key ledger. Absent on anything an older release wrote. */
+  ledgerRev?: number;
 }
 
 interface CacheEntry {
@@ -2196,6 +2202,7 @@ export function parseSessionEntry(raw: string | null): SessionLedgerEntry | null
       ...(typeof parsed.isTrial === "boolean" ? { isTrial: parsed.isTrial } : {}),
       ...(typeof parsed.expiresAtMs === "number" ? { expiresAtMs: parsed.expiresAtMs } : {}),
       ...(Array.isArray(parsed.grantRefs) ? { grantRefs: parsed.grantRefs.filter((r) => typeof r === "string") } : {}),
+      ...(typeof parsed.ledgerRev === "number" ? { ledgerRev: parsed.ledgerRev } : {}),
     };
   } catch {
     return null;
@@ -2209,6 +2216,7 @@ export async function loadSessionByToken(
 ): Promise<SessionLedgerEntry | null> {
   const clean = token.trim();
   if (!clean) return null;
+  if (usesLedger(env, clean)) return rememberSession(runtime, clean, await ledgerRead(env, runtime, clean));
   const candidates: SessionLedgerEntry[] = [];
   const mem = runtime.sessions.get(clean);
   if (mem) candidates.push(mem);
@@ -2257,6 +2265,54 @@ export async function loadSessionByToken(
   return best;
 }
 
+function rememberSession(runtime: EdgeRuntime, token: string, session: SessionLedgerEntry | null) {
+  runtime.sessions.delete(token);
+  if (!session) return null;
+  if (runtime.sessions.size >= 2000) {
+    const oldest = runtime.sessions.keys().next().value;
+    if (oldest) runtime.sessions.delete(oldest);
+  }
+  runtime.sessions.set(token, session);
+  return session;
+}
+
+/** Takes credits, or returns false and leaves the real balance in `session`. */
+export async function debitSession(
+  env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number, clamp = false
+): Promise<boolean> {
+  if (usesLedger(env, session.token)) return ledgerDebit(env, runtime, session, credits, clamp);
+  if (!clamp && session.credits < credits) return false;
+  session.credits = Math.max(0, session.credits - credits);
+  await saveSessionToKv(env, session);
+  return true;
+}
+
+export async function refundSession(
+  env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number
+): Promise<void> {
+  if (usesLedger(env, session.token)) return ledgerRefund(env, runtime, session, credits);
+  session.credits += credits;
+  await saveSessionToKv(env, session);
+}
+
+/** Stores a new key. With the ledger, an existing key is returned untouched. */
+export async function createSession(
+  env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry
+): Promise<SessionLedgerEntry | null> {
+  if (usesLedger(env, session.token)) {
+    return rememberSession(runtime, session.token, await ledgerCreate(env, runtime, session));
+  }
+  runtime.sessions.set(session.token, session);
+  await saveSessionToKv(env, session);
+  return session;
+}
+
+export function sessionKvTtlSecs(session: SessionLedgerEntry, nowMs: number): number {
+  return session.isTrial || typeof session.expiresAtMs === "number"
+    ? Math.max(60, Math.min(86_400, Math.ceil(((session.expiresAtMs ?? nowMs + 86_400_000) - nowMs) / 1000)))
+    : SESSION_KV_TTL_SECS;
+}
+
 /** Resolves false when the durable copy was not written. */
 export async function saveSessionToKv(
   env: GatewayEnv,
@@ -2264,13 +2320,12 @@ export async function saveSessionToKv(
 ): Promise<boolean> {
   const nowMs = Date.now();
   session.updatedAtMs = nowMs;
+  // This write does not come from the ledger, so it must not claim to.
+  delete session.ledgerRev;
   const body = JSON.stringify(session);
   const ops: Promise<unknown>[] = [];
   let saved = true;
-  const kvTtlSecs =
-    session.isTrial || typeof session.expiresAtMs === "number"
-      ? Math.max(60, Math.min(86_400, Math.ceil(((session.expiresAtMs ?? nowMs + 86_400_000) - nowMs) / 1000)))
-      : SESSION_KV_TTL_SECS;
+  const kvTtlSecs = sessionKvTtlSecs(session, nowMs);
   const edgeMaxAge = Math.min(300, kvTtlSecs);
   const edgeCache = getColoEdgeCache();
   if (edgeCache) {
@@ -2312,6 +2367,8 @@ export interface ClaimSessionInput {
   txHash?: string;
   signature?: string;
   topUpToken?: string;
+  /** Random value the payer keeps. Repeating it returns the same key. */
+  claimSecret?: string;
   origin?: string;
   request?: Request;
 }
@@ -2336,6 +2393,7 @@ export interface ClaimSessionResult {
   ttlDays: number;
   topUpEndpoint: string;
   note: string;
+  idempotent?: true;
 }
 
 export interface ClaimSessionError {
@@ -2530,10 +2588,86 @@ async function lockClaimedTxInKv(
         { expirationTtl: CLAIMED_TX_KV_TTL_SECS }
       );
     } catch {
-      if (failClosed) return false;
+      if (failClosed) {
+        // Nothing was recorded, so the same transaction must stay usable.
+        runtime.settledTxs.delete(replayKey);
+        runtime.settledTxs.delete(canonicalTxId);
+        return false;
+      }
     }
   }
   return true;
+}
+
+const txGrantRef = (chain: string, txId: string) => sha256HexSync(`grant:tx:${chain}:${txId}`).slice(0, 32);
+
+/**
+ * Asks the transaction's own record first. A started but uncredited claim stays
+ * open, even though its KV lock exists. Transactions from before these records
+ * existed have only the KV lock.
+ */
+async function txReplayState(
+  env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string, token = "", proven = false
+): Promise<{ claimed: boolean; kvError?: boolean; done?: Extract<PaymentGrantResult, { state: "done" }> }> {
+  let grant: PaymentGrantResult | null;
+  try {
+    grant = await paymentGrant(env, txGrantRef(chain, txId), { token, lease: "peek", proven, strict: true, peek: true });
+  } catch {
+    return { claimed: false, kvError: true };
+  }
+  if (grant?.state === "open") return { claimed: false };
+  if (grant?.state === "done") return { claimed: true, done: grant };
+  if (grant?.state === "denied") return { claimed: true };
+  return isTxAlreadyClaimed(env, runtime, chain, txId);
+}
+
+type TxCredit =
+  | { ok: true; session: SessionLedgerEntry; credited: number; applied: boolean }
+  | { ok: false; reason: "claimed" | "busy" | "unavailable" };
+
+/**
+ * Credits one verified transaction to one key, once, on every server. Any
+ * failure before the credit leaves the transaction claimable.
+ */
+async function creditTransaction(
+  env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string,
+  p: {
+    token: string; proven: boolean; create: SessionLedgerEntry; credits: number; usd: number;
+    lock: Record<string, unknown>; receipt: Record<string, unknown>;
+  }
+): Promise<TxCredit> {
+  const ref = txGrantRef(chain, txId);
+  const lease = crypto.randomUUID();
+  const ask = { token: p.token, lease, strict: true, proven: p.proven };
+  let grant: PaymentGrantResult | null;
+  try {
+    grant = await paymentGrant(env, ref, ask);
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (grant?.state === "busy") return { ok: false, reason: "busy" };
+  if (!grant || grant.state !== "grant") return { ok: false, reason: "claimed" };
+  const release = () => paymentGrant(env, ref, { ...ask, release: true }).catch(() => null);
+  if (!(await lockClaimedTxInKv(env, runtime, chain, txId, p.lock, true))) {
+    await release();
+    return { ok: false, reason: "unavailable" };
+  }
+  try {
+    const paid = await ledgerPay(env, runtime, grant.token, {
+      ref, credits: p.credits, usd: p.usd, usdField: "usdDeposited", create: p.create,
+    });
+    // The credit landed earlier but nobody was told which key has it. A public
+    // transaction ID alone must not reveal that key.
+    if (!paid.applied && !p.proven) return { ok: false, reason: "claimed" };
+    await paymentGrant(env, ref, {
+      ...ask, remaining: paid.session.credits, receipt: { ...p.receipt, creditsMinted: paid.credited },
+    }).catch(() => null);
+    rememberSession(runtime, grant.token, paid.session);
+    return { ok: true, session: paid.session, credited: paid.credited, applied: paid.applied };
+  } catch {
+    await release();
+    return { ok: false, reason: "unavailable" };
+  }
 }
 
 async function isTxAlreadyClaimed(
@@ -2628,6 +2762,16 @@ export async function claimSession(
 
   const canonicalTxId = isSolana ? rawTxId : rawTxId.toLowerCase();
   const replayKey = `${canonicalChain}:${canonicalTxId}`;
+  const claimSecret = typeof input.claimSecret === "string" ? input.claimSecret.trim().toLowerCase() : "";
+  if (input.claimSecret !== undefined && !/^[0-9a-f]{32,128}$/.test(claimSecret)) {
+    return { ok: false, status: 400, error: "claimSecret must be 32 to 128 hex characters", code: "INVALID_CLAIM_SECRET" };
+  }
+  // The secret is never stored. Only its holder can work out this key again.
+  const derivedToken = claimSecret
+    ? "hs_" + sha256HexSync(`holosol-claim:v1:${replayKey}:${claimSecret}`).slice(0, 32)
+    : "";
+  const claimToken = topUpTokenRaw || derivedToken;
+  const proven = Boolean(claimToken);
 
   // Synchronous in-flight mutex prevents concurrent duplicate claim races within the isolate
   if (runtime.inflightClaims.has(replayKey)) {
@@ -2637,12 +2781,24 @@ export async function claimSession(
 
   try {
     // Fail-closed replay guard across isolate memory + KV
-    const replayCheck = await isTxAlreadyClaimed(env, runtime, canonicalChain, canonicalTxId);
+    const replayCheck = await txReplayState(env, runtime, canonicalChain, canonicalTxId, claimToken, proven);
+    if (replayCheck.done) {
+      const session = await loadSessionByToken(env, runtime, replayCheck.done.token);
+      const origin = (input.origin ?? "https://holosol.xyz").replace(/\/$/, "");
+      return {
+        ...(replayCheck.done.receipt as unknown as ClaimSessionResult),
+        ok: true,
+        idempotent: true,
+        creditsRemaining: session?.credits ?? 0,
+        token: replayCheck.done.token,
+        ...buildSessionUrls(replayCheck.done.token, origin),
+      };
+    }
     if (replayCheck.kvError) {
       return { ok: false, status: 503, error: "replay lock store unavailable; retry shortly", code: "REPLAY_STORE_UNAVAILABLE" };
     }
     if (replayCheck.claimed) {
-      return { ok: false, status: 409, error: "tx already claimed", code: "REPLAY_REJECTED" };
+      return { ok: false, status: 409, error: "tx already claimed; only the claimSecret or topUpToken it was claimed with returns the key", code: "REPLAY_REJECTED" };
     }
 
     const nowUnix = Math.floor(nowMs / 1000);
@@ -3057,53 +3213,86 @@ export async function claimSession(
       };
     }
 
-    // Fail-closed replay lock in KV BEFORE minting session credits
-    const locked = await lockClaimedTxInKv(
-      env,
-      runtime,
-      canonicalChain,
-      canonicalTxId,
-      { claimedAtMs: nowMs, chain: canonicalChain, rail, usdCredited, creditsMinted },
-      true
-    );
-    if (!locked) {
-      return { ok: false, status: 503, error: "failed to persist replay lock; retry shortly", code: "REPLAY_LOCK_FAILED" };
-    }
-
     let session: SessionLedgerEntry;
     let wasTrialSession = false;
-    if (existingSession) {
-      wasTrialSession = Boolean(
-        existingSession.isTrial === true ||
-          (existingSession.isTrial !== false && existingSession.token.startsWith("hs_trial_"))
-      );
-      existingSession.credits += creditsMinted;
-      existingSession.usdDeposited = Number(((existingSession.usdDeposited ?? 0) + usdCredited).toFixed(6));
-      if (wasTrialSession) {
-        existingSession.isTrial = false;
-        delete existingSession.expiresAtMs;
-        existingSession.rail = rail;
-        existingSession.sourceChain = canonicalChain;
+    let creditsGranted = creditsMinted;
+    const receipt = {
+      txId: canonicalTxId, txSig: canonicalTxId, txHash: canonicalTxId, chain: canonicalChain, rail, assetSymbol, payer,
+      usdCredited: Number(usdCredited.toFixed(6)), liveUsdPerCredit: pricing.liveUsdPerCredit,
+      sessionTtlSecs: SESSION_KV_TTL_SECS, ttlDays: PREPAID_KEY_TTL_DAYS,
+    };
+    if (env.FUNNEL_DO) {
+      wasTrialSession = isFreeTrialSession(existingSession);
+      const token = claimToken || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+      const credit = await creditTransaction(env, runtime, canonicalChain, canonicalTxId, {
+        token, proven, credits: creditsMinted, usd: usdCredited, receipt,
+        create: { token, payer, credits: 0, createdAtMs: nowMs, updatedAtMs: nowMs, rail, sourceChain: canonicalChain },
+        lock: { claimedAtMs: nowMs, chain: canonicalChain, rail, usdCredited, creditsMinted },
+      });
+      if (!credit.ok) {
+        return credit.reason === "unavailable"
+          ? { ok: false, status: 503, error: "Payment records are unavailable. Retry the same transaction. Do not pay again.", code: "CLAIM_STORE_UNAVAILABLE" }
+          : credit.reason === "busy"
+            ? { ok: false, status: 409, error: "tx claim already in progress", code: "REPLAY_IN_FLIGHT" }
+            : { ok: false, status: 409, error: "tx already claimed; only the claimSecret or topUpToken it was claimed with returns the key", code: "REPLAY_REJECTED" };
       }
-      session = existingSession;
+      session = credit.session;
+      creditsGranted = credit.credited;
+      if (!credit.applied) {
+        return {
+          ok: true, ...receipt, idempotent: true, creditsMinted: creditsGranted, creditsRemaining: session.credits,
+          token: session.token, ...buildSessionUrls(session.token, (input.origin ?? "https://holosol.xyz").replace(/\/$/, "")),
+          topUpEndpoint: "https://holosol.xyz/x402/claim", note: "Already credited to this key.",
+        };
+      }
     } else {
-      const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
-      session = {
-        token,
-        payer,
-        credits: creditsMinted,
-        createdAtMs: nowMs,
-        updatedAtMs: nowMs,
-        rail,
-        usdDeposited: Number(usdCredited.toFixed(6)),
-      };
-      if (runtime.sessions.size >= 2000) {
-        const oldest = runtime.sessions.keys().next().value;
-        if (oldest) runtime.sessions.delete(oldest);
+      // Fail-closed replay lock in KV BEFORE minting session credits
+      const locked = await lockClaimedTxInKv(
+        env,
+        runtime,
+        canonicalChain,
+        canonicalTxId,
+        { claimedAtMs: nowMs, chain: canonicalChain, rail, usdCredited, creditsMinted },
+        true
+      );
+      if (!locked) {
+        return { ok: false, status: 503, error: "failed to persist replay lock; retry shortly", code: "REPLAY_LOCK_FAILED" };
       }
-      runtime.sessions.set(token, session);
+
+      if (existingSession) {
+        wasTrialSession = Boolean(
+          existingSession.isTrial === true ||
+            (existingSession.isTrial !== false && existingSession.token.startsWith("hs_trial_"))
+        );
+        existingSession.credits += creditsMinted;
+        existingSession.usdDeposited = Number(((existingSession.usdDeposited ?? 0) + usdCredited).toFixed(6));
+        if (wasTrialSession) {
+          existingSession.isTrial = false;
+          delete existingSession.expiresAtMs;
+          existingSession.rail = rail;
+          existingSession.sourceChain = canonicalChain;
+        }
+        session = existingSession;
+      } else {
+        const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+        session = {
+          token,
+          payer,
+          credits: creditsMinted,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+          rail,
+          usdDeposited: Number(usdCredited.toFixed(6)),
+        };
+        if (runtime.sessions.size >= 2000) {
+          const oldest = runtime.sessions.keys().next().value;
+          if (oldest) runtime.sessions.delete(oldest);
+        }
+        runtime.sessions.set(token, session);
+      }
+      await saveSessionToKv(env, session);
+
     }
-    await saveSessionToKv(env, session);
     await recordTrialConversionIfApplicable(env, runtime, {
       topUpToken: wasTrialSession ? session.token : undefined,
       request: input.request,
@@ -3131,7 +3320,7 @@ export async function claimSession(
       payer,
       usdCredited: Number(usdCredited.toFixed(6)),
       liveUsdPerCredit: pricing.liveUsdPerCredit,
-      creditsMinted,
+      creditsMinted: creditsGranted,
       creditsRemaining: session.credits,
       token: session.token,
       rpcUrl,
@@ -3203,6 +3392,7 @@ export async function handleClaimPost(
     txHash: isHexTx ? extracted.txId : undefined,
     txSig: extracted.txId,
     topUpToken: typeof body.topUpToken === "string" ? body.topUpToken : undefined,
+    claimSecret: body.claimSecret === undefined ? undefined : String(body.claimSecret),
     origin,
     request,
   });
@@ -3442,11 +3632,17 @@ async function execSolUnlock(w){
       sig=typeof sent==='string'?sent:(sent&&sent.signature?sent.signature:'');
     }
     o.textContent='Confirmed '+sig+' · Claiming universal /s/<token>...';
-    var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:'solana',txSig:sig})});
+    var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:claimBody('solana',sig)});
     var cj=await cr.json();
     beacon('x402_paid',sig);
     o.innerHTML='UNLOCKED LIVE ('+escHtml(w.name)+') · <a href="https://solscan.io/tx/'+encodeURIComponent(sig)+'" target="_blank" rel="noopener" style="color:#45f59c">Solscan Tx -&gt;</a>\\n'+escHtml(JSON.stringify(cj,null,2));
   }catch(e){o.textContent=w.name+' unlock error: '+(e&&e.message?e.message:String(e));}
+}
+function claimBody(chain,tx){
+  var k='holosol:claim:'+tx,s='';
+  try{s=localStorage.getItem(k)||'';}catch(_){}
+  if(!s){s=Array.from(crypto.getRandomValues(new Uint8Array(32)),function(b){return b.toString(16).padStart(2,'0');}).join('');try{localStorage.setItem(k,s);}catch(_){}}
+  return JSON.stringify({chain:chain,txSig:tx,claimSecret:s});
 }
 async function execEvmUnlock(w){
   var o=document.getElementById('w-out'),ws=document.getElementById('w-status');
@@ -3463,7 +3659,7 @@ async function execEvmUnlock(w){
     var hash=await w.provider.request({method:'eth_sendTransaction',params:[{from:from,to:'${payToEvm}',value:'0x6280d617a00'}]});
     o.textContent='3/3 Tx sent '+hash+' · Claiming universal /s/<token>...';
     beacon('x402_paid',hash);
-    var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:'base',txHash:hash})});
+    var cr=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:claimBody('base',hash)});
     var cj=await cr.json();
     o.innerHTML='UNLOCKED LIVE ('+escHtml(w.name)+') · <a href="https://basescan.org/tx/'+encodeURIComponent(hash)+'" target="_blank" rel="noopener" style="color:#45f59c">Basescan Tx -&gt;</a>\\n'+escHtml(JSON.stringify(cj,null,2));
   }catch(e){o.textContent=w.name+' EVM unlock error: '+(e&&e.message?e.message:String(e));}
@@ -3489,7 +3685,7 @@ document.getElementById('w-status').onclick=function(){
 document.getElementById('go').onclick=async function(){
   var o=document.getElementById('out');o.style.display='block';o.textContent='Verifying on-chain...';
   try{
-    var r=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({chain:document.getElementById('ch').value,txSig:document.getElementById('tx').value.trim()})});
+    var r=await fetch('/x402/claim',{method:'POST',headers:{'content-type':'application/json'},body:claimBody(document.getElementById('ch').value,document.getElementById('tx').value.trim())});
     var j=await r.json();
     if(r.ok)beacon('x402_paid',j.txSig||'');
     o.textContent=JSON.stringify(j,null,2);
@@ -4903,6 +5099,32 @@ function safeScalarStr(v: unknown): string {
   return "";
 }
 
+async function mintNativeSession(
+  env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string, payer: string, credits: number, usd: number
+): Promise<{ ok: true; token: string } | { ok: false; error: string }> {
+  const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+  const lock = { settledAtMs: Date.now(), source: `x402-native-${chain}` };
+  const create = { token, payer, credits, createdAtMs: Date.now() };
+  if (!env.FUNNEL_DO) {
+    if (!(await lockClaimedTxInKv(env, runtime, chain, txId, lock, true))) {
+      return { ok: false, error: "failed to persist replay lock" };
+    }
+    runtime.sessions.set(token, create);
+    return { ok: true, token };
+  }
+  const canonical = chain === "solana" ? txId : txId.toLowerCase();
+  const paid = await creditTransaction(env, runtime, chain, canonical, {
+    token, proven: false, create, credits, usd, lock, receipt: { chain, txId: canonical, payer },
+  });
+  if (paid.ok) return { ok: true, token: paid.session.token };
+  return {
+    ok: false,
+    error: paid.reason === "unavailable"
+      ? "payment records unavailable; retry the same payment"
+      : "transaction already settled",
+  };
+}
+
 async function verifyAndSettlePayment(
   env: GatewayEnv,
   runtime: EdgeRuntime,
@@ -4990,8 +5212,11 @@ async function verifyAndSettlePayment(
     } else {
       runtime.metrics.solLamportsSettled += Number(delta);
     }
-    const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
-    runtime.sessions.set(token, { token, payer, credits: creditsMinted, createdAtMs: Date.now() });
+    // Derived from the signed voucher, so another server cannot credit it again.
+    const token = "hs_" + sha256HexSync(`holosol-voucher:v1:${channelPda}:${seq}:${signature}`).slice(0, 32);
+    const voucherSession = { token, payer, credits: creditsMinted, createdAtMs: Date.now() };
+    if (usesLedger(env, token)) await createSession(env, runtime, voucherSession);
+    else runtime.sessions.set(token, voucherSession);
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.settledRevenueUsd += usdSettled;
     return {
@@ -5012,7 +5237,7 @@ async function verifyAndSettlePayment(
     if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
       return { ok: false, error: "invalid Elysium txHash" };
     }
-    const replayChk = await isTxAlreadyClaimed(env, runtime, "elysium", txHash);
+    const replayChk = await txReplayState(env, runtime, "elysium", txHash.toLowerCase());
     if (replayChk.kvError) {
       return { ok: false, error: "replay lock store unavailable" };
     }
@@ -5072,25 +5297,15 @@ async function verifyAndSettlePayment(
     if (matchedWei < minWei || matchedWei <= 0n) {
       return { ok: false, error: "NOFLOWERS transfer amount below required live price" };
     }
-    const lockedEly = await lockClaimedTxInKv(
-      env,
-      runtime,
-      "elysium",
-      txHash,
-      { settledAtMs: Date.now(), source: "x402-native-elysium" },
-      true
-    );
-    if (!lockedEly) {
-      return { ok: false, error: "failed to persist replay lock" };
-    }
     const usdSettled = Number(matchedWei) / NOFLOWERS_WEI_PER_USD;
     const creditsMinted = Math.max(quote.totalCredits, Math.floor(usdSettled / pricing.liveUsdPerCredit));
+    const payer = r.from ?? "elysium-payer";
+    const minted = await mintNativeSession(env, runtime, "elysium", txHash, payer, creditsMinted, usdSettled);
+    if (!minted.ok) return minted;
+    const token = minted.token;
     runtime.metrics.noflowersWeiSettled += matchedWei;
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.settledRevenueUsd += usdSettled;
-    const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
-    const payer = r.from ?? "elysium-payer";
-    runtime.sessions.set(token, { token, payer, credits: creditsMinted, createdAtMs: Date.now() });
     return {
       ok: true,
       settlement: {
@@ -5109,7 +5324,7 @@ async function verifyAndSettlePayment(
     if (!txSig || txSig.length < 64) {
       return { ok: false, error: "provide confirmed Solana tx signature in payload.signature" };
     }
-    const replayChk = await isTxAlreadyClaimed(env, runtime, "solana", txSig);
+    const replayChk = await txReplayState(env, runtime, "solana", txSig);
     if (replayChk.kvError) {
       return { ok: false, error: "replay lock store unavailable" };
     }
@@ -5217,21 +5432,11 @@ async function verifyAndSettlePayment(
       return { ok: false, error: "unsupported Solana exact asset" };
     }
 
-    const lockedSol = await lockClaimedTxInKv(
-      env,
-      runtime,
-      "solana",
-      txSig,
-      { settledAtMs: Date.now(), source: "x402-native-solana" },
-      true
-    );
-    if (!lockedSol) {
-      return { ok: false, error: "failed to persist replay lock" };
-    }
+    const minted = await mintNativeSession(env, runtime, "solana", txSig, payer, creditsMinted, usdSettled);
+    if (!minted.ok) return minted;
+    const token = minted.token;
     runtime.metrics.x402Settlements += 1;
     runtime.metrics.settledRevenueUsd += usdSettled;
-    const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
-    runtime.sessions.set(token, { token, payer, credits: creditsMinted, createdAtMs: Date.now() });
     return {
       ok: true,
       settlement: {
@@ -6822,7 +7027,7 @@ export async function handleRpcPost(
   let reservedSessionCredits = 0;
   if (activeSession && !authorizedByInternalKey && !pendingFacilitatorSettle && !isDevTrial) {
     reservedSessionCredits = cachedBody !== null ? METHOD_CREDIT_WEIGHTS.cache_hit : quote.totalCredits;
-    if (activeSession.credits < reservedSessionCredits) {
+    if (!(await debitSession(env, runtime, activeSession, reservedSessionCredits))) {
       return build402Response(
         env,
         runtime,
@@ -6839,15 +7044,13 @@ export async function handleRpcPost(
         classification.bucket
       );
     }
-    activeSession.credits = Math.max(0, activeSession.credits - reservedSessionCredits);
-    await saveSessionToKv(env, activeSession);
   }
 
   const refundReservedCredits = async () => {
     if (activeSession && reservedSessionCredits > 0) {
-      activeSession.credits += reservedSessionCredits;
+      const credits = reservedSessionCredits;
       reservedSessionCredits = 0;
-      await saveSessionToKv(env, activeSession);
+      await refundSession(env, runtime, activeSession, credits);
     }
     if (preview) await recordPreview(false);
   };
@@ -7276,8 +7479,7 @@ export async function handleRpcPost(
       );
     }
     if (reservedSessionCredits === 0) {
-      activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
-      await saveSessionToKv(env, activeSession);
+      await debitSession(env, runtime, activeSession, creditsCharged, true);
     }
     creditsRemaining = activeSession.credits;
     if (preview) {
@@ -7290,8 +7492,7 @@ export async function handleRpcPost(
   } else if (activeSession) {
     // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
     if (reservedSessionCredits === 0) {
-      activeSession.credits = Math.max(0, activeSession.credits - creditsCharged);
-      await saveSessionToKv(env, activeSession);
+      await debitSession(env, runtime, activeSession, creditsCharged, true);
     }
     creditsRemaining = activeSession.credits;
     recordPaidCredits(runtime, creditsCharged, 0, finishMs);
@@ -7653,15 +7854,13 @@ export async function handleArenaAllocatePost(
       creditsCharged: quote.totalCredits,
       feePerCallUsd: quote.feePerCallUsd,
     };
+  } else if (activeSession && !(await debitSession(env, runtime, activeSession, quote.totalCredits))) {
+    return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", activeSession.credits, "Session credits exhausted. Top up at https://holosol.xyz/x402/claim", undefined, classification.bucket);
   } else if (activeSession && isArenaTrialSession) {
-    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
-    await saveSessionToKv(env, activeSession);
     const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1, "trial.keyCallsServed": 1 }, request);
     if (waitUntil) waitUntil(trP);
     else await trP;
   } else if (activeSession) {
-    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
-    await saveSessionToKv(env, activeSession);
     settledPaymentResp = {
       success: true,
       transaction: "session-debit",
@@ -8017,15 +8216,13 @@ export async function handleBridgeQuotePost(
       creditsCharged: quote.totalCredits,
       feePerCallUsd: quote.feePerCallUsd,
     };
+  } else if (activeSession && !(await debitSession(env, runtime, activeSession, quote.totalCredits))) {
+    return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", activeSession.credits, "Session credits exhausted. Top up at https://holosol.xyz/x402/claim", bridgeContext, classification.bucket);
   } else if (activeSession && isBridgeTrialSession) {
-    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
-    await saveSessionToKv(env, activeSession);
     const trP = recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1, "trial.keyCallsServed": 1 }, request);
     if (waitUntil) waitUntil(trP);
     else await trP;
   } else if (activeSession) {
-    activeSession.credits = Math.max(0, activeSession.credits - quote.totalCredits);
-    await saveSessionToKv(env, activeSession);
     settledPaymentResp = {
       success: true,
       transaction: "session-debit",
@@ -8284,7 +8481,7 @@ export async function handleSnapshotEdgeRequest(
 
     let creditsCharged = 0;
     if (!hasResumePass && method !== "HEAD") {
-      if (activeSession.credits < snapCredits) {
+      if (!(await debitSession(env, runtime, activeSession, snapCredits))) {
         return build402Response(
           env,
           runtime,
@@ -8300,9 +8497,7 @@ export async function handleSnapshotEdgeRequest(
           "GET"
         );
       }
-      activeSession.credits = Math.max(0, activeSession.credits - snapCredits);
       creditsCharged = snapCredits;
-      await saveSessionToKv(env, activeSession);
       recordPaidCredits(runtime, snapCredits, feeUsd, nowMs);
       if (env.HOLOSOL_TELEMETRY_KV) {
         const putPassP = env.HOLOSOL_TELEMETRY_KV

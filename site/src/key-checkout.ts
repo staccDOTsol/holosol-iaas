@@ -182,8 +182,22 @@ export const checkoutScript = String.raw`
       count(granted) && granted>0 && count(data.creditsRemaining) &&
       (!stripe || data.stripeSessionId===id);
   }
+  // Kept until the key is on screen. Only this browser can collect the key again.
+  const PENDING="holosol:claim";
+  const pending=()=>{try{return JSON.parse(localStorage.getItem(PENDING))}catch{return null}};
+  const forget=()=>{try{localStorage.removeItem(PENDING)}catch{}};
+  let unsaved=null;
+  function claimFor(chain,id) {
+    let p=unsaved?.id===id?unsaved:pending();
+    if(p?.id!==id || !p.secret) {
+      p={chain,id,at:Date.now(),secret:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("")};
+      try{localStorage.setItem(PENDING,JSON.stringify(p))}catch{}
+    }
+    return unsaved=p;
+  }
   async function claim(chain,id) {
     const stripe=chain==="stripe";
+    const mine=stripe?null:claimFor(chain,id);
     lock(true);
     form.hidden=true;
     $("retry").hidden=true;
@@ -196,12 +210,13 @@ export const checkoutScript = String.raw`
         const res=stripe
           ? await fetch("/api/stripe/claim?session_id="+encodeURIComponent(id),{cache:"no-store",redirect:"error",signal:AbortSignal.timeout(12000)})
           : await fetch("/x402/claim",{method:"POST",headers:{"content-type":"application/json"},
-            body:JSON.stringify(chain==="base"?{chain,txHash:id}:{chain,txSig:id}),signal:AbortSignal.timeout(12000)});
+            body:JSON.stringify({chain,claimSecret:mine.secret,...(chain==="base"?{txHash:id}:{txSig:id})}),signal:AbortSignal.timeout(12000)});
         const data=await res.json();
         if(issued(res,data,stripe,id)) {
           showKey(data,false);
           if(stripe) history.replaceState(null,"",location.pathname);
           else {
+            forget();
             $("explorer").href=(chain==="base"?"https://basescan.org/tx/":"https://solscan.io/tx/")+encodeURIComponent(id);
             $("explorer").hidden=false;
           }
@@ -216,10 +231,13 @@ export const checkoutScript = String.raw`
           note("Keep your Stripe receipt as proof of payment.",true);
           return;
         }
-        if(!(stripe ? res.status===402 && data.paymentStatus==="unpaid" || res.status>=500 : res.status===404 || /not yet confirmed|blocktime|not found/i.test(data.error || ""))) break;
+        if(!(stripe ? res.status===402 && data.paymentStatus==="unpaid" || res.status>=500 : res.status>=500 || data?.code==="REPLAY_IN_FLIGHT" || res.status===404 || /not yet confirmed|blocktime|not found/i.test(data.error || ""))) {
+          if(!stripe && res.status!==429) forget();
+          break;
+        }
+        if(!stripe && res.status===404 && Date.now()-mine.at>3600000) forget();
       } catch {
-        // Asking Stripe's claim again is free and returns the same key.
-        if(!stripe) break;
+        // Asking again is free and returns the same key.
       }
       if(i<7) await delay(2000);
     }
@@ -300,6 +318,8 @@ export const checkoutScript = String.raw`
   render();
   if(args.get("canceled")==="1") note("Checkout canceled. No key was issued.");
   const sid=args.get("session_id");
+  const left=pending();
+  if(!args.has("session_id") && left && (left.chain==="solana" || left.chain==="base") && typeof left.id==="string" && left.secret) claim(left.chain,left.id);
   if(args.has("session_id")) {
     if(args.getAll("session_id").length===1 && /^cs_(live|test)_[A-Za-z0-9_]{8,140}$/.test(sid)) claim("stripe",sid);
     else {

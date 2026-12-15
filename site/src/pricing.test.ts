@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { ledgerPay } from "./session-ledger";
+import { fakeObjects } from "./durable-objects.test-helper";
 import {
   DEFAULT_CEILING_USD_PER_CREDIT,
   DEFAULT_FLOOR_USD_PER_CREDIT,
@@ -6240,22 +6242,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         kvStore.delete(k);
       },
     };
-    const doMem = new Map<string, unknown>();
-    const doInstance = new HolosolFunnelDO({
-      storage: {
-        get: async <T,>(k: string) => doMem.get(k) as T | undefined,
-        put: async (k: string, v: unknown) => {
-          doMem.set(k, v);
-        },
-      },
-    });
-    const doNs: DurableObjectNamespaceLike = {
-      idFromName: (name: string) => ({ toString: () => name }),
-      get: () => ({
-        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-          doInstance.fetch(input instanceof Request ? input : new Request(String(input), init)),
-      }),
-    };
+    const doNs = fakeObjects(kvMock);
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -6289,11 +6276,10 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const trialTok = issued.trialKey;
 
       // Simulate in-place upgrade to a $99 paid session keeping the same token string
-      const sessObj = rt.sessions.get(trialTok)!;
-      sessObj.isTrial = false;
-      sessObj.credits = 200_000;
-      delete sessObj.expiresAtMs;
-      await saveSessionToKv(envSec, sessObj);
+      await ledgerPay(envSec, rt, trialTok, {
+        ref: "upgrade", credits: 199_900, usd: 99, usdField: "totalDepositedUsd",
+        create: { token: trialTok, payer: "p", credits: 0, createdAtMs: 1 },
+      });
 
       const reqB = new Request("https://holosol.xyz/api/trial-key", {
         method: "POST",
@@ -6348,12 +6334,13 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       expect(rArena.headers.get("x-holosol-plane")).toBe("free-trial");
 
       // 3. P1-3: DO->KV partial-write self-heal recovers missing KV session within 30s of DO claim
+      const healAt = Date.now();
       const rtHeal = createEdgeRuntime();
       const reqHeal = new Request("https://holosol.xyz/api/trial-key", {
         method: "POST",
         headers: { "user-agent": "curl/8.7.1", "cf-connecting-ip": "198.51.100.88" },
       });
-      const firstHeal = await issueOrReuseTrialKey({ request: reqHeal, env: envSec, runtime: rtHeal, nowMs: 1_700_000_010_000 });
+      const firstHeal = await issueOrReuseTrialKey({ request: reqHeal, env: envSec, runtime: rtHeal, nowMs: healAt });
       expect(firstHeal.ok).toBe(true);
       if (!firstHeal.ok) throw new Error("expected ok");
       // Simulate failed KV write + fresh isolate memory (clear both session & IP KV records so DO idempotent path executes)
@@ -6363,13 +6350,13 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       }
       resetTrialKeyStateForTest();
       const rtHeal2 = createEdgeRuntime();
-      const secondHeal = await issueOrReuseTrialKey({ request: reqHeal, env: envSec, runtime: rtHeal2, nowMs: 1_700_000_015_000 });
+      const secondHeal = await issueOrReuseTrialKey({ request: reqHeal, env: envSec, runtime: rtHeal2, nowMs: healAt + 5_000 });
       expect(secondHeal.ok).toBe(true);
       if (!secondHeal.ok) throw new Error("expected ok");
       expect(secondHeal.idempotent).toBe(true);
       expect(secondHeal.trialKey).toBe(firstHeal.trialKey);
       expect(secondHeal.creditsRemaining).toBe(100);
-      expect(kvStore.has(`session:${firstHeal.trialKey}`)).toBe(true);
+      expect(doNs.key(firstHeal.trialKey)?.credits).toBe(100);
 
       // 4. P1-4: X-Holosol-Trial: 1 enforces 5-call limit across distinct /128s inside the same IPv6 /48
       for (let i = 1; i <= 5; i++) {

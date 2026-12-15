@@ -4,7 +4,7 @@ import {
   GatewayEnv,
   isFreeTrialSession,
   loadSessionByToken,
-  saveSessionToKv,
+  createSession,
   SessionLedgerEntry,
 } from "./x402";
 import { sha256HexSync } from "./stripe-commerce";
@@ -298,8 +298,7 @@ export async function issueOrReuseTrialKey(params: {
         isTrial: true,
         expiresAtMs: existingRec.expiresAtMs,
       };
-      runtime.sessions.set(existingRec.token, sess);
-      await saveSessionToKv(env, sess);
+      sess = await createSession(env, runtime, sess);
     }
     const urls = buildSessionUrls(existingRec.token, "https://holosol.xyz");
     const isEvm = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
@@ -378,8 +377,7 @@ export async function issueOrReuseTrialKey(params: {
           isTrial: true,
           expiresAtMs: doClaim.expiresAtMs,
         };
-        runtime.sessions.set(doClaim.token, sess);
-        await saveSessionToKv(env, sess);
+        sess = await createSession(env, runtime, sess);
       }
       await saveTrialIpRecord(env, ipHash, {
         token: doClaim.token,
@@ -442,8 +440,7 @@ export async function issueOrReuseTrialKey(params: {
     isTrial: true,
     expiresAtMs,
   };
-  runtime.sessions.set(token, session);
-  await saveSessionToKv(env, session);
+  await createSession(env, runtime, session);
   await saveTrialIpRecord(env, ipHash, { token, createdAtMs: nowMs, expiresAtMs });
   await recordRailFunnelDelta(env, runtime, { "trial.trialKeysIssued": 1 }, request);
 

@@ -1,6 +1,6 @@
 import {
   type GatewayEnv, type EdgeRuntime, isFreeTrialSession, loadSessionByToken,
-  saveSessionToKv, recordPaidCredits, recordCallerUsage,
+  debitSession, recordPaidCredits, recordCallerUsage,
 } from "./x402";
 import { recordRailFunnelDelta } from "./funnel-do";
 
@@ -13,12 +13,10 @@ export async function chatBalance(env: GatewayEnv, runtime: EdgeRuntime, token: 
   const session = await loadSessionByToken(env, runtime, token);
   if (!session || session.token !== token || !Number.isSafeInteger(session.credits)) return { valid: false as const };
   const trial = isFreeTrialSession(session);
-  if (action === "check" || session.credits < CHAT_CREDITS) {
+  if (action === "check" || !(await debitSession(env, runtime, session, CHAT_CREDITS))) {
     return { valid: true as const, trial, remaining: session.credits, charged: 0, cost: CHAT_CREDITS };
   }
-  session.credits -= CHAT_CREDITS;
   const remaining = session.credits;
-  await saveSessionToKv(env, session);
   if (trial) {
     const probe = internal ? new Request("https://holosol.xyz/", { headers: { "x-holosol-probe": "1" } }) : undefined;
     await recordRailFunnelDelta(env, runtime, { "trial.trialCallsServed": 1, "trial.keyCallsServed": 1 }, probe);

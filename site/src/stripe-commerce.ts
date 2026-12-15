@@ -15,6 +15,7 @@ import {
 import { PREPAID_KEY_TTL_DAYS } from "./pricing";
 import { recordTrialConversionIfApplicable } from "./trial-keys";
 import { paymentGrant, recordRailFunnelDelta } from "./funnel-do";
+import { ledgerPay } from "./session-ledger";
 
 export const DEFAULT_STRIPE_PROFILE_ID = "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm";
 export const BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -836,11 +837,40 @@ export async function mintPrepaidSessionKey(params: {
     atomic = await paymentGrant(env, grantRef, { token: target, lease });
   }
   if (atomic) {
-    if (atomic.state === "busy") throw new Error("Payment is being credited");
+    if (atomic.state !== "done" && atomic.state !== "grant") throw new Error("Payment is being credited");
     target = atomic.token;
     if (atomic.state === "done") {
       const current = await loadSessionByToken(env, runtime, target);
       return result(target, current?.credits ?? atomic.remaining, true);
+    }
+  }
+
+  if (env.FUNNEL_DO) {
+    const key = target || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+    const create: SessionLedgerEntry = {
+      token: key, credits: 0, createdAtMs: nowMs, updatedAtMs: nowMs, sourceChain, payer: payerLabel,
+      ...(key.startsWith("hs_trial_") ? { isTrial: false } : {}),
+    };
+    try {
+      const paid = await ledgerPay(env, runtime, key, {
+        ref: grantRef || crypto.randomUUID(), credits, usd, usdField: "totalDepositedUsd", create,
+        derived: Boolean(grantToken) && key === grantToken,
+      });
+      runtime.sessions.set(key, paid.session);
+      // If this fails the credit is still marked on the key, so a retry is safe.
+      if (atomic) await paymentGrant(env, grantRef, { token: key, lease, remaining: paid.session.credits }).catch(() => null);
+      return result(key, paid.session.credits, !paid.applied);
+    } catch (error) {
+      if (grantId) {
+        await paymentGrant(env, grantRef, { token: target, lease, release: true }).catch(() => null);
+        throw error;
+      }
+      // The card is already charged and this call cannot be repeated. Give the
+      // customer a separate key through KV. The ledger picks it up on first use.
+      const spare = { ...create, token: cleanTopUp ? `hs_${crypto.randomUUID().replace(/-/g, "")}` : key, credits, totalDepositedUsd: usd };
+      delete spare.isTrial;
+      if (!(await saveSessionToKv(env, spare))) throw error;
+      return result(spare.token, credits, false);
     }
   }
 

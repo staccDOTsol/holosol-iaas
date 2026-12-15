@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createEdgeRuntime, type EdgeRuntime, type GatewayEnv } from "./x402";
 import { handleStripeClaimGet, mintPrepaidSessionKey, resetMppFloodStateForTest } from "./stripe-commerce";
-import { HolosolFunnelDO } from "./funnel-do";
+import { fakeObjects } from "./durable-objects.test-helper";
 
 const ID = "cs_live_fixture0000000001";
 const CREDITS = 20_000;
@@ -182,22 +182,15 @@ test("unpaid, wrong currency, bad amounts and provider faults issue nothing", as
 
 // Findings from the independent review, each reproduced before it was fixed.
 function grantObjects(fault: { down?: boolean; failDone?: boolean } = {}) {
-  const objects = new Map<string, HolosolFunnelDO>();
-  return {
-    fault,
-    idFromName: (name: string) => name,
-    get: (name: string) => ({
-      fetch: async (url: string, init?: RequestInit) => {
-        if (fault.down) throw new Error("object unavailable");
-        if (fault.failDone && String(init?.body).includes('"remaining"')) throw new Error("object unavailable");
-        if (!objects.has(name)) objects.set(name, new HolosolFunnelDO({ storage: {} } as any));
-        return objects.get(name)!.fetch(new Request(url, init));
-      },
-    }),
-  };
+  const ns = fakeObjects();
+  ns.fault = Object.assign(fault, {
+    match: (_: string, path: string, body: string) =>
+      fault.failDone && path === "/payment-grant" && body.includes('"remaining"') ? "before" as const : undefined,
+  });
+  return ns as typeof ns & { fault: typeof fault };
 }
-const withObjects = (kv: ReturnType<typeof store>, objects = grantObjects()) =>
-  ({ ...makeEnv(kv), FUNNEL_DO: objects }) as unknown as GatewayEnv;
+const withObjects = (kv: ReturnType<typeof store>, objects = grantObjects()) => (objects.kv = kv,
+  { ...makeEnv(kv), FUNNEL_DO: objects }) as unknown as GatewayEnv;
 const balance = (kv: ReturnType<typeof store>, token: string) => JSON.parse(kv.data.get("session:" + token)!).credits;
 const held = (token: string, credits: number, over = {}) =>
   JSON.stringify({ token, payer: "p", credits, createdAtMs: 1, updatedAtMs: 1, ...over });
@@ -231,6 +224,7 @@ test("a second read failure cannot erase a balance being topped up", async () =>
     const env = objects ? withObjects(kv, objects) : makeEnv(kv);
     const r = await claim(env, createEdgeRuntime());
     expect(r.status).toBe(200);
+    await objects?.alarms();
     expect(balance(kv, TOP_UP)).toBe(90_000 + CREDITS);
   }
 });
@@ -284,14 +278,14 @@ test("an unavailable payment record pauses the claim, then recovers", async () =
   expect((await claim(env, createEdgeRuntime())).body.creditsRemaining).toBe(CREDITS);
 });
 
-test("a failed save on one server is retried in full, even on that server", async () => {
-  const kv = store({ failPut: /^session:/ }); const env = withObjects(kv); const rt = createEdgeRuntime();
+test("a failed KV copy does not lose or repeat a credit", async () => {
+  const kv = store({ failPut: /^session:/ }); const objects = grantObjects(); const env = withObjects(kv, objects); const rt = createEdgeRuntime();
   kv.data.set("session:" + TOP_UP, held(TOP_UP, 500));
   provider = () => Response.json(paid({ metadata: { top_up_token: TOP_UP } }));
-  expect((await claim(env, rt)).status).toBe(503);
+  for (let i = 0; i < 2; i++) expect((await claim(env, rt)).body.creditsRemaining).toBe(500 + CREDITS);
+  expect(balance(kv, TOP_UP)).toBe(500);
   kv.fault.failPut = undefined;
-  const r = await claim(env, rt);
-  expect(r.body.creditsRemaining).toBe(500 + CREDITS);
+  await objects.alarms();
   expect(balance(kv, TOP_UP)).toBe(500 + CREDITS);
 });
 

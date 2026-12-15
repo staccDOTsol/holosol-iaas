@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { HolosolFunnelDO, readCumulativeRailFunnel } from "./funnel-do";
+import { readCumulativeRailFunnel } from "./funnel-do";
+import { fakeObjects } from "./durable-objects.test-helper";
 import { buildFunnelSnapshot, createEdgeRuntime, handleRpcPost, type GatewayEnv } from "./x402";
 
 const origin = "https://holosol.xyz";
@@ -11,21 +12,23 @@ let upstreamCalls = 0;
 let reply: () => Response;
 
 function setup() {
-  const state = new HolosolFunnelDO({ storage: {} });
+  const objects = fakeObjects();
   const env: GatewayEnv = {
     RPC_ORIGIN: origin, REPO_AGAVE: "", REPO_IAAS: "", NOFLOWERS_CA: "", TREASURY_SOL: "",
     ELYSIUM_RPC: "", HELIUS_RPC_URL: "https://mock.rpc.test",
-    FUNNEL_DO: {
-      idFromName: (name) => name,
-      get: () => ({ fetch: (input, init) => state.fetch(new Request(input, init)) }),
-    },
+    FUNNEL_DO: objects,
   };
   const runtime = createEdgeRuntime();
-  const session = {
+  const seed = {
     token, isTrial: true, credits: 100, payer: "free-trial:test",
     createdAtMs: Date.now(), expiresAtMs: Date.now() + 60_000,
   };
-  runtime.sessions.set(token, session);
+  runtime.sessions.set(token, seed);
+  // Reads and edits the stored balance once the ledger holds it.
+  const session = new Proxy(seed, {
+    get: (t, k) => Reflect.get(objects.key(token) ?? t, k),
+    set: (t, k, v) => Reflect.set(objects.key(token) ?? t, k, v),
+  });
   const post = (headers: Record<string, string>, body: unknown = slotRequest, path = "/rpc") =>
     handleRpcPost(new Request(origin + path, {
       method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body),

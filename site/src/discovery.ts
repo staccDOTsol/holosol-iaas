@@ -845,6 +845,7 @@ export function buildOpenApiSpec() {
                     txSig: { type: "string", description: "Confirmed Solana tx signature (when chain=solana)" },
                     txHash: { type: "string", description: "Confirmed 0x EVM tx hash (when chain is EVM)" },
                     topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+                    claimSecret: { type: "string", pattern: "^[0-9a-fA-F]{32,128}$", description: "Optional random hex you keep. Repeat it to get the same key if the reply is lost" },
                   },
                 },
               },
@@ -877,6 +878,7 @@ export function buildOpenApiSpec() {
                   properties: {
                     pack: { type: "string", enum: ["micro", "try", "starter", "pro", "scale"], example: "micro" },
                     topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+                    claimSecret: { type: "string", pattern: "^[0-9a-fA-F]{32,128}$", description: "Optional random hex you keep. Repeat it to get the same key if the reply is lost" },
                   },
                 },
               },
@@ -1239,6 +1241,7 @@ export function getHolosolMcpToolsList() {
           txSig: { type: "string", description: "Confirmed Solana tx signature (when chain=solana)" },
           txHash: { type: "string", description: "Confirmed 0x EVM tx hash (when chain is EVM)" },
           topUpToken: { type: "string", description: "Optional existing hs_... session token to top up" },
+          claimSecret: { type: "string", pattern: "^[0-9a-fA-F]{32,128}$", description: "Optional random hex you keep. Repeat it to get the same key if the reply is lost" },
         },
       },
     },
@@ -1575,6 +1578,7 @@ export async function handleMcpPost(
         txSig: typeof args.txSig === "string" ? args.txSig : undefined,
         txHash: typeof args.txHash === "string" ? args.txHash : undefined,
         topUpToken: typeof args.topUpToken === "string" ? args.topUpToken : undefined,
+        claimSecret: args.claimSecret === undefined ? undefined : String(args.claimSecret),
         origin: new URL(request.url).origin,
         request,
       });

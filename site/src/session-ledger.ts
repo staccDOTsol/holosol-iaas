@@ -1,0 +1,334 @@
+// One Durable Object per prepaid key holds its balance. KV keeps a copy so an
+// older release can still read it, but KV never decides a balance.
+import type { DurableObjectStateLike } from "./funnel-do";
+import type { EdgeRuntime, GatewayEnv, SessionLedgerEntry } from "./x402";
+import { parseSessionEntry, SESSION_KV_PREFIX, sessionKvTtlSecs } from "./x402";
+
+type Op =
+  | { op: "read" }
+  | { op: "debit"; id: string; credits: number; clamp?: boolean }
+  | { op: "refund"; id: string; credits: number }
+  | { op: "create"; session: SessionLedgerEntry }
+  | {
+      op: "pay";
+      ref: string;
+      credits: number;
+      usd: number;
+      usdField: "usdDeposited" | "totalDepositedUsd";
+      /** Used when the key does not exist yet. Its credits are ignored. */
+      create: SessionLedgerEntry;
+      /** The key was derived from this payment, so its existence proves the credit. */
+      derived?: boolean;
+    };
+
+type Request_ = Op & {
+  token: string;
+  nowMs: number;
+  /** What KV holds. Null means KV was read and has nothing. Absent means it was not read. */
+  kv?: SessionLedgerEntry | null;
+};
+
+type Reply =
+  | { state: "need-kv" | "missing" }
+  | { state: "ok" | "insufficient"; session: SessionLedgerEntry; applied?: boolean; credited?: number };
+
+interface LedgerRecord {
+  session: SessionLedgerEntry;
+  rev: number;
+  /** Revision and content of the last copy known to be in KV. */
+  copiedRev: number;
+  base: { credits: number; updatedAtMs: number };
+  /** Recent debits and refunds, so a retried request is applied once. */
+  ops: Array<[id: string, ok: boolean]>;
+}
+
+const KEY = "ledger";
+const OPS_KEPT = 64;
+const COPY_DELAY_MS = 2_000;
+// KV can serve an old value for a minute. Until then a copy could overwrite a
+// balance that the previous release wrote just before the switch.
+const IMPORT_HOLD_MS = 90_000;
+const COPY_RETRY_MS = 10_000;
+
+const whole = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+
+/** Runs inside the Durable Object. */
+export class SessionLedger {
+  private tail: Promise<unknown> = Promise.resolve();
+  private memory = new Map<string, unknown>();
+  private copying: Promise<void> | null = null;
+
+  constructor(
+    private readonly state: DurableObjectStateLike,
+    private readonly env?: Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV">
+  ) {}
+
+  private locked<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(work, work);
+    this.tail = run.catch(() => {});
+    return run;
+  }
+
+  private async get<T>(key: string): Promise<T | undefined> {
+    const s = this.state.storage;
+    // Storage returns copies. The in-memory stand-in must too.
+    return s?.get ? await s.get<T>(key) : structuredClone(this.memory.get(key) as T | undefined);
+  }
+
+  private async put(entries: Record<string, unknown>): Promise<void> {
+    const s = this.state.storage;
+    if (s?.put) await s.put(entries);
+    else for (const [k, v] of Object.entries(entries)) this.memory.set(k, structuredClone(v));
+  }
+
+  async handle(request: Request): Promise<Response> {
+    const req = (await request.json().catch(() => null)) as Request_ | null;
+    const amount = req && "credits" in req ? req.credits : 0;
+    if (!req || typeof req.token !== "string" || !req.token || typeof req.nowMs !== "number" || !whole(amount)) {
+      return Response.json({ error: "invalid ledger request" }, { status: 400 });
+    }
+    const result = await this.locked(() => this.apply(req)).catch(() => null);
+    if (!result) return Response.json({ error: "ledger failed" }, { status: 500 });
+    const { reply, copy } = result;
+    if (copy === "now") await this.copyToKv(req.nowMs);
+    else if (copy) await this.wake(req.nowMs + copy);
+    return Response.json(reply);
+  }
+
+  private async apply(req: Request_): Promise<{ reply: Reply; copy?: "now" | number }> {
+    let rec = await this.get<LedgerRecord>(KEY);
+    if ((rec && rec.session.token !== req.token) || (req.kv && req.kv.token !== req.token)) {
+      throw new Error("ledger holds a different key");
+    }
+    let changed = false;
+    let hold = 0;
+    if (!rec) {
+      if (req.kv === undefined) return { reply: { state: "need-kv" } };
+      if (req.kv) {
+        rec = {
+          session: req.kv, rev: 1, copiedRev: 0, ops: [],
+          base: { credits: req.kv.credits, updatedAtMs: req.kv.updatedAtMs ?? req.kv.createdAtMs },
+        };
+        changed = true;
+        hold = IMPORT_HOLD_MS;
+      }
+    } else if (req.kv) {
+      changed = adoptOlderRelease(rec, req.kv);
+    }
+
+    const write: Record<string, unknown> = {};
+    const finish = async (reply: Reply, copy?: "now" | number) => {
+      if (changed && rec) {
+        rec.rev += 1;
+        rec.session.updatedAtMs = Math.max(req.nowMs, (rec.session.updatedAtMs ?? 0) + 1);
+        await this.put({ ...write, [KEY]: rec });
+        return { reply, copy: copy ?? (hold || COPY_DELAY_MS) };
+      }
+      return { reply };
+    };
+    const expired = rec && typeof rec.session.expiresAtMs === "number" && rec.session.expiresAtMs <= req.nowMs;
+    const fresh = (session: SessionLedgerEntry, credits: number): LedgerRecord => ({
+      session: { ...session, token: req.token, credits },
+      rev: rec?.rev ?? 0, copiedRev: rec?.copiedRev ?? 0, ops: rec?.ops ?? [],
+      base: rec?.base ?? { credits: 0, updatedAtMs: 0 },
+    });
+
+    if (req.op === "create") {
+      if (rec) return finish(expired ? { state: "missing" } : { state: "ok", session: rec.session, applied: false });
+      rec = fresh(req.session, req.session.credits);
+      changed = true;
+      return finish({ state: "ok", session: rec.session, applied: true }, "now");
+    }
+
+    if (req.op === "pay") {
+      const prior = await this.get<number>("paid:" + req.ref);
+      if (rec && (prior !== undefined || rec.session.grantRefs?.includes(req.ref) || req.derived)) {
+        return finish({ state: "ok", session: rec.session, applied: false, credited: prior ?? req.credits });
+      }
+      if (!rec || expired) rec = fresh(req.create, 0);
+      const s = rec.session;
+      s.credits += req.credits;
+      s[req.usdField] = Number(((s[req.usdField] ?? 0) + req.usd).toFixed(6));
+      if (s.isTrial || s.expiresAtMs || s.token.startsWith("hs_trial_")) {
+        s.isTrial = false;
+        delete s.expiresAtMs;
+        if (req.create.rail) s.rail = req.create.rail;
+        if (req.create.sourceChain) s.sourceChain = req.create.sourceChain;
+      }
+      s.grantRefs = [...(s.grantRefs ?? []), req.ref].slice(-50);
+      write["paid:" + req.ref] = req.credits;
+      changed = true;
+      return finish({ state: "ok", session: s, applied: true, credited: req.credits }, "now");
+    }
+
+    if (!rec || expired) return finish({ state: "missing" });
+    const s = rec.session;
+    if (req.op === "read") return finish({ state: "ok", session: s });
+
+    const done = rec.ops.find(([id]) => id === req.id);
+    if (done) return finish({ state: done[1] ? "ok" : "insufficient", session: s, applied: false });
+    const ok = req.op === "refund" || req.clamp || s.credits >= req.credits;
+    if (ok) {
+      s.credits = req.op === "refund" ? s.credits + req.credits : Math.max(0, s.credits - req.credits);
+      rec.ops = [...rec.ops, [req.id, true] as [string, boolean]].slice(-OPS_KEPT);
+      changed = true;
+    }
+    return finish({ state: ok ? "ok" : "insufficient", session: s, applied: ok });
+  }
+
+  private async wake(atMs: number): Promise<void> {
+    const s = this.state.storage;
+    if (!s?.setAlarm) return;
+    if ((await s.getAlarm?.()) == null) await s.setAlarm(atMs);
+  }
+
+  alarm(): Promise<void> {
+    return this.copyToKv(Date.now());
+  }
+
+  /** One copy at a time, always the newest balance, retried until KV has it. */
+  private copyToKv(nowMs: number): Promise<void> {
+    const next = (this.copying ?? Promise.resolve()).then(() => this.copyOnce(nowMs)).catch(async () => {
+      await this.wake(Date.now() + COPY_RETRY_MS);
+    });
+    this.copying = next;
+    return next;
+  }
+
+  private async copyOnce(nowMs: number): Promise<void> {
+    const kv = this.env?.HOLOSOL_TELEMETRY_KV;
+    if (!kv) return;
+    const first = await this.get<LedgerRecord>(KEY);
+    if (!first || first.rev === first.copiedRev) return;
+    const name = SESSION_KV_PREFIX + first.session.token;
+    const held = parseSessionEntry(await kv.get(name));
+    const rec = await this.locked(async () => {
+      const r = (await this.get<LedgerRecord>(KEY))!;
+      if (held && adoptOlderRelease(r, held)) {
+        r.rev += 1;
+        r.session.updatedAtMs = Math.max(nowMs, (r.session.updatedAtMs ?? 0) + 1);
+        await this.put({ [KEY]: r });
+      }
+      return r;
+    });
+    const s = rec.session;
+    if (typeof s.expiresAtMs !== "number" || s.expiresAtMs > nowMs) {
+      await kv.put(name, JSON.stringify({ ...s, ledgerRev: rec.rev }), { expirationTtl: sessionKvTtlSecs(s, nowMs) });
+    }
+    const behind = await this.locked(async () => {
+      const r = (await this.get<LedgerRecord>(KEY))!;
+      r.copiedRev = rec.rev;
+      r.base = { credits: s.credits, updatedAtMs: s.updatedAtMs ?? nowMs };
+      await this.put({ [KEY]: r });
+      return r.rev !== rec.rev;
+    });
+    if (behind) await this.wake(Date.now() + COPY_DELAY_MS);
+  }
+}
+
+/**
+ * A KV record without ledgerRev was written by a release that predates this
+ * ledger, during the switch or after a rollback. Apply only what it changed.
+ */
+function adoptOlderRelease(rec: LedgerRecord, kv: SessionLedgerEntry): boolean {
+  if (kv.ledgerRev !== undefined || kv.token !== rec.session.token) return false;
+  if ((kv.updatedAtMs ?? 0) <= rec.base.updatedAtMs) return false;
+  const s = rec.session;
+  s.credits = Math.max(0, s.credits + kv.credits - rec.base.credits);
+  s.grantRefs = [...new Set([...(s.grantRefs ?? []), ...(kv.grantRefs ?? [])])].slice(-50);
+  for (const f of ["usdDeposited", "totalDepositedUsd"] as const) {
+    if ((kv[f] ?? 0) > (s[f] ?? 0)) s[f] = kv[f];
+  }
+  if (kv.isTrial === false && (s.isTrial || s.expiresAtMs)) {
+    s.isTrial = false;
+    delete s.expiresAtMs;
+  }
+  rec.base = { credits: kv.credits, updatedAtMs: kv.updatedAtMs ?? 0 };
+  return true;
+}
+
+// --- Worker side ---------------------------------------------------------
+
+/** The balance could not be read or changed. Nothing may be served or charged. */
+export class SessionStoreUnavailable extends Error {
+  constructor() {
+    super("Balance service unavailable. Retry shortly.");
+  }
+}
+
+export const usesLedger = (env: GatewayEnv, token: string) =>
+  Boolean(env.FUNNEL_DO) && /^hs_[A-Za-z0-9_-]{4,120}$/.test(token);
+
+async function call(env: GatewayEnv, runtime: EdgeRuntime, token: string, op: Op, readKv: boolean): Promise<Reply> {
+  let kv: SessionLedgerEntry | null | undefined;
+  let kvRead = false;
+  const loadKv = async () => {
+    kvRead = true;
+    if (!env.HOLOSOL_TELEMETRY_KV) {
+      kv = runtime.sessions.get(token) ?? null;
+      return;
+    }
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + token);
+      const parsed = parseSessionEntry(raw);
+      // A damaged record is unknown, not empty. Leave it for repair.
+      kv = raw === null ? null : parsed?.token === token ? parsed : undefined;
+    } catch {
+      kv = undefined;
+    }
+  };
+  if (readKv) await loadKv();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 120 * attempt));
+    try {
+      const stub = env.FUNNEL_DO!.get(env.FUNNEL_DO!.idFromName("session:" + token));
+      const res = await stub.fetch("https://funnel-do/ledger", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...op, token, nowMs: Date.now(), ...(kv !== undefined ? { kv } : {}) }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) continue;
+      const reply = (await res.json()) as Reply;
+      if (reply.state !== "need-kv") return reply;
+      if (kvRead && kv === undefined) break;
+      if (!kvRead) { await loadKv(); attempt = -1; if (kv === undefined) break; }
+    } catch {
+      // Every operation carries an ID, so asking again cannot apply it twice.
+    }
+  }
+  throw new SessionStoreUnavailable();
+}
+
+export async function ledgerRead(env: GatewayEnv, runtime: EdgeRuntime, token: string) {
+  const r = await call(env, runtime, token, { op: "read" }, true);
+  return "session" in r ? r.session : null;
+}
+
+/** Takes the credits or returns false. `session` then shows the real balance. */
+export async function ledgerDebit(
+  env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number, clamp = false
+): Promise<boolean> {
+  const r = await call(env, runtime, session.token, { op: "debit", id: crypto.randomUUID(), credits, clamp }, false);
+  session.credits = "session" in r ? r.session.credits : 0;
+  return r.state === "ok";
+}
+
+export async function ledgerRefund(env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number) {
+  const r = await call(env, runtime, session.token, { op: "refund", id: crypto.randomUUID(), credits }, false);
+  if ("session" in r) session.credits = r.session.credits;
+}
+
+/** Keeps an existing key as it is, so a retry can never refill one. */
+export async function ledgerCreate(env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry) {
+  const r = await call(env, runtime, session.token, { op: "create", session }, true);
+  return "session" in r ? r.session : null;
+}
+
+export async function ledgerPay(
+  env: GatewayEnv, runtime: EdgeRuntime, token: string, payment: Omit<Extract<Op, { op: "pay" }>, "op">
+) {
+  const r = await call(env, runtime, token, { op: "pay", ...payment }, true);
+  if (!("session" in r)) throw new SessionStoreUnavailable();
+  return { session: r.session, applied: r.applied === true, credited: r.credited ?? payment.credits };
+}

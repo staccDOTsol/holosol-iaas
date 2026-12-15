@@ -1,4 +1,5 @@
 import type { EdgeRuntime, GatewayEnv } from "./x402";
+import { SessionLedger } from "./session-ledger";
 
 export interface DurableObjectStubLike {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -18,7 +19,10 @@ interface DurableObjectStorageLike {
     exec(query: string, ...bindings: unknown[]): SqlCursorLike;
   };
   get?<T = unknown>(key: string): Promise<T | undefined>;
+  put?(entries: Record<string, unknown>): Promise<void>;
   put?(key: string, value: unknown): Promise<void>;
+  getAlarm?(): Promise<number | null>;
+  setAlarm?(atMs: number): Promise<void>;
 }
 
 export interface DurableObjectStateLike {
@@ -399,11 +403,20 @@ export type TrialClaimDoResult =
   | { ok: false; rateLimited: true; reason: "global_hourly_cap" | "asn_hourly_cap"; retryAfterSecs: number };
 
 const PAYMENT_GRANT_LEASE_MS = 15_000;
-interface PaymentGrantRequest { ref: string; token: string; lease: string; nowMs: number; remaining?: number; release?: boolean }
-interface PaymentGrantRecord { token: string; lease: string; leaseUntilMs: number; remaining: number | null }
+interface PaymentGrantRequest { ref: string; token: string; lease: string; nowMs: number; remaining?: number; release?: boolean;
+  /** Public transaction IDs: only the holder of the named key may be told it. */
+  strict?: boolean;
+  /** The caller proved it can name the key: it derived or already holds it. */
+  proven?: boolean;
+  /** Look without taking the lease. */
+  peek?: boolean;
+  receipt?: Record<string, unknown>;
+}
+interface PaymentGrantRecord { token: string; lease: string; leaseUntilMs: number; remaining: number | null; proven?: boolean; receipt?: Record<string, unknown> }
 export type PaymentGrantResult =
   | { state: "grant" | "busy"; token: string }
-  | { state: "done"; token: string; remaining: number };
+  | { state: "none" | "open" | "denied" }
+  | { state: "done"; token: string; remaining: number; receipt?: Record<string, unknown> };
 
 export class HolosolFunnelDO {
   private readonly state: DurableObjectStateLike;
@@ -414,8 +427,16 @@ export class HolosolFunnelDO {
   private startedAtIso: string | null = null;
   private memGrants = new Map<string, string>();
 
-  constructor(state: DurableObjectStateLike) {
+  private readonly ledger: SessionLedger;
+
+  constructor(state: DurableObjectStateLike, env?: Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV">) {
     this.state = state;
+    this.ledger = new SessionLedger(state, env);
+  }
+
+  /** Only key ledgers set alarms. */
+  alarm(): Promise<void> {
+    return this.ledger.alarm();
   }
 
   private ensureSqlTables(): boolean {
@@ -453,11 +474,20 @@ export class HolosolFunnelDO {
     };
     const rec: PaymentGrantRecord = raw
       ? (JSON.parse(String(raw)) as PaymentGrantRecord)
-      : { token: req.token, lease: "", leaseUntilMs: 0, remaining: null };
-    if (rec.remaining !== null) return { state: "done", token: rec.token, remaining: rec.remaining };
+      : { token: req.token, lease: "", leaseUntilMs: 0, remaining: null, ...(req.proven ? { proven: true } : {}) };
+    if (req.peek && !raw) return { state: "none" };
+    if (req.strict && rec.lease !== req.lease) {
+      const named = rec.proven && req.proven && rec.token === req.token;
+      if (!named && (rec.proven || rec.remaining !== null)) return { state: "denied" };
+    }
+    if (rec.remaining !== null) {
+      return { state: "done", token: rec.token, remaining: rec.remaining, ...(rec.receipt ? { receipt: rec.receipt } : {}) };
+    }
+    if (req.peek) return { state: "open" };
     if (typeof req.remaining === "number") {
       // Credits are already saved, so this is recorded whoever holds the lease.
       rec.remaining = req.remaining;
+      if (req.receipt) rec.receipt = req.receipt;
       save(rec);
       return { state: "done", token: rec.token, remaining: req.remaining };
     }
@@ -708,6 +738,7 @@ export class HolosolFunnelDO {
       const res = this.claimTrialKeyAtomic(body);
       return Response.json(res, { status: 200 });
     }
+    if (request.method === "POST" && url.pathname === "/ledger") return this.ledger.handle(request);
     if (request.method === "POST" && url.pathname === "/payment-grant") {
       const body = (await request.json().catch(() => null)) as PaymentGrantRequest | null;
       if (!body || typeof body.ref !== "string" || !body.ref || typeof body.token !== "string" || typeof body.lease !== "string" || !body.lease || typeof body.nowMs !== "number") {
@@ -740,15 +771,23 @@ export async function paymentGrant(
   req: Omit<PaymentGrantRequest, "nowMs" | "ref">
 ): Promise<PaymentGrantResult | null> {
   if (!env.FUNNEL_DO) return null;
-  const stub = env.FUNNEL_DO.get(env.FUNNEL_DO.idFromName("payment-grant:" + grantRef));
-  const res = await stub.fetch("https://funnel-do/payment-grant", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...req, ref: grantRef, nowMs: Date.now() }),
-    signal: AbortSignal.timeout(4000),
-  });
-  if (!res.ok) throw new Error("Payment record unavailable");
-  return (await res.json()) as PaymentGrantResult;
+  // The lease makes every request repeatable.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 150 * attempt));
+    try {
+      const stub = env.FUNNEL_DO.get(env.FUNNEL_DO.idFromName("payment-grant:" + grantRef));
+      const res = await stub.fetch("https://funnel-do/payment-grant", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...req, ref: grantRef, nowMs: Date.now() }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) return (await res.json()) as PaymentGrantResult;
+    } catch {
+      // try again
+    }
+  }
+  throw new Error("Payment record unavailable");
 }
 
 export async function claimTrialKeyInDo(

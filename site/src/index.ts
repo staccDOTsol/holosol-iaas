@@ -1,4 +1,5 @@
 import { renderStart } from "./start";
+import { SessionStoreUnavailable } from "./session-ledger";
 import { getOgPngBytes } from "./og-image";
 import { getHx402LogoBytes } from "./hx402-logo";
 import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
@@ -5040,6 +5041,15 @@ export default {
       }
       return withDiscoveryHeaders(resp, getRuntimeTopEvHeader(runtime));
     } catch (err) {
+      if (err instanceof SessionStoreUnavailable) {
+        return withDiscoveryHeaders(
+          Response.json(
+            { error: err.message, code: "BALANCE_UNAVAILABLE" },
+            { status: 503, headers: { "access-control-allow-origin": "*", "cache-control": "no-store", "retry-after": "5" } }
+          ),
+          getRuntimeTopEvHeader(runtime)
+        );
+      }
       const safeMsg = redactSecrets(err instanceof Error ? err.message : "internal error", env.HELIUS_RPC_URL);
       return withDiscoveryHeaders(
         Response.json(
