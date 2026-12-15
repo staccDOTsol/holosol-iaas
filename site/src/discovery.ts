@@ -556,7 +556,7 @@ ${buildSharedBalanceMarkdown()}
 
 ## Real-Time Dynamic Pricing & Payment
 - Live rate: $${pricing.liveUsdPerCredit.toFixed(6)}/credit ($${pricing.effectiveCostPer1k.toFixed(3)} per 1k standard reads, dynamic break-even curve)
-- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter + Holosol native voucher/SOL/NOFLOWERS + 14-chain /x402/claim
+- Zero-key mainnet facilitators: PayAI, Kobaru, Ultravioleta (x402-rs v2), Dexter + Holosol native SOL/NOFLOWERS + 14-chain /x402/claim
 
 ## 100x+ Limits (Auto-Chunked, Paid Per Chunk)
 - getMultipleAccounts (10k gMA vs 100), getSignatureStatuses (10k vs 256), getSignaturesForAddress (10k gSFA vs 1k), getBlocks (5M vs 500k), eth_getLogs (500k vs 10k on all 13 EVM chains), JSON-RPC batches (500 batch)

@@ -518,6 +518,33 @@ describe("x402 v2 gateway, free probes, discovery & redaction", () => {
       expect(resp1.headers.get(HEADER_PAYMENT_RESPONSE)).toBeNull();
       expect(upstreamCalls).toBe(0);
       expect(rt.sessions.size).toBe(0);
+
+      // Every other paid route takes the same header.
+      const body = (method: string) => JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: [TEST_ENV.TREASURY_SOL] });
+      const routes: Array<[path: string, method: string, body?: string]> = [
+        ["/rpc", "POST", `[${Array(20).fill(body("getBalance")).join()}]`],
+        ["/evm/base", "POST", body("eth_getBalance")],
+        ["/mcp", "POST", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "holosol_rpc_call", arguments: { method: "getBalance", params: [TEST_ENV.TREASURY_SOL] } } })],
+        ["/snapshot.tar.bz2", "GET"],
+        ["/incremental-snapshot.tar.bz2", "GET"],
+        ["/api/x402/arena/allocate", "POST", JSON.stringify({ capitalUsd: 500, riskProfile: "kelly" })],
+        ["/api/x402/bridge/quote", "POST", JSON.stringify({ fromChain: "base", toChain: "solana", token: "USDC", amount: "1000000" })],
+      ];
+      for (const header of [HEADER_PAYMENT_SIGNATURE, "x-payment"]) {
+        for (const [path, method, routeBody] of routes) {
+          const r = await worker.fetch(
+            new Request("https://holosol.xyz" + path, {
+              method, body: routeBody,
+              headers: { "content-type": "application/json", "user-agent": "curl/8", [header]: encodeHeaderJson(payPayload) },
+            }),
+            { ...envWithUpstream, HOLOSOL_FLEET_TOKEN: "fixture" } as GatewayEnv
+          );
+          const text = await r.text() + (r.headers.get(HEADER_PAYMENT_RESPONSE) ?? "");
+          expect([path, text.includes("hs_"), text.includes("480860000")]).toEqual([path, false, false]);
+          if (path !== "/mcp") expect([path, r.status >= 400 && r.status < 500]).toEqual([path, true]);
+        }
+      }
     } finally {
       globalThis.fetch = origFetch;
     }
