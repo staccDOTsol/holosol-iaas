@@ -43,8 +43,8 @@
     "ELYSIUM_RPC": "https://rpc.montramarkets.xyz",
     "TREASURY_SOL": "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth",
     "TREASURY_SOL_PREVIOUS": "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
-    // Unix time of the release that switched wallets. Set it just before that release.
-    "TREASURY_SOL_SINCE": "0",
+    // Unix time of the release that switched wallets (2026-12-15). Must match live: 0 stops Solana payments.
+    "TREASURY_SOL_SINCE": "1797349123",
     "TREASURY_EVM": "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
     "STRIPE_PROFILE_ID": "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm",
     "REPO_AGAVE": "https://github.com/staccDOTsol/agave",
