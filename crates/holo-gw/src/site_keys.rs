@@ -123,7 +123,9 @@ fn key_from(headers: &HeaderMap, uri: &Uri) -> Option<String> {
 
 /// Runs before every HTTP and WebSocket handler.
 pub async fn middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if let Some(key) = key_from(req.headers(), req.uri()) {
+    if req.uri().path() != "/x402/grpc-auth"
+        && let Some(key) = key_from(req.headers(), req.uri())
+    {
         ensure(&state, &key).await;
     }
     next.run(req).await
@@ -263,6 +265,27 @@ mod tests {
             app.clone().oneshot(req).await.unwrap();
             assert_eq!(balance(&state, &format!("hs_header_key_{}", i + 1)), 1_000, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_site_key_cannot_open_the_unmetered_outside_stream() {
+        let (state, ledger) = setup(50_000).await;
+        let app = Router::new()
+            .route("/x402/grpc-auth", post(crate::grpc_auth::handle_grpc_ext_authz))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), middleware))
+            .with_state(state.clone());
+        let open = |key: &'static str| {
+            let req = Request::post("/x402/grpc-auth").header("x-token", key).body(axum::body::Body::empty());
+            app.clone().oneshot(req.unwrap())
+        };
+        assert_eq!(open(KEY).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(ledger.lock().unwrap().calls, 0);
+        // Not even with credits already drawn by another call.
+        ensure(&state, KEY).await;
+        assert_eq!(open(KEY).await.unwrap().status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(balance(&state, KEY), 1_000);
+        state.grant_api_key_credits("g", "hk_x402_server_key", None, 100);
+        assert_eq!(open("hk_x402_server_key").await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
