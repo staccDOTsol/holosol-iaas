@@ -236,6 +236,22 @@ pub struct EvmBatchLimit {
     pub refused: usize,
     /// Rate limited until then
     pub rest_until: Option<Instant>,
+    /// Rests in a row
+    pub rests: u32,
+}
+
+impl EvmBatchLimit {
+    pub fn is_resting(&self) -> bool {
+        self.rest_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Leaves the provider alone for `base`, and twice as long each time it is still limited afterwards.
+    pub fn rest(&mut self, base: Duration) {
+        if !self.is_resting() {
+            self.rest_until = Some(Instant::now() + base * (1 << self.rests.min(3)));
+            self.rests += 1;
+        }
+    }
 }
 
 pub struct AppState {
