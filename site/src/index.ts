@@ -2298,7 +2298,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
     <div class="hero-metrics">
       <span class="hero-rps" id="hero-rps">${heroRpsVal.toFixed(1)} RPS</span>
       <span class="pill" id="hero-sov">${heroSovLabel}</span>
-      <span class="pill">22 sBPFv3 + 20 EVM LIVE</span>
+      <span class="pill">11 sBPFv3 + 20 EVM LIVE</span>
       <button type="button" class="pill pill-btn" id="hero-arena-pill" data-lens-jump="arena">${ssrArenaLive} ARENA · ${ssrArenaGames} GAMES · ${ssrArenaPlayable} PLAYABLE</button>
       <a class="pill pill-btn" id="hero-pulse-link" href="/pulse" style="text-decoration:none;">LIVE SSE PULSE</a>
     </div>
