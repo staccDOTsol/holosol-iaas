@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use holo_common::{
     evm::{
         classify_evm_method, evm_admission_floor_credits, evm_cache_ttl_ms,
@@ -579,27 +579,271 @@ async fn dispatch_evm_payload(
 ) -> EvmRoutedResult {
     match payload {
         JsonRpcPayload::Single(req) => dispatch_evm_single(state, chain, upstream_url, req).await,
-        JsonRpcPayload::Batch(reqs) => {
-            let futs = reqs
-                .iter()
-                .map(|r| dispatch_evm_single(state, chain, upstream_url, r));
-            let results = join_all(futs).await;
-            let mut out = Vec::with_capacity(results.len());
-            let mut all_cached = !results.is_empty();
-            for r in results {
-                all_cached &= r.cache_hit;
-                let parsed: Value = serde_json::from_slice(&r.body)
-                    .unwrap_or_else(|_| jsonrpc_error(Value::Null, -32603, "upstream non-JSON"));
-                out.push(parsed);
-            }
-            let body = Bytes::from(serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec()));
-            EvmRoutedResult {
-                body,
-                plane_label: if all_cached { "evm-cache" } else { "evm-batch" },
-                cache_hit: all_cached,
+        JsonRpcPayload::Batch(reqs) => dispatch_evm_batch(state, chain, upstream_url, reqs).await,
+    }
+}
+
+/// Batch sizes offered to a provider, largest first. Public ones accept between 3 and 100 calls.
+const EVM_BATCH_SIZES: [usize; 4] = [50, 25, 10, 3];
+/// Batches in flight to one provider.
+const EVM_BATCH_CONCURRENCY: usize = 4;
+/// Calls of one batch in flight when they travel one by one.
+const EVM_SINGLE_CONCURRENCY: usize = 16;
+/// How long a rate limited provider is left alone.
+const EVM_BATCH_REST: Duration = Duration::from_secs(3);
+/// Time allowed for the one-by-one retries of a batch, so callers get an answer before they time out.
+const EVM_SINGLE_BUDGET: Duration = Duration::from_secs(8);
+
+/// Answers a batch in the caller's order and with the caller's ids. Reads of the latest state travel as
+/// real JSON-RPC batches: sent one by one, a large batch trips every public provider's rate limit.
+async fn dispatch_evm_batch(
+    state: &Arc<AppState>,
+    chain: &str,
+    upstream_url: Option<&str>,
+    reqs: &[JsonRpcRequest],
+) -> EvmRoutedResult {
+    let (mut plain, mut other): (Vec<usize>, Vec<usize>) =
+        (0..reqs.len()).partition(|&i| is_latest_state_read(&reqs[i]));
+    if plain.len() < 2 {
+        other.append(&mut plain);
+    }
+    let singles: Vec<_> = other
+        .iter()
+        .map(|&i| dispatch_evm_single(state, chain, upstream_url, &reqs[i]))
+        .collect();
+    let all_plain_absent = plain.is_empty();
+    let (singles, reads) = tokio::join!(
+        stream::iter(singles).buffered(EVM_SINGLE_CONCURRENCY).collect::<Vec<_>>(),
+        dispatch_latest_state_reads(state, chain, upstream_url, reqs, plain)
+    );
+
+    let mut all_cached = all_plain_absent && !singles.is_empty();
+    let mut out = vec![Value::Null; reqs.len()];
+    for (i, r) in other.into_iter().zip(singles) {
+        all_cached &= r.cache_hit;
+        out[i] = parse_evm_body(&r.body);
+    }
+    for (i, mut answer) in reads {
+        answer["id"] = reqs[i].id.clone();
+        out[i] = answer;
+    }
+    EvmRoutedResult {
+        body: Bytes::from(serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec())),
+        plane_label: if all_cached { "evm-cache" } else { "evm-batch" },
+        cache_hit: all_cached,
+    }
+}
+
+fn parse_evm_body(body: &[u8]) -> Value {
+    serde_json::from_slice(body)
+        .unwrap_or_else(|_| jsonrpc_error(Value::Null, -32603, "upstream non-JSON"))
+}
+
+/// Cheap reads of the current state, which any provider can answer inside a batch. Past blocks need the
+/// archive, and logs, traces and transactions always go alone.
+fn is_latest_state_read(req: &JsonRpcRequest) -> bool {
+    let method = matches!(
+        req.method.as_str(),
+        "eth_call" | "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_estimateGas"
+    );
+    let Some(params) = req.params.as_array().filter(|p| method && !p.is_empty()) else {
+        return false;
+    };
+    match params.get(1) {
+        None => true,
+        Some(block) => matches!(block.as_str(), Some("latest" | "pending")),
+    }
+}
+
+/// Reads `ids` in batches, provider after provider, then one by one whatever none of them answered.
+async fn dispatch_latest_state_reads(
+    state: &Arc<AppState>,
+    chain: &str,
+    upstream_url: Option<&str>,
+    reqs: &[JsonRpcRequest],
+    mut ids: Vec<usize>,
+) -> Vec<(usize, Value)> {
+    let mut answers = Vec::with_capacity(ids.len());
+    // A caller's dedicated node is never swapped for a shared provider.
+    let shared = upstream_url == state.evm_upstreams.get(chain).map(String::as_str);
+    let peers = state.evm_batch_peers.get(chain).filter(|_| shared);
+    for url in upstream_url.into_iter().chain(peers.into_iter().flatten().map(String::as_str)) {
+        if ids.is_empty() {
+            break;
+        }
+        let found = read_in_batches(state, url, reqs, &ids).await;
+        ids.retain(|i| !found.iter().any(|(j, _)| j == i));
+        answers.extend(found);
+    }
+
+    let deadline = tokio::time::Instant::now() + EVM_SINGLE_BUDGET;
+    let retries: Vec<_> = ids
+        .into_iter()
+        .map(|i| async move {
+            let call = dispatch_evm_single(state, chain, upstream_url, &reqs[i]);
+            let answer = match tokio::time::timeout_at(deadline, call).await {
+                Ok(r) => parse_evm_body(&r.body),
+                Err(_) => jsonrpc_error(
+                    Value::Null,
+                    -32005,
+                    format!("EVM providers for '{chain}' are busy, retry this call"),
+                ),
+            };
+            (i, answer)
+        })
+        .collect();
+    let retried: Vec<_> = stream::iter(retries)
+        .buffer_unordered(EVM_SINGLE_CONCURRENCY)
+        .collect()
+        .await;
+    answers.extend(retried);
+    answers
+}
+
+/// Sends `ids` to one provider in batches it accepts and returns the calls it answered.
+async fn read_in_batches(
+    state: &Arc<AppState>,
+    url: &str,
+    reqs: &[JsonRpcRequest],
+    ids: &[usize],
+) -> Vec<(usize, Value)> {
+    let mut answers = Vec::with_capacity(ids.len());
+    let mut todo = ids.to_vec();
+    while let Some(size) = evm_batch_size(state, url) {
+        let batches: Vec<_> = todo
+            .chunks(size)
+            .map(|chunk| async move {
+                // Another batch may have hit the rate limit while this one waited its turn.
+                if evm_batch_size(state, url).is_none() {
+                    return (chunk, EvmBatchReply::default());
+                }
+                (chunk, post_evm_batch(state, url, reqs, chunk).await)
+            })
+            .collect();
+        let replies: Vec<_> = stream::iter(batches)
+            .buffer_unordered(EVM_BATCH_CONCURRENCY)
+            .collect()
+            .await;
+        let mut refused = Vec::new();
+        for (chunk, reply) in replies {
+            answers.extend(reply.answers.into_iter().map(|(n, v)| (chunk[n], v)));
+            if reply.refused {
+                refused.extend_from_slice(chunk);
             }
         }
+        if refused.is_empty() {
+            break;
+        }
+        let smaller = 1 + EVM_BATCH_SIZES.iter().position(|&s| s == size).unwrap_or(0);
+        let mut limit = state.evm_batch_limits.entry(url.to_string()).or_default();
+        limit.refused = limit.refused.max(smaller);
+        drop(limit);
+        todo = refused;
     }
+    answers
+}
+
+/// The batch size to use with a provider, or `None` while it rests or when it refuses batches.
+fn evm_batch_size(state: &AppState, url: &str) -> Option<usize> {
+    let limit = state.evm_batch_limits.get(url).map(|l| *l).unwrap_or_default();
+    if limit.rest_until.is_some_and(|t| Instant::now() < t) {
+        return None;
+    }
+    EVM_BATCH_SIZES.get(limit.refused).copied()
+}
+
+#[derive(Debug, Default)]
+struct EvmBatchReply {
+    /// Position in the batch and its JSON-RPC answer
+    answers: Vec<(usize, Value)>,
+    /// The provider takes no batch of this size
+    refused: bool,
+    /// The provider is rate limited
+    busy: bool,
+}
+
+async fn post_evm_batch(
+    state: &Arc<AppState>,
+    url: &str,
+    reqs: &[JsonRpcRequest],
+    ids: &[usize],
+) -> EvmBatchReply {
+    // Fresh ids: callers may repeat theirs, and an id is how an answer finds its call.
+    let calls: Vec<Value> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| json!({ "jsonrpc": "2.0", "id": n, "method": reqs[i].method, "params": reqs[i].params }))
+        .collect();
+    let fleet = url.contains(".holosol.xyz");
+    let mut rb = state.http.post(url).json(&calls);
+    if fleet {
+        if let Some(ref tok) = state.cfg.fleet_token {
+            rb = rb.header("x-holosol-fleet-token", tok.trim());
+        }
+    } else {
+        rb = rb.timeout(Duration::from_secs(5));
+    }
+    let resp = match rb.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(url = %crate::config::redact_rpc_url(url), error = %e.without_url(), "EVM batch failed");
+            return EvmBatchReply::default();
+        }
+    };
+    let limited = resp.status() == StatusCode::TOO_MANY_REQUESTS;
+    let body = resp.bytes().await.unwrap_or_default();
+    let mut reply = read_evm_batch_reply(&body, ids.len(), fleet);
+    reply.busy |= limited && reply.answers.is_empty() && !reply.refused;
+    if reply.busy {
+        state.evm_batch_limits.entry(url.to_string()).or_default().rest_until =
+            Some(Instant::now() + EVM_BATCH_REST);
+    }
+    reply
+}
+
+/// Sorts a provider's reply into answers, a refusal of the batch itself and a rate limit. A failed call is
+/// an answer like any other (a reverted `eth_call`, say) unless the provider never ran it. With `fleet` the
+/// reply comes from another Holosol node, which has already tried everything it can.
+fn read_evm_batch_reply(body: &[u8], len: usize, fleet: bool) -> EvmBatchReply {
+    let items = match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(items)) => items,
+        Ok(single) => vec![single],
+        Err(_) => return EvmBatchReply::default(),
+    };
+    let mut reply = EvmBatchReply::default();
+    let mut batch_error = false;
+    let mut seen = vec![false; len];
+    for item in items {
+        if let Some(err) = item.get("error").filter(|e| !fleet && !e.is_null()) {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let msg = err.get("message").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            let reverted = code == 3 || msg.contains("revert");
+            if !reverted && msg.contains("batch") {
+                batch_error = true;
+                continue;
+            }
+            let busy = matches!(code, 429 | -32005 | -32007 | -32016)
+                || ["rate limit", "request limit", "too many requests", "capacity", "overloaded"]
+                    .iter()
+                    .any(|s| msg.contains(s));
+            if !reverted && busy {
+                reply.busy = true;
+                continue;
+            }
+            if !reverted && code == -32603 {
+                continue;
+            }
+        } else if item.get("result").is_none() && item.get("error").is_none() {
+            continue;
+        }
+        let slot = item.get("id").and_then(Value::as_u64).map(|n| n as usize);
+        if let Some(n) = slot.filter(|&n| n < len && !seen[n]) {
+            seen[n] = true;
+            reply.answers.push((n, item));
+        }
+    }
+    reply.refused = batch_error && reply.answers.is_empty();
+    reply
 }
 
 async fn dispatch_evm_single(
@@ -1412,6 +1656,228 @@ mod tests {
         assert_eq!(follow_resp.status(), StatusCode::OK);
         assert_eq!(follow_resp.headers().get("x-holosol-plane").unwrap(), "evm-cache");
 
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    /// Answers batches and single calls, recording every body it gets. `reply` decides each batch.
+    async fn spawn_batch_upstream(
+        reply: fn(&[Value]) -> (StatusCode, Value),
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let log = seen.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                log.lock().unwrap().push(body.clone());
+                async move {
+                    match body.as_array() {
+                        Some(calls) => {
+                            let (status, v) = reply(calls);
+                            (status, Json(v))
+                        }
+                        None => (StatusCode::OK, Json(echo(&body))),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, seen)
+    }
+
+    /// The answer names the call it belongs to: `method:first param`.
+    fn echo(call: &Value) -> Value {
+        let method = call["method"].as_str().unwrap_or("");
+        let of = call["params"][0].as_str().unwrap_or("");
+        json!({ "jsonrpc": "2.0", "id": call["id"], "result": format!("{method}:{of}") })
+    }
+
+    fn balance(id: Value, address: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "eth_getBalance", "params": [address, "latest"] })
+    }
+
+    async fn send_batch(app: &Router, key: &str, calls: &[Value]) -> (HeaderMap, Vec<Value>) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/evm/ethereum")
+            .header("authorization", format!("Bearer {key}"))
+            .body(axum::body::Body::from(serde_json::to_vec(calls).unwrap()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let headers = resp.headers().clone();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn batches(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<usize> {
+        seen.lock().unwrap().iter().filter_map(|b| b.as_array().map(Vec::len)).collect()
+    }
+
+    fn singles(seen: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<String> {
+        let seen = seen.lock().unwrap();
+        seen.iter().filter_map(|b| b["method"].as_str().map(String::from)).collect()
+    }
+
+    #[tokio::test]
+    async fn evm_batch_travels_as_batches_and_keeps_order_and_ids() {
+        // This provider answers back to front.
+        let (url, seen) =
+            spawn_batch_upstream(|c| (StatusCode::OK, c.iter().rev().map(echo).collect())).await;
+        let (app, state) = build_test_app(&format!("ethereum={url}"));
+        let (key, _) = state.credit_wallet("wallet_batch_order", 10_000);
+
+        // Repeated, text and null ids all come back as sent.
+        let mut calls: Vec<Value> = (0..118).map(|i| balance(json!(i % 7), &format!("0x{i}"))).collect();
+        calls.push(balance(json!("last"), "0xa"));
+        calls.push(balance(Value::Null, "0xb"));
+        let (headers, out) = send_batch(&app, &key, &calls).await;
+
+        assert_eq!(out.len(), 120);
+        for (call, answer) in calls.iter().zip(&out) {
+            assert_eq!(answer["id"], call["id"]);
+            assert_eq!(answer["result"], echo(call)["result"]);
+        }
+        let mut sizes = batches(&seen);
+        sizes.sort();
+        assert_eq!(sizes, [20, 50, 50]);
+        assert!(singles(&seen).is_empty());
+        assert_eq!(headers.get("x-holosol-plane").unwrap(), "evm-batch");
+        let charged: u64 =
+            headers.get("x-holosol-actual-credits").unwrap().to_str().unwrap().parse().unwrap();
+        assert!(charged >= 120, "every call in a batch is metered, got {charged}");
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn evm_batch_retries_unanswered_calls_one_by_one_and_keeps_reverts() {
+        let (url, seen) = spawn_batch_upstream(|calls| {
+            let answers = calls.iter().filter_map(|c| match c["params"][0].as_str()? {
+                "0xmissing" => None,
+                "0xbroken" => Some(json!({ "jsonrpc": "2.0", "id": c["id"], "error": { "code": -32603, "message": "internal error" } })),
+                "0xrevert" => Some(json!({ "jsonrpc": "2.0", "id": c["id"], "error": { "code": 3, "message": "execution reverted: batch too many requests" } })),
+                _ => Some(echo(c)),
+            });
+            (StatusCode::OK, answers.collect())
+        })
+        .await;
+        let (app, state) = build_test_app(&format!("ethereum={url}"));
+        let (key, _) = state.credit_wallet("wallet_batch_partial", 1_000);
+
+        let calls: Vec<Value> = ["0x1", "0xmissing", "0xrevert", "0xbroken", "0x2"]
+            .iter()
+            .enumerate()
+            .map(|(i, a)| balance(json!(i), a))
+            .collect();
+        let (_, out) = send_batch(&app, &key, &calls).await;
+
+        for i in [0, 1, 3, 4] {
+            assert_eq!(out[i]["result"], echo(&calls[i])["result"]);
+        }
+        assert_eq!(out[2]["error"]["code"], 3, "a revert is the answer, not a failure");
+        assert_eq!(out.iter().map(|o| o["id"].clone()).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert_eq!(batches(&seen), [5]);
+        assert_eq!(singles(&seen).len(), 2);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn evm_batch_leaves_out_everything_but_latest_state_reads() {
+        let (url, seen) = spawn_batch_upstream(|c| (StatusCode::OK, c.iter().map(echo).collect())).await;
+        let (app, state) = build_test_app(&format!("ethereum={url}"));
+        let (key, _) = state.credit_wallet("wallet_batch_alone", 1_000);
+
+        let call = |method: &str, params: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let alone = [
+            call("eth_sendRawTransaction", json!(["0xdead"])),
+            call("eth_getLogs", json!([{}])),
+            call("debug_traceTransaction", json!(["0xabc"])),
+            call("eth_getBalance", json!(["0x1", "0x10"])),
+            call("eth_getBalance", json!(["0x1", "finalized"])),
+            call("eth_call", json!([{ "to": "0x1" }, { "blockHash": "0x2" }])),
+            call("eth_getStorageAt", json!(["0x1", "0x0", "latest"])),
+        ];
+        let mut calls = alone.to_vec();
+        calls.insert(3, balance(json!(2), "0x1"));
+        calls.push(balance(json!(3), "0x2"));
+        let (_, out) = send_batch(&app, &key, &calls).await;
+
+        assert_eq!(out.len(), 9);
+        assert!(out.iter().all(|o| o.get("result").is_some()));
+        assert_eq!(batches(&seen), [2], "only the two plain balance reads are batched");
+        let mut sent = singles(&seen);
+        sent.sort();
+        let mut expected: Vec<String> = alone.iter().map(|c| c["method"].as_str().unwrap().into()).collect();
+        expected.sort();
+        assert_eq!(sent, expected, "each other call is sent exactly once");
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn evm_batch_learns_a_smaller_size_and_works_without_batches() {
+        // dRPC's free plan refuses the whole batch above its size.
+        let (small, seen) = spawn_batch_upstream(|calls| {
+            if calls.len() > 10 {
+                let error = json!({ "code": 31, "message": "Batch of more than 10 requests are not allowed on free plan" });
+                return (StatusCode::BAD_REQUEST, json!([{ "jsonrpc": "2.0", "id": null, "error": error }]));
+            }
+            (StatusCode::OK, calls.iter().map(echo).collect())
+        })
+        .await;
+        let (app, state) = build_test_app(&format!("ethereum={small}"));
+        let (key, _) = state.credit_wallet("wallet_batch_small", 10_000);
+        let calls: Vec<Value> = (0..30).map(|i| balance(json!(i), &format!("0x{i}"))).collect();
+        for _ in 0..2 {
+            let (_, out) = send_batch(&app, &key, &calls).await;
+            assert!(calls.iter().zip(&out).all(|(c, o)| o["result"] == echo(c)["result"]));
+        }
+        let mut sizes = batches(&seen);
+        assert_eq!(sizes.split_off(sizes.len() - 3), [10, 10, 10], "the second batch starts at the size learned");
+        assert!(singles(&seen).is_empty());
+
+        let (never, seen) = spawn_batch_upstream(|_| {
+            (StatusCode::BAD_REQUEST, json!({ "error": { "code": -32600, "message": "batch requests are not supported" } }))
+        })
+        .await;
+        let (app, state) = build_test_app(&format!("ethereum={never}"));
+        let (key, _) = state.credit_wallet("wallet_batch_never", 10_000);
+        let (_, out) = send_batch(&app, &key, &calls).await;
+        assert!(calls.iter().zip(&out).all(|(c, o)| o["id"] == c["id"] && o["result"] == echo(c)["result"]));
+        assert_eq!(singles(&seen).len(), 30);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn evm_batch_moves_to_the_next_provider_when_rate_limited() {
+        let (busy, busy_seen) = spawn_batch_upstream(|calls| {
+            let error = json!({ "code": -32005, "message": "Rate limit exceeded" });
+            let all = calls.iter().map(|c| json!({ "jsonrpc": "2.0", "id": c["id"], "error": error }));
+            (StatusCode::TOO_MANY_REQUESTS, all.collect())
+        })
+        .await;
+        let (spare, spare_seen) =
+            spawn_batch_upstream(|c| (StatusCode::OK, c.iter().map(echo).collect())).await;
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.evm_upstreams = format!("ethereum={busy}");
+        cfg.evm_batch_peers = format!("ethereum={spare}");
+        cfg.state_path = format!("/tmp/holo-gw-evm-test-{}.json", uuid::Uuid::new_v4().simple());
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/evm/{chain}", post(handle_evm_rpc_post))
+            .with_state(state.clone());
+        let (key, _) = state.credit_wallet("wallet_batch_busy", 10_000);
+
+        let calls: Vec<Value> = (0..40).map(|i| balance(json!(i), &format!("0x{i}"))).collect();
+        for _ in 0..2 {
+            let (_, out) = send_batch(&app, &key, &calls).await;
+            assert!(calls.iter().zip(&out).all(|(c, o)| o["result"] == echo(c)["result"]));
+        }
+        assert_eq!(batches(&busy_seen), [40], "a rate limited provider is left to rest");
+        assert_eq!(batches(&spare_seen), [40, 40]);
+        assert!(singles(&busy_seen).is_empty());
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 

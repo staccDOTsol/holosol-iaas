@@ -117,6 +117,11 @@ pub struct GwConfig {
     )]
     pub evm_upstreams: String,
 
+    /// More providers for batched EVM reads, tried in order when the upstream above is rate limited or
+    /// refuses the batch: `chain=url|url,chain2=url`
+    #[arg(long, env = "HOLO_EVM_BATCH_PEERS", default_value = "")]
+    pub evm_batch_peers: String,
+
     /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for local-first serving & historical fallback
     #[arg(long, env = "HOLO_EVM_ARCHIVE_URL")]
     pub evm_archive_url: Option<String>,
@@ -275,6 +280,16 @@ impl GwConfig {
 
     pub fn parsed_evm_upstreams(&self) -> std::collections::BTreeMap<String, String> {
         holo_common::evm::parse_evm_upstreams(&self.evm_upstreams)
+    }
+
+    pub fn parsed_evm_batch_peers(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        holo_common::evm::parse_evm_upstreams(&self.evm_batch_peers)
+            .into_iter()
+            .map(|(chain, urls)| {
+                let urls = urls.split('|').map(str::trim).filter(|u| !u.is_empty());
+                (chain, urls.map(String::from).collect())
+            })
+            .collect()
     }
 }
 
