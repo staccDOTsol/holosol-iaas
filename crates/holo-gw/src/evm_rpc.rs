@@ -674,13 +674,17 @@ async fn dispatch_latest_state_reads(
 ) -> (Vec<(usize, Value)>, Duration) {
     let mut answers = Vec::with_capacity(ids.len());
     let mut waited = Duration::ZERO;
-    // A caller's dedicated node is never swapped for a shared provider.
-    let shared = upstream_url == state.evm_upstreams.get(chain).map(String::as_str);
+    // A caller's dedicated node is never swapped for a shared provider, and the chains of the other
+    // Holosol node are left to it.
+    let shared = state.evm_local_chains.contains(chain)
+        && upstream_url == state.evm_upstreams.get(chain).map(String::as_str);
     let peers = state.evm_batch_peers.get(chain).filter(|_| shared);
-    let providers: Vec<&str> = upstream_url
+    let mut providers: Vec<&str> = upstream_url
         .into_iter()
         .chain(peers.into_iter().flatten().map(String::as_str))
         .collect();
+    // Those that take the larger batches first.
+    providers.sort_by_key(|url| state.evm_batch_limits.get(*url).map_or(0, |l| l.refused));
     for retry in [false, true] {
         if retry && !ids.is_empty() {
             let resting = |url: &&str| state.evm_batch_limits.get(*url)?.rest_until;
@@ -1896,6 +1900,7 @@ mod tests {
         let mut cfg = GwConfig::parse_from(["holo-gw"]);
         cfg.evm_upstreams = format!("ethereum={busy}");
         cfg.evm_batch_peers = format!("ethereum={spare}");
+        cfg.evm_local_chains = vec!["ethereum".into()];
         cfg.state_path = format!("/tmp/holo-gw-evm-test-{}.json", uuid::Uuid::new_v4().simple());
         let state = AppState::new(cfg);
         let app = Router::new()
@@ -1912,6 +1917,10 @@ mod tests {
         assert_eq!(batches(&spare_seen), [40, 40]);
         assert!(singles(&busy_seen).is_empty());
         let _ = std::fs::remove_file(&state.cfg.state_path);
+
+        let defaults = GwConfig::parse_from(["holo-gw"]).parsed_evm_batch_peers();
+        assert_eq!(defaults["bnb"].len(), 2);
+        assert!(defaults.values().flatten().all(|url| url.starts_with("https://")));
     }
 
     #[tokio::test]
