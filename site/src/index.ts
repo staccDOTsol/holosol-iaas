@@ -168,7 +168,6 @@ const FTL_STATUS_URL = "https://ftl.holosol.xyz/api/status";
 const FTL_FLY_PERF_8X_USD_MO = 247;
 const FTL_HELIUS_BIZ_STREAM_USD_MO = 499;
 const FTL_EGRESS_USD_PER_GB = 0.08;
-const DEFAULT_CHERRY_CREDIT_EUR = 220.47;
 const CHERRY_CREDIT_KV_KEY = "cherry:credit:v1";
 const CHERRY_CREDIT_CACHE_TTL_MS = 60_000;
 const CHERRY_API_SYNC_TTL_MS = 5 * 60_000;
@@ -178,7 +177,7 @@ const COMBOS_UPSTREAM_ORIGIN = "https://holosol-combos.jarettrsdunn.workers.dev"
 interface CherryCreditRecord {
   creditEur: number;
   updatedAtMs: number;
-  source: "cherry-api" | "kv-sync" | "env-default";
+  source: "cherry-api" | "kv-sync" | "env-default" | "unavailable";
 }
 
 let cherryCreditCache: { fetchedAtMs: number; record: CherryCreditRecord } | null = null;
@@ -267,12 +266,13 @@ async function resolveLiveCherryCredit(
 
   // 3. Fallback to explicit env.CHERRY_CREDIT_EUR or baseline constant
   if (!bestRec) {
-    const envVal = Number(env.CHERRY_CREDIT_EUR);
-    bestRec = {
-      creditEur: Number.isFinite(envVal) && envVal >= 0 ? envVal : DEFAULT_CHERRY_CREDIT_EUR,
-      updatedAtMs: nowMs,
-      source: "env-default",
-    };
+    // No fixed baseline: without the Cherry API, a KV record or an explicit env value the credit is unknown.
+    const envRaw = env.CHERRY_CREDIT_EUR;
+    const envVal = envRaw !== undefined && String(envRaw).trim() !== "" ? Number(envRaw) : Number.NaN;
+    bestRec =
+      Number.isFinite(envVal) && envVal >= 0
+        ? { creditEur: envVal, updatedAtMs: nowMs, source: "env-default" }
+        : { creditEur: Number.NaN, updatedAtMs: nowMs, source: "unavailable" };
   }
 
   cherryCreditCache = { fetchedAtMs: nowMs, record: bestRec };
@@ -764,7 +764,7 @@ interface FleetStatsPayload {
     liveBurnUsdPerHr: number;
     cherryBurnEurPerHr: number;
     cherryCreditEur: number;
-    cherryCreditSource: "cherry-api" | "kv-sync" | "env-default";
+    cherryCreditSource: "cherry-api" | "kv-sync" | "env-default" | "unavailable";
     cherryCreditUpdatedAt: string;
     cherryRunwayDays: number | null;
     pmfCoveragePct: number;
@@ -2387,7 +2387,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       </div>
       <div class="mini-kpis">
         <div class="mk"><div class="l">Fleet Rate / hr</div><div class="v" id="st-reqs">${fmtCompactRate(pmf.stacc.reqsPerHr)}/hr</div><div class="s" id="st-rps">${pmf.stacc.sustainedRps.toFixed(1)} RPS · ${fmtCompactRate(pmf.stacc.projected24hReqs)}/24h</div></div>
-        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays ?? 0}d</div></div>
+        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays != null ? pmf.cherryRunwayDays + "d" : "credit not synced"}</div></div>
         <div class="mk"><div class="l">Active Apps (1h)</div><div class="v" id="st-apps-cnt">${pmf.stacc.activeApps.length}</div><div class="s" id="st-apps">${escHtml(pmf.stacc.activeApps.slice(0, 3).join(", "))}</div></div>
         <div class="mk"><div class="l">Break-Even / hr</div><div class="v hi" id="st-be-hr">${fmtCompactRate(pmf.stacc.breakEvenPaidPerHr)}/hr</div><div class="s" id="st-be-rps">${pmf.stacc.breakEvenRps.toFixed(2)} RPS for €${pmf.cherryBurnEurPerHr.toFixed(3)}/h</div></div>
       </div>
@@ -3261,7 +3261,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       setTxt("st-rps", Number(st.sustainedRps || st.rps || 0).toFixed(1) + " RPS · " + fmtRate(st.projected24hReqs) + "/24h");
       setTxt("st-onchain-pill", "ON-CHAIN " + Number(st.settledCalls || 0) + " TX · $" + Number(st.paidUsd || 0).toFixed(4) + " USDC");
       setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + "/h");
-      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays || 0) + "d");
+      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays != null ? pmf.cherryRunwayDays + "d" : "credit not synced"));
       if (Array.isArray(st.activeApps)) {
         setTxt("st-apps-cnt", String(st.activeApps.length));
         setTxt("st-apps", st.activeApps.slice(0, 3).join(", "));
