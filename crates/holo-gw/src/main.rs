@@ -1,3 +1,4 @@
+mod app_usage;
 mod browser_shim;
 mod cherry;
 mod config;

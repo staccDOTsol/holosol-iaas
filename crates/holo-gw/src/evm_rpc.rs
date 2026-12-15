@@ -149,6 +149,13 @@ pub async fn handle_evm_rpc_post(
             dispatch_evm_payload(&state, &chain, fallback_upstream.as_deref(), &payload).await;
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let resp_bytes = routed.body.len();
+        let credits = dynamic_execution_credits(
+            admission_floor,
+            elapsed_us.saturating_sub(routed.non_billable_us),
+            request_bytes + resp_bytes,
+            routed.cache_hit,
+        );
+        state.app_usage.add(&headers, query.app.as_deref(), request_bytes, resp_bytes, credits);
         let mut resp = Response::new(axum::body::Body::from(routed.body));
         *resp.status_mut() = StatusCode::OK;
         let hdrs = resp.headers_mut();
@@ -2077,6 +2084,7 @@ mod tests {
         assert_eq!(r.headers().get("x-holosol-caller").unwrap(), "stacc-fleet");
         assert_eq!(r.headers().get("x-holosol-plane").unwrap(), "evm-e8-local");
         assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.app_usage.report()["unnamed"]["calls"], 1);
 
         // Local health endpoint reports holo-evm-archive source!
         let h = app

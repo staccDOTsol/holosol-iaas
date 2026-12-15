@@ -190,6 +190,14 @@ pub async fn handle_rpc_post(
         let t0 = Instant::now();
         let routed = dispatch_rpc_payload(&state, &payload, None).await;
         let elapsed_us = t0.elapsed().as_micros() as u64;
+        let bytes_out = routed.body.len();
+        let credits = dynamic_execution_credits(
+            admission_floor,
+            elapsed_us.saturating_sub(routed.non_billable_us),
+            request_bytes + bytes_out,
+            routed.cache_hit,
+        );
+        state.app_usage.add(&headers, query.app.as_deref(), request_bytes, bytes_out, credits);
         let mut resp = Response::new(axum::body::Body::from(routed.body));
         *resp.status_mut() = StatusCode::OK;
         let hdrs = resp.headers_mut();
@@ -864,7 +872,7 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         100.0
     };
 
-    Json(json!({
+    let mut out = json!({
         "httpRequests": http_reqs,
         "wsConnections": m.total_ws_connections.load(Ordering::Relaxed),
         "x402Challenges": m.total_402_challenges.load(Ordering::Relaxed),
@@ -906,7 +914,10 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "pendingVoucherMicroUsdc": pending_voucher_micro_usdc,
         "nodeHourlyBurnEur": state.cfg.node_hourly_burn_eur,
         "startedAtUnix": m.started_at_unix.load(Ordering::Relaxed),
-    }))
+    });
+    // Added here because the list above is as long as the macro allows.
+    out["internalUsage"] = state.app_usage.report();
+    Json(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1712,7 +1723,7 @@ mod tests {
         let state = AppState::new(cfg);
         let app = Router::new()
             .route("/", post(handle_rpc_post))
-            .with_state(state);
+            .with_state(state.clone());
 
         // 1. Standard getSlot hits local leaf first (0 indexer hits)
         let r1 = app
@@ -1730,6 +1741,10 @@ mod tests {
             .unwrap();
         assert_eq!(r1.status(), StatusCode::OK);
         assert_eq!(r1.headers().get("x-holosol-caller").unwrap(), "stacc-fleet");
+        let Json(metrics) = handle_metrics(State(state.clone())).await;
+        let used = &metrics["internalUsage"]["unnamed"];
+        assert_eq!(used["calls"], 1);
+        assert!(used["bytesIn"].as_u64().unwrap() > 0 && used["bytesOut"].as_u64().unwrap() > 0);
         assert_eq!(r1.headers().get("x-holosol-plane").unwrap(), "plane1-leaf");
         assert_eq!(leaf_hits.load(Ordering::SeqCst), 1);
         assert_eq!(idx_hits.load(Ordering::SeqCst), 0);
