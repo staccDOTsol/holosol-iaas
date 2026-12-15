@@ -210,8 +210,17 @@ export const checkoutScript = String.raw`
           $("outcome").textContent=fmt(data.creditsGranted ?? data.creditsMinted ?? data.creditsRemaining)+" credits issued";
           return;
         }
-        if(!(stripe ? res.status===402 && data.paymentStatus==="unpaid" : res.status===404 || /not yet confirmed|blocktime|not found/i.test(data.error || ""))) break;
-      } catch {break}
+        if(stripe && data?.code==="RECEIPT_UNREADABLE") {
+          $("heading").textContent="Payment found";
+          $("summary").textContent="Do not pay again. This receipt needs support.";
+          note("Keep your Stripe receipt as proof of payment.",true);
+          return;
+        }
+        if(!(stripe ? res.status===402 && data.paymentStatus==="unpaid" || res.status>=500 : res.status===404 || /not yet confirmed|blocktime|not found/i.test(data.error || ""))) break;
+      } catch {
+        // Asking Stripe's claim again is free and returns the same key.
+        if(!stripe) break;
+      }
       if(i<7) await delay(2000);
     }
     $("heading").textContent="Payment unconfirmed";
