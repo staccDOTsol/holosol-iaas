@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { fakeObjects } from "./durable-objects.test-helper";
 import { chatBalance } from "./chat-billing";
 import { ledgerPay, ledgerRefund, SessionStoreUnavailable } from "./session-ledger";
+import worker from "./index";
 import { mintPrepaidSessionKey } from "./stripe-commerce";
 import {
   claimSession, createEdgeRuntime, createSession, debitSession, handleRpcPost, loadSessionByToken,
@@ -336,3 +337,99 @@ test("a weak or malformed claim secret is refused before anything is recorded", 
   }
   expect(t.data.size).toBe(0);
 });
+
+// --- Random faults -------------------------------------------------------------
+
+// Repeatable, so a failure can be replayed from its seed.
+const random = (seed: number) => () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+
+test("random outages never lose, repeat or invent a credit", async () => {
+  for (let seed = 1; seed <= 12; seed++) {
+    const t = setup(); t.old.write(5_000, 5); await load(t.env);
+    const rnd = random(seed);
+    // A third of calls fail before or after taking effect. Restarts lose memory.
+    t.objects.fault.match = () => { const r = rnd(); return r < 0.17 ? "before" : r < 0.34 ? "after" : undefined; };
+    const changes: Promise<number>[] = [];
+    const unsure: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      const kind = i % 6;
+      changes.push((async () => {
+        if (kind === 0) { for (;;) try { await pay(t.env, `s${i}`, 50); return 50; } catch { /* a payer retries */ } }
+        const session = { token: KEY, payer: "p", credits: 0, createdAtMs: 1 };
+        try { return (await debitSession(t.env, createEdgeRuntime(), session, 7)) ? -7 : 0; } catch { unsure.push("debit"); return 0; }
+      })());
+      if (i % 20 === 19) t.objects.restart();
+    }
+    const total = (await Promise.all(changes)).reduce((a, b) => a + b, 5_000);
+    t.objects.fault.match = undefined;
+    const credits = (await load(t.env))!.credits;
+    // A charge whose four replies were all lost may have applied. It is never applied twice.
+    expect([seed, credits <= total, credits >= total - 7 * unsure.length]).toEqual([seed, true, true]);
+    await t.objects.alarms(); await t.objects.alarms();
+    expect(t.copy()!.credits).toBe(credits);
+  }
+}, 60_000);
+
+test("a claim retried through random outages from many servers credits once", async () => {
+  for (let seed = 1; seed <= 12; seed++) {
+    const t = setup(); const rnd = random(seed * 7);
+    t.objects.fault.match = () => { const r = rnd(); return r < 0.2 ? "before" : r < 0.4 ? "after" : undefined; };
+    chain = () => rnd() < 0.3 ? new Response("down", { status: 503 }) : usdc(1_000_000);
+    const tokens = new Set<string>();
+    for (let round = 0; round < 8; round++) {
+      for (const r of await Promise.all([0, 1, 2].map(() => t.claim({ claimSecret: SECRET }).catch((e) => {
+        // Callers see this as a 503 and ask again.
+        if (!(e instanceof SessionStoreUnavailable)) throw e;
+        return { ok: false } as const;
+      })))) if (r.ok) tokens.add(r.token);
+      t.objects.restart();
+    }
+    t.objects.fault.match = undefined; chain = () => usdc(1_000_000);
+    const now = Date.now(); Date.now = () => now + 60_000;
+    const last = await t.claim({ claimSecret: SECRET });
+    Date.now = realNow;
+    if (!last.ok) throw new Error(`seed ${seed}: ${last.error}`);
+    tokens.add(last.token);
+    expect([seed, tokens.size, t.keys().length, last.creditsRemaining]).toEqual([seed, 1, 1, last.creditsMinted]);
+  }
+}, 120_000);
+
+test("paying per call and claiming the same transaction credits one of them", async () => {
+  const payment = btoa(JSON.stringify({ x402Version: 2, accepted: { scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+    amount: "100", asset: USDC_MAINNET_MINT, payTo: TREASURY }, payload: { signature: SIG } }));
+  for (let i = 0; i < 10; i++) {
+    const t = setup();
+    const direct = () => handleRpcPost(new Request("https://holosol.xyz/rpc", { method: "POST",
+      headers: { "content-type": "application/json", "payment-signature": payment },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [TREASURY] }) }), t.env, createEdgeRuntime());
+    await Promise.all([direct(), t.claim({ claimSecret: SECRET }), direct(), t.claim()]);
+    expect(t.keys()).toHaveLength(1);
+  }
+});
+
+test("a call that the network could not answer gives its credits back", async () => {
+  const t = setup(); t.old.write(100, 5);
+  chain = () => new Response("down", { status: 503 });
+  const call = () => handleRpcPost(new Request("https://holosol.xyz/rpc", { method: "POST",
+    headers: { "content-type": "application/json", "x-holosol-session": KEY },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [TREASURY] }) }), t.env, createEdgeRuntime());
+  const replies = await Promise.all(Array.from({ length: 10 }, call));
+  expect(replies.every((r) => r.status >= 500)).toBe(true);
+  expect((await load(t.env))!.credits).toBe(100);
+});
+
+test("every caller gets a retryable 503, not a crash, while balances are down", async () => {
+  const t = setup(); t.old.write(100, 5); await load(t.env);
+  t.objects.fault.down = true;
+  const call = { jsonrpc: "2.0", id: 1, method: "getBalance", params: [TREASURY] };
+  for (const [path, body] of [["/rpc", call], [`/s/${KEY}`, call], ["/evm/base", { ...call, method: "eth_getBalance" }],
+    ["/x402/claim", { chain: "solana", txSig: SIG, claimSecret: SECRET }],
+    ["/x402/claim", { chain: "solana", txSig: SIG, topUpToken: KEY }]] as const) {
+    const r = await worker.fetch(new Request("https://holosol.xyz" + path, { method: "POST",
+      headers: { "content-type": "application/json", "x-holosol-session": KEY }, body: JSON.stringify(body) }), t.env as never);
+    expect([path, r.status]).toEqual([path, 503]);
+    await r.text();
+  }
+  t.objects.fault.down = false;
+  expect((await load(t.env))!.credits).toBe(100);
+}, 60_000);

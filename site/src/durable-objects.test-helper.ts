@@ -1,10 +1,14 @@
 // Test double for the Durable Object binding: one object per name, storage that
-// returns copies, and alarms that fire only when a test asks.
+// returns copies, real SQLite, and alarms that fire only when a test asks. A
+// stopped object can no longer reach its storage, as on Cloudflare.
+import { Database } from "bun:sqlite";
 import { HolosolFunnelDO } from "./funnel-do";
 import type { GatewayEnv, SessionLedgerEntry } from "./x402";
 
+type Slot = { object: HolosolFunnelDO; data: Map<string, unknown>; db: Database; alarmAt: number | null; stopped: boolean };
+
 export function fakeObjects(kv?: unknown) {
-  const objects = new Map<string, { object: HolosolFunnelDO; data: Map<string, unknown>; alarmAt: number | null }>();
+  const objects = new Map<string, Slot>();
   const ns = {
     kv,
     fault: {} as { down?: boolean; match?: (name: string, path: string, body: string) => "before" | "after" | undefined },
@@ -15,30 +19,40 @@ export function fakeObjects(kv?: unknown) {
         const name = String(id);
         const kind = ns.fault.down ? "before" : ns.fault.match?.(name, new URL(String(url)).pathname, String(init?.body ?? ""));
         if (kind === "before") throw new Error("object unavailable");
-        if (!objects.has(name)) objects.set(name, ns.start(new Map(), null));
+        if (!objects.has(name)) objects.set(name, ns.start(new Map(), new Database(":memory:"), null));
         const res = await objects.get(name)!.object.fetch(new Request(url, init));
         // The change was made but the caller never hears about it.
         if (kind === "after") throw new Error("reply lost");
         return res;
       },
     }),
-    start(data: Map<string, unknown>, alarmAt: number | null) {
-      const slot = { data, alarmAt } as { object: HolosolFunnelDO; data: Map<string, unknown>; alarmAt: number | null };
+    start(data: Map<string, unknown>, db: Database, alarmAt: number | null) {
+      const slot = { data, db, alarmAt, stopped: false } as Slot;
+      const live = () => { if (slot.stopped) throw new Error("object was stopped"); };
       slot.object = new HolosolFunnelDO({
         storage: {
-          get: async <T>(k: string) => structuredClone(data.get(k)) as T | undefined,
+          get: async <T>(k: string) => { live(); return structuredClone(data.get(k)) as T | undefined; },
+          sql: { exec: (query: string, ...args: never[]) => {
+            live();
+            const rows = db.query(query).all(...args) as Record<string, unknown>[];
+            return { toArray: () => rows };
+          } },
           put: async (k: string | Record<string, unknown>, v?: unknown) => {
+            live();
             for (const [key, val] of typeof k === "string" ? [[k, v] as const] : Object.entries(k)) data.set(key, structuredClone(val));
           },
           getAlarm: async () => slot.alarmAt,
-          setAlarm: async (at: number) => { slot.alarmAt = at; },
+          setAlarm: async (at: number) => { live(); slot.alarmAt = at; },
         },
       }, { HOLOSOL_TELEMETRY_KV: ns.kv } as Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV">);
       return slot;
     },
     /** Cloudflare may stop any object. Only storage and the alarm survive. */
     restart() {
-      for (const [name, slot] of objects) objects.set(name, ns.start(slot.data, slot.alarmAt));
+      for (const [name, slot] of objects) {
+        slot.stopped = true;
+        objects.set(name, ns.start(slot.data, slot.db, slot.alarmAt));
+      }
     },
     async alarms() {
       for (const slot of objects.values()) {
