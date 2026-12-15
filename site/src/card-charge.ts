@@ -37,7 +37,7 @@ export class CardCharge {
 
   private async apply(req: Op): Promise<CardState> {
     const s = this.state.storage;
-    if (!s?.get || !s.put || !s.delete) throw new Error("no storage");
+    if (!s?.get || !s.put || !s.deleteAll) throw new Error("no storage");
     const rec = await s.get<CardRecord>(KEY);
     const now = Date.now();
     const show = (r: CardRecord): CardState => ({ state: r.state, ...(r.piId ? { piId: r.piId } : {}) });
@@ -60,7 +60,7 @@ export class CardCharge {
     const { by } = req as { by: string };
     if (!rec || rec.by !== by || rec.state !== "charging") return rec ? show(rec) : { state: "none" };
     if (req.op === "declined") {
-      await s.delete(KEY);
+      await s.deleteAll();
       return { state: "none" };
     }
     const { piId, paid } = req as Extract<Op, { op: "result" }>;
@@ -73,7 +73,8 @@ export class CardCharge {
   async alarm(): Promise<boolean> {
     const rec = await this.state.storage?.get?.<CardRecord>(KEY);
     if (rec?.state !== "cancelled") return Boolean(rec);
-    await this.state.storage?.delete?.(KEY);
+    // Removing one key would leave the object in storage.
+    await this.state.storage?.deleteAll?.();
     return true;
   }
 }

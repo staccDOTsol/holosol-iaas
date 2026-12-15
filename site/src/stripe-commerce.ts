@@ -396,6 +396,9 @@ const mppMemoryChallenges = new Map<string, MppChallengeRecord>();
 const mppMemorySettled = new Map<string, { receiptHeader: string; body: Record<string, unknown> }>();
 const mppMemoryOpen = new Map<string, MppOpenIntentCache>();
 const mppMemoryUnpaid = new Map<string, MppUnpaidEntry>();
+const CARD_RL_IP_PREFIX = "card_rl_ip:";
+const CARD_RL_IP_LIMIT = 60;
+const CARD_RL_IP_WINDOW_SECS = 15 * 60;
 const stripeMemoryRateLimits = new Map<string, RateLimitBucket>();
 
 export function resetMppFloodStateForTest(): void {
@@ -1303,6 +1306,18 @@ type CardResult =
   | { ok: false; status: number; code: string; error: string; piId?: string };
 
 /**
+ * Each new purchase stores a record, so one address may only start so many.
+ * Following up a purchase that already started is never limited.
+ */
+async function mayStartCard(request: Request, env: GatewayEnv, purchaseId: string): Promise<{ allowed: boolean; retryAfterSecs: number }> {
+  const known = await cardCharge(env, purchaseId, { op: "peek" }).catch(() => null);
+  if (known && known.state !== "none") return { allowed: true, retryAfterSecs: 0 };
+  return checkAndConsumeRateLimit(
+    env, CARD_RL_IP_PREFIX + sha256HexSync(getStripeClientIp(request)).slice(0, 20), CARD_RL_IP_LIMIT, CARD_RL_IP_WINDOW_SECS
+  );
+}
+
+/**
  * Charges one purchase to one card token, once. The purchase is recorded before
  * the card is charged, so a lost reply is followed up and never charged again.
  */
@@ -1349,9 +1364,10 @@ async function chargeCard(
     return { ok: false, status: 402, code: "stripe_payment_failed", error: "The payment does not match this purchase. Contact support.", piId };
   }
   const refusal = (pi.error as { type?: unknown } | undefined)?.type;
+  // 401 and 403 are about our account, so they say nothing about an earlier charge.
   const declined = res?.ok
     ? ["requires_payment_method", "requires_action", "requires_confirmation", "canceled"].includes(String(pi.status))
-    : Boolean(res && !known?.piId && res.status >= 400 && res.status < 500 && ![408, 409, 429].includes(res.status) && refusal !== "idempotency_error");
+    : Boolean(res && !known?.piId && res.status >= 400 && res.status < 500 && ![401, 403, 408, 409, 429].includes(res.status) && refusal !== "idempotency_error");
   if (declined) {
     await note({ op: "declined", by });
     return { ok: false, status: 402, code: "stripe_payment_failed", error: safeStripeErrMsg(pi, "Stripe card payment failed") };
@@ -1481,6 +1497,13 @@ export async function handleMppPackRequest(
           status: 200,
           headers: { ...baseHeaders, "payment-receipt": existing.receiptHeader },
         });
+      }
+      const start = await mayStartCard(request, env, idempKey);
+      if (!start.allowed) {
+        return new Response(
+          JSON.stringify({ ok: false, code: "rate_limited", error: "Too many card payments from this address. Nothing was charged. Retry shortly.", retryAfterSecs: start.retryAfterSecs }),
+          { status: 429, headers: { ...baseHeaders, "retry-after": String(start.retryAfterSecs) } }
+        );
       }
       const charge = await chargeCard(env, idempKey, "spt", signedCents, {
         "payment_method_data[shared_payment_granted_token]": spt,
@@ -2287,6 +2310,16 @@ export async function handleAcpRequest(
   // GET /acp/checkout_sessions/:id
   if (!action && request.method === "GET") {
     return new Response(JSON.stringify(renderAcpSessionJson(env, sess), null, 2), { status: 200, headers });
+  }
+
+  if ((action === "complete" || action === "cancel") && request.method === "POST" && sess.status === "ready_for_payment") {
+    const start = await mayStartCard(request, env, sess.id);
+    if (!start.allowed) {
+      return new Response(
+        JSON.stringify({ type: "rate_limit_exceeded", code: "rate_limited", message: "Too many checkouts from this address. Nothing was charged. Retry shortly." }),
+        { status: 429, headers: { ...headers, "retry-after": String(start.retryAfterSecs) } }
+      );
+    }
   }
 
   // Once a payment has started, only completing with the same card token may follow.

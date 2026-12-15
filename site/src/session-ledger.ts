@@ -65,6 +65,8 @@ const COPY_WAIT_MS = 1_500;
 // KV can serve an old value for a minute. An older release may have written just
 // before this object started, so no copy may overwrite KV until that is visible.
 const START_HOLD_MS = 90_000;
+// Longer than KV can show an old copy, and never fewer than the newest few.
+const SENT_KEPT_MS = 120_000;
 const SENT_KEPT = 12;
 // An older release keeps grantRefs, so this says which copy it started from.
 const COPY_MARK = "copy:";
@@ -259,7 +261,7 @@ export class SessionLedger {
       }
       r.sent[r.rev] = { credits: r.session.credits, updatedAtMs: r.session.updatedAtMs ?? nowMs };
       const copies = Object.keys(r.sent).map(Number).filter((n) => n > 0).sort((a, b) => b - a);
-      for (const old of copies.slice(SENT_KEPT)) delete r.sent[old];
+      for (const old of copies.slice(SENT_KEPT)) if (r.sent[old].updatedAtMs < Date.now() - SENT_KEPT_MS) delete r.sent[old];
       await this.put({ [KEY]: r });
       return r;
     });

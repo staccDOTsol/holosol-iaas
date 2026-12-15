@@ -3,7 +3,7 @@ import { fakeObjects } from "./durable-objects.test-helper";
 import { chatBalance } from "./chat-billing";
 import { ledgerPay, ledgerRefund, SessionStoreUnavailable } from "./session-ledger";
 import worker from "./index";
-import { handleAcpRequest, handleMppPackRequest, mintPrepaidSessionKey } from "./stripe-commerce";
+import { handleAcpRequest, handleMppPackRequest, mintPrepaidSessionKey, resetMppFloodStateForTest } from "./stripe-commerce";
 import {
   claimSession, createEdgeRuntime, createSession, debitSession, handleRpcPost, handleSnapshotEdgeRequest, loadSessionByToken,
   USDC_MAINNET_MINT, type GatewayEnv, type SessionLedgerEntry,
@@ -915,3 +915,92 @@ test("no card is charged while payment records are unavailable or not updated ye
     expect(card.charges.size).toBe(0);
   }
 }, 20_000);
+
+// --- Third review --------------------------------------------------------------
+
+const paidSnapshot = (env: GatewayEnv) => handleSnapshotEdgeRequest(new Request("https://holosol.xyz/snapshot.tar.bz2", { headers: { "payment-signature": direct } }),
+  env, createEdgeRuntime(), 1, { upstreamPath: "/snapshot.tar.bz2" });
+
+test("a paid call or snapshot that cannot be recorded asks for the same payment, not another", async () => {
+  for (const send of [paidCall, paidSnapshot]) for (const outdated of [/^payment-grant:/, /^session:/]) {
+    const t = setup(); t.objects.fault.outdated = outdated;
+    const r = await send(t.env), body = await r.text();
+    expect([r.status, r.headers.get("retry-after"), r.headers.get("payment-required")]).toEqual([503, "5", null]);
+    expect(body).toContain("Do not pay again"); expect(body).not.toContain("accepts");
+    expect(t.keys()).toHaveLength(0);
+    t.objects.fault.outdated = undefined; later(16_000);
+    expect((await send(t.env)).status).toBe(200);
+    expect(t.keys()).toHaveLength(1);
+    Date.now = realNow;
+  }
+}, 60_000);
+
+test("a paid call or snapshot whose credit is unconfirmed gives the payer its key", async () => {
+  for (const send of [paidCall, paidSnapshot]) {
+    const t = setup(); t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "after" : undefined;
+    const r = await send(t.env), body = (await r.json()) as { pendingToken?: string };
+    expect([r.status, body.pendingToken]).toEqual([503, t.keys()[0].token]);
+    t.objects.fault.match = undefined;
+    expect((await loadSessionByToken(t.env, createEdgeRuntime(), body.pendingToken!))!.credits).toBe(20_000);
+  }
+}, 30_000);
+
+test("a paid call also waits for a payment sent by a payment service", async () => {
+  const t = setup(); chain = sponsored(5);
+  const early = await paidCall(t.env);
+  expect([early.status, early.headers.get("retry-after")]).toEqual([503, "120"]);
+  expect(t.keys()).toHaveLength(0);
+  chain = sponsored(121);
+  expect((await paidCall(t.env)).status).toBe(200);
+});
+
+test("an account error from Stripe is never read as a declined card", async () => {
+  for (const status of [401, 403, 408, 409, 429, 500, 503]) {
+    const t = setup(); const card = cardFixture(t), good = globalThis.fetch;
+    const at = "/" + (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+    const mine = { payment_data: { token: "spt_fixture_000001" } };
+    loseCardReply(); expect((await card.acp(at + "/complete", mine)).status).toBe(503);
+    globalThis.fetch = (async () => Response.json({ error: { type: "api_error", message: "x" } }, { status })) as unknown as typeof fetch;
+    expect([status, (await card.acp(at + "/complete", mine)).status]).toEqual([status, 503]);
+    globalThis.fetch = good;
+    expect((await card.acp(at + "/complete", { payment_data: { token: "spt_fixture_000002" } })).status).toBe(409);
+    expect((await card.acp(at + "/complete", mine)).body.status).toBe("completed");
+    expect([status, card.charges.size, t.keys().length]).toEqual([status, 1, 1]);
+  }
+}, 60_000);
+
+test("one address can start only so many card payments, and can always finish one", async () => {
+  const t = setup(); const card = cardFixture(t), good = globalThis.fetch;
+  const open = async () => "/" + (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+  const pay = (at: string) => card.acp(at + "/complete", { payment_data: { token: "spt_fixture_000001" } });
+  const mine = await open(); loseCardReply(); expect((await pay(mine)).status).toBe(503);
+  globalThis.fetch = (async () => Response.json({ error: {} }, { status: 429 })) as unknown as typeof fetch;
+  const statuses: number[] = [];
+  for (let i = 0; i < 65; i++) statuses.push((await pay(await open())).status);
+  globalThis.fetch = good;
+  expect(statuses.filter((s) => s === 429).length).toBeGreaterThan(0);
+  expect([...t.objects.objects].filter(([n, o]) => n.startsWith("card-charge:") && o.data.size).length).toBeLessThanOrEqual(60);
+  expect((await pay(mine)).body.status).toBe("completed");
+  resetMppFloodStateForTest();
+}, 30_000);
+
+test("a declined card leaves nothing in storage", async () => {
+  const t = setup(); const card = cardFixture(t);
+  const id = (await card.acp("", { items: [{ id: "try", quantity: 1 }] })).body.id;
+  globalThis.fetch = (async () => Response.json({ error: { type: "card_error" } }, { status: 402 })) as unknown as typeof fetch;
+  expect((await card.acp(`/${id}/complete`, { payment_data: { token: "spt_fixture_000001" } })).status).toBe(402);
+  expect(t.objects.objects.get("card-charge:" + id)!.data.size).toBe(0);
+});
+
+test("a busy key keeps a sale that the older release made from a copy up to a minute old", async () => {
+  const t = setup(); let now = realNow(); Date.now = () => now;
+  await pay(t.env, "first", 1_000);
+  const seen = t.data.get("session:" + KEY)!;
+  for (let i = 0; i < 24; i++) { now += 2_500; await spend(t.env, 1); await t.objects.alarms(); }
+  t.data.set("session:" + KEY, seen);
+  await mintPrepaidSessionKey({ env: t.old.env, runtime: createEdgeRuntime(), credits: 20_000, usd: 1, sourceChain: "x", payerLabel: "p", topUpToken: KEY });
+  expect((await load(t.env))!.credits).toBe(20_976);
+  for (let i = 0; i < 200; i++) { now += 2_500; await spend(t.env, 1); await t.objects.alarms(); }
+  expect(JSON.stringify([...t.objects.objects.get("session:" + KEY)!.data]).length).toBeLessThan(10_000);
+  expect((await load(t.env))!.credits).toBe(20_776);
+});

@@ -2396,6 +2396,15 @@ export interface ClaimSessionResult {
   idempotent?: true;
 }
 
+type TokenBalance = { accountIndex?: number; owner?: string; uiTokenAmount?: { amount?: string } };
+/** True when tokens left an account whose owner did not submit the transaction. */
+function sentForPayer(meta: { preTokenBalances?: TokenBalance[]; postTokenBalances?: TokenBalance[] }, submitter: string | undefined): boolean {
+  const after = new Map((meta.postTokenBalances ?? []).map((b) => [b.accountIndex, BigInt(b.uiTokenAmount?.amount ?? "0")]));
+  return (meta.preTokenBalances ?? []).some((b) =>
+    b.owner && b.owner !== submitter && BigInt(b.uiTokenAmount?.amount ?? "0") > (after.get(b.accountIndex) ?? 0n));
+}
+const PAYMENT_SETTLING = "This payment was sent through a payment service and may still be buying a call.";
+
 /** Longer than a facilitator may take to settle (8 s) and the lock to be saved. */
 const FACILITATED_CLAIM_WAIT_SECS = 120;
 
@@ -2964,9 +2973,7 @@ export async function claimSession(
         ...(meta.loadedAddresses?.readonly ?? []),
       ];
       payer = staticKeys[0] || "solana-payer";
-      const after = new Map((meta.postTokenBalances ?? []).map((b) => [b.accountIndex, BigInt(b.uiTokenAmount?.amount ?? "0")]));
-      if ((meta.preTokenBalances ?? []).some((b) => b.owner && b.owner !== staticKeys[0] &&
-        BigInt(b.uiTokenAmount?.amount ?? "0") > (after.get(b.accountIndex) ?? 0n))) submittedForPayerAt = blockTime;
+      if (sentForPayer(meta, staticKeys[0])) submittedForPayerAt = blockTime;
 
       const solStables: Array<{ symbol: "USDC" | "USDT" | "USDG"; mint: string; ata: string; decimals: number }> = [
         { symbol: "USDC", mint: USDC_MAINNET_MINT, ata: TREASURY_USDC_ATA, decimals: 6 },
@@ -3262,7 +3269,7 @@ export async function claimSession(
     if (submittedForPayerAt && nowUnix - submittedForPayerAt < FACILITATED_CLAIM_WAIT_SECS) {
       return {
         ok: false, status: 503, code: "PAYMENT_SETTLING",
-        error: "This payment was sent through a payment service and may still be buying a call. Claim it again in two minutes. Do not pay again.",
+        error: `${PAYMENT_SETTLING} Claim it again in two minutes. Do not pay again.`,
       };
     }
 
@@ -5151,9 +5158,26 @@ function safeScalarStr(v: unknown): string {
   return "";
 }
 
+/** With `retry`, the payer has paid or may have. They must repeat this payment, not make another. */
+interface PaymentRefusal { ok: false; error: string; retry?: { code: string; afterSecs: number; pendingToken?: string } }
+
+/** A 402 would show a new price and invite a second payment. */
+function retryPaymentResponse(error: string, retry: NonNullable<PaymentRefusal["retry"]>, id: unknown = null): Response {
+  const pending = retry.pendingToken ? { pendingToken: retry.pendingToken } : {};
+  return Response.json(
+    { jsonrpc: "2.0", id, error: { code: -32003, message: error, data: { code: retry.code, ...pending } }, code: retry.code, ...pending },
+    { status: 503, headers: { "access-control-allow-origin": "*", "access-control-expose-headers": "Retry-After", "cache-control": "no-store", "retry-after": String(retry.afterSecs) } }
+  );
+}
+
+const RECORDS_DOWN: PaymentRefusal = {
+  ok: false, error: "Payment records are unavailable. Send this same payment again. Do not pay again.",
+  retry: { code: "CLAIM_STORE_UNAVAILABLE", afterSecs: 5 },
+};
+
 async function mintNativeSession(
   env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string, payer: string, credits: number, usd: number
-): Promise<{ ok: true; token: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; token: string } | PaymentRefusal> {
   const token = `hs_${crypto.randomUUID().replace(/-/g, "")}`;
   const lock = { settledAtMs: Date.now(), source: `x402-native-${chain}` };
   const create = { token, payer, credits, createdAtMs: Date.now() };
@@ -5169,13 +5193,14 @@ async function mintNativeSession(
     token, proven: false, create, credits, usd, lock, receipt: { chain, txId: canonical, payer },
   });
   if (paid.ok) return { ok: true, token: paid.session.token };
-  return {
-    ok: false,
-    error: paid.reason === "unavailable"
-      ? "payment records unavailable; retry the same payment" +
-        (paid.pendingToken ? `. If it is refused as already settled, session key ${paid.pendingToken} holds the credits` : "")
-      : "transaction already settled",
-  };
+  if (paid.reason === "busy") {
+    return { ok: false, error: "This payment is being credited. Send it again shortly. Do not pay again.", retry: { code: "REPLAY_IN_FLIGHT", afterSecs: 5 } };
+  }
+  if (paid.reason !== "unavailable") return { ok: false, error: "transaction already settled" };
+  return paid.pendingToken
+    ? { ok: false, retry: { ...RECORDS_DOWN.retry!, pendingToken: paid.pendingToken },
+        error: "Payment records are unavailable. Save pendingToken, then send this same payment again. Do not pay again. If it is refused as already settled, pendingToken holds your credits." }
+    : RECORDS_DOWN;
 }
 
 async function verifyAndSettlePayment(
@@ -5184,7 +5209,7 @@ async function verifyAndSettlePayment(
   pricing: DynamicPricingSnapshot,
   quote: BatchFeeQuote,
   payPayload: PaymentPayloadInput
-): Promise<{ ok: true; settlement: VerifiedSettlement } | { ok: false; error: string }> {
+): Promise<{ ok: true; settlement: VerifiedSettlement } | PaymentRefusal> {
   if (
     payPayload.x402Version !== X402_VERSION ||
     !payPayload.accepted ||
@@ -5211,7 +5236,7 @@ async function verifyAndSettlePayment(
     }
     const replayChk = await txReplayState(env, runtime, "elysium", txHash.toLowerCase());
     if (replayChk.kvError) {
-      return { ok: false, error: "replay lock store unavailable" };
+      return RECORDS_DOWN;
     }
     if (replayChk.claimed) {
       return { ok: false, error: "Elysium txHash already settled" };
@@ -5298,7 +5323,7 @@ async function verifyAndSettlePayment(
     }
     const replayChk = await txReplayState(env, runtime, "solana", txSig);
     if (replayChk.kvError) {
-      return { ok: false, error: "replay lock store unavailable" };
+      return RECORDS_DOWN;
     }
     if (replayChk.claimed) {
       return { ok: false, error: "Solana tx signature already settled" };
@@ -5327,12 +5352,13 @@ async function verifyAndSettlePayment(
     }
     let txData: {
       result?: {
+        blockTime?: number | null;
         meta?: {
           err?: unknown;
           preBalances?: number[];
           postBalances?: number[];
-          preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
-          postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
+          preTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
+          postTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
         };
         transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
       };
@@ -5372,6 +5398,12 @@ async function verifyAndSettlePayment(
       typeof k === "string" ? k : String(k.pubkey ?? "")
     );
     const payer = keys[0] || "solana-payer";
+    if (sentForPayer(meta, keys[0]) && Date.now() / 1000 - (txData.result?.blockTime ?? Infinity) < FACILITATED_CLAIM_WAIT_SECS) {
+      return {
+        ok: false, error: `${PAYMENT_SETTLING} Send it again in two minutes. Do not pay again.`,
+        retry: { code: "PAYMENT_SETTLING", afterSecs: FACILITATED_CLAIM_WAIT_SECS },
+      };
+    }
 
     let creditsMinted = 0;
     let usdSettled = 0;
@@ -6635,6 +6667,7 @@ async function serveRpcPost(
 
     if (isNativeVoucher || isNativeElysium || isNativeSolSig) {
       const res = await verifyAndSettlePayment(env, runtime, pricing, quote, payPayload);
+      if (!res.ok && res.retry) return retryPaymentResponse(res.error, res.retry, firstId);
       if (!res.ok) {
         const fState = runtime.funnel[classification.bucket];
         fState.verifyFailed += 1;
@@ -8664,7 +8697,7 @@ export async function handleSnapshotEdgeRequest(
   if (isNativeVoucher || isNativeElysium || isNativeSolSig) {
     const res = await verifyAndSettlePayment(env, runtime, pricing, snapQuote, payPayload);
     if (!res.ok) {
-      return failSnap402(res.error);
+      return res.retry ? retryPaymentResponse(res.error, res.retry) : failSnap402(res.error);
     }
     settleTx = res.settlement.transaction;
     settleNet = res.settlement.network;

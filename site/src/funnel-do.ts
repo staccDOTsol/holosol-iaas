@@ -22,7 +22,7 @@ interface DurableObjectStorageLike {
   get?<T = unknown>(key: string): Promise<T | undefined>;
   put?(entries: Record<string, unknown>): Promise<void>;
   put?(key: string, value: unknown): Promise<void>;
-  delete?(key: string): Promise<unknown>;
+  deleteAll?(): Promise<void>;
   getAlarm?(): Promise<number | null>;
   setAlarm?(atMs: number): Promise<void>;
 }

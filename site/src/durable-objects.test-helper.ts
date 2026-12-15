@@ -44,7 +44,7 @@ export function fakeObjects(kv?: unknown) {
             live();
             for (const [key, val] of typeof k === "string" ? [[k, v] as const] : Object.entries(k)) data.set(key, structuredClone(val));
           },
-          delete: async (k: string) => { live(); return data.delete(k); },
+          deleteAll: async () => { live(); data.clear(); slot.alarmAt = null; },
           getAlarm: async () => slot.alarmAt,
           setAlarm: async (at: number) => { live(); slot.alarmAt = at; },
         },
