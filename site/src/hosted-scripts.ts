@@ -363,6 +363,10 @@ async function handleProxyRequest(req, res, kind) {
   if (typeof passSig === "string" && passSig.trim()) {
     outHeaders["payment-signature"] = passSig.trim();
   }
+  // Built-in free reads: opt in with X-Holosol-Trial on unpaid calls (5 eligible single reads per 10m).
+  if (!activeToken && !outHeaders["payment-signature"] && !cfg.simulateOnly) {
+    outHeaders["x-holosol-trial"] = "1";
+  }
 
   try {
     const upstream = await fetch(targetUrl, { method: "POST", headers: outHeaders, body });
