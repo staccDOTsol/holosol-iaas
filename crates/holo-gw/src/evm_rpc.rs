@@ -124,6 +124,17 @@ pub async fn handle_evm_rpc_post(
             .into_response();
     }
 
+    // OpenRPC 1.4.1 discovery (`method: "rpc.discover"`) is always FREE (HTTP 200)
+    if payload.requests().len() == 1 && payload.requests()[0].method == "rpc.discover" {
+        let req_id = payload.requests()[0].id.clone();
+        let doc = crate::facilitator::build_openrpc_discover_doc(&state.cfg.public_url, Some(&chain));
+        return (
+            StatusCode::OK,
+            Json(json!({ "jsonrpc": "2.0", "id": req_id, "result": doc })),
+        )
+            .into_response();
+    }
+
     let admission_floor = evm_admission_floor_credits(&payload);
     let methods_summary = payload.summary_methods();
 
@@ -540,11 +551,23 @@ fn build_evm_402_response(
         "x-holosol-claim",
         HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
     );
+    resp.headers_mut().insert(
+        "x-holosol-trial-url",
+        HeaderValue::from_static("https://holosol.xyz/api/trial-key"),
+    );
+    resp.headers_mut().insert(
+        "x-holosol-trial-header",
+        HeaderValue::from_static("X-Holosol-Trial: 1"),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
         resp.headers_mut().insert(HEADER_PAYMENT_REQUIRED, hv);
     }
+    resp.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(crate::facilitator::X402_EXPOSE_HEADERS),
+    );
     resp
 }
 
@@ -621,6 +644,7 @@ async fn dispatch_evm_single(
                     CachedRpcBody {
                         body: res.body.clone(),
                         expires_at: Instant::now() + Duration::from_millis(ttl_ms),
+                        stale_until: Instant::now() + Duration::from_millis(ttl_ms),
                     },
                 )
                 .await;
@@ -951,7 +975,10 @@ mod tests {
         let decoded_pr: PaymentRequired = decode_header_json(pr_hdr).unwrap();
         assert_eq!(decoded_pr.x402_version, X402_VERSION);
         assert!(decoded_pr.resource.url.ends_with("/evm/elysium"));
-        assert!(decoded_pr.accepts.len() >= 5);
+        assert_eq!(decoded_pr.accepts.len(), 3);
+        assert_eq!(decoded_pr.accepts[0].scheme, "exact");
+        assert_eq!(decoded_pr.accepts[1].scheme, "exact");
+        assert_eq!(decoded_pr.accepts[2].scheme, "exact");
         assert!(
             decoded_pr
                 .extensions
@@ -972,6 +999,8 @@ mod tests {
         assert!(err_msg.contains("curl -sX POST https://holosol.xyz/x402/claim"), "missing 1-liner: {err_msg}");
         assert!(err_msg.contains("\"chain\":\"elysium\""), "missing chain in 1-liner: {err_msg}");
         assert_eq!(body_json["error"]["data"]["zeroSdkClaimEndpoint"], "https://holosol.xyz/x402/claim");
+        assert_eq!(body_json["x402Version"], X402_VERSION);
+        assert_eq!(body_json["accepts"], serde_json::to_value(&decoded_pr.accepts).unwrap());
         assert!(body_json["error"]["data"]["paymentRequired"]["extensions"]["agentGuide"].is_object());
         assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_file(&state.cfg.state_path);
@@ -1321,11 +1350,19 @@ mod tests {
         };
         voucher.sign(&sk).unwrap();
 
-        let pr = build_rpc_payment_required(&state, "/evm/elysium", "test".into(), 1, None);
+        let voucher_req = holo_common::x402::PaymentRequirements {
+            scheme: "batch-settlement".into(),
+            network: state.cfg.solana_network.clone(),
+            amount: "5".into(),
+            asset: state.cfg.usdc_mint.clone(),
+            pay_to: state.cfg.pay_to_usdc.clone(),
+            max_timeout_seconds: 30,
+            extra: None,
+        };
         let pay_payload = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
-            accepted: pr.accepts[0].clone(),
+            accepted: voucher_req,
             payload: serde_json::to_value(&voucher).unwrap(),
             extensions: None,
         };

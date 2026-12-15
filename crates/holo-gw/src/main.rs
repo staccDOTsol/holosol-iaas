@@ -5,8 +5,10 @@ mod evm_rpc;
 mod facilitator;
 mod grpc_auth;
 mod grpc_server;
+mod history;
 mod http_rpc;
 mod router;
+mod session_charge;
 mod snapshots;
 mod state;
 mod stream_http;
@@ -91,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/.well-known/x402.json", get(http_rpc::handle_pricing))
         .route("/x402/pricing", get(http_rpc::handle_pricing))
         .route("/x402/session", post(http_rpc::handle_session_topup))
+        .route("/x402/session/charge", post(session_charge::handle_session_charge))
         .route("/x402/ws-ticket", post(http_rpc::handle_ws_ticket))
         .route("/x402/grpc-auth", post(grpc_auth::handle_grpc_ext_authz).get(grpc_auth::handle_grpc_ext_authz))
         .route("/x402/nodes", post(cherry::deploy_node))
@@ -146,17 +149,35 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let archival_redacted: Vec<String> = state
+        .archival_providers
+        .iter()
+        .map(|p| format!("{}:{}", p.label, config::redact_rpc_url(&p.url)))
+        .collect();
+    let leaves_redacted: Vec<String> = state
+        .cfg
+        .leaf_urls
+        .iter()
+        .map(|u| config::redact_rpc_url(u))
+        .collect();
+    let peers_redacted: Vec<String> = state
+        .cfg
+        .peer_urls
+        .iter()
+        .map(|u| config::redact_rpc_url(u))
+        .collect();
     info!(
         bind = %bind,
         grpc_bind = %grpc_bind,
         node_id = %state.cfg.node_id,
         region = %state.cfg.node_region_label(),
         fee_payer = %state.fee_payer_pubkey,
-        public_url = %state.cfg.public_url,
-        peers = ?state.cfg.peer_urls,
-        leaves = ?state.cfg.leaf_urls,
+        public_url = %config::redact_rpc_url(&state.cfg.public_url),
+        peers = ?peers_redacted,
+        leaves = ?leaves_redacted,
         evm_chains = ?state.evm_upstreams.keys().collect::<Vec<_>>(),
-        indexer = %state.cfg.indexer_url,
+        indexer = %config::redact_rpc_url(&state.cfg.indexer_url),
+        archival_overflow = ?archival_redacted,
         "holo-gw Plane 0 x402 v2 gateway listening"
     );
     axum::serve(listener, app).await?;

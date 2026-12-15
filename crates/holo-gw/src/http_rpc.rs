@@ -170,6 +170,17 @@ pub async fn handle_rpc_post(
             .into_response();
     }
 
+    // OpenRPC 1.4.1 discovery (`method: "rpc.discover"`) is always FREE (HTTP 200)
+    if payload.requests().len() == 1 && payload.requests()[0].method == "rpc.discover" {
+        let req_id = payload.requests()[0].id.clone();
+        let doc = crate::facilitator::build_openrpc_discover_doc(&state.cfg.public_url, None);
+        return (
+            StatusCode::OK,
+            Json(json!({ "jsonrpc": "2.0", "id": req_id, "result": doc })),
+        )
+            .into_response();
+    }
+
     let admission_floor = admission_floor_credits(&payload);
     let methods_summary = payload.summary_methods();
 
@@ -191,6 +202,9 @@ pub async fn handle_rpc_post(
             "x-holosol-leaf",
             HeaderValue::from_static(routed.leaf_origin),
         );
+        if let Some(history) = routed.history {
+            hdrs.insert("x-holosol-history", HeaderValue::from_static(history));
+        }
         if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
             hdrs.insert("x-holosol-exec-us", v);
         }
@@ -368,7 +382,12 @@ pub async fn handle_rpc_post(
     }
 
     let actual_cost =
-        dynamic_execution_credits(admission_floor, elapsed_us, resp_bytes, routed.cache_hit);
+        dynamic_execution_credits(
+            admission_floor,
+            elapsed_us.saturating_sub(routed.non_billable_us),
+            resp_bytes,
+            routed.cache_hit,
+        );
 
     // Step 5: Reconcile actual execution cost vs pre-reserved admission floor
     let mut credits_remaining = 0u64;
@@ -407,6 +426,9 @@ pub async fn handle_rpc_post(
         "x-holosol-leaf",
         HeaderValue::from_static(routed.leaf_origin),
     );
+    if let Some(history) = routed.history {
+        hdrs.insert("x-holosol-history", HeaderValue::from_static(history));
+    }
     if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
         hdrs.insert("x-holosol-exec-us", v);
     }
@@ -469,11 +491,23 @@ pub fn build_402_response(
         "x-holosol-claim",
         HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
     );
+    resp.headers_mut().insert(
+        "x-holosol-trial-url",
+        HeaderValue::from_static("https://holosol.xyz/api/trial-key"),
+    );
+    resp.headers_mut().insert(
+        "x-holosol-trial-header",
+        HeaderValue::from_static("X-Holosol-Trial: 1"),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
         resp.headers_mut().insert(HEADER_PAYMENT_REQUIRED, hv);
     }
+    resp.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(crate::facilitator::X402_EXPOSE_HEADERS),
+    );
     resp
 }
 
@@ -677,6 +711,7 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "healthy": e.healthy,
                 "slot": e.slot,
                 "rttMs": e.last_rtt_ms,
+                "firstAvailableBlock": e.first_available_block,
             })
         })
         .collect();
@@ -692,6 +727,8 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "indexerConfigured": !state.cfg.indexer_url.trim().is_empty(),
         "archiveConfigured": !state.cfg.archive_endpoint().trim().is_empty(),
         "evmArchiveConfigured": state.cfg.evm_archive_url.is_some(),
+        "archivalOverflowConfigured": !state.archival_providers.is_empty(),
+        "archivalProviderTiers": state.archival_providers.iter().map(|p| p.label).collect::<Vec<_>>(),
         "tenants": state.tenants.len(),
         "dedicatedNodes": state.dedicated_nodes.len(),
         "openVoucherChannels": state.voucher_channels.len(),
@@ -836,6 +873,8 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "plane1Leaf": m.total_plane1_leaf.load(Ordering::Relaxed),
         "plane2Indexer": m.total_plane2_indexer.load(Ordering::Relaxed),
         "plane3Archive": m.total_plane3_archive.load(Ordering::Relaxed),
+        "archivalOverflowRequestsTotal": m.archival_overflow_requests_total.load(Ordering::Relaxed),
+        "archivalOverflowHitsTotal": m.archival_overflow_hits_total.load(Ordering::Relaxed),
         "plane4SendTx": m.total_plane4_sendtx.load(Ordering::Relaxed),
         "evmRequests": evm_requests,
         "evmCacheHits": evm_cache_hits,
@@ -1030,10 +1069,19 @@ mod tests {
         };
         voucher.sign(&sk).unwrap();
         let pr = build_rpc_payment_required(&state, "/", "test".into(), 2, None);
+        let voucher_req = holo_common::x402::PaymentRequirements {
+            scheme: "batch-settlement".into(),
+            network: state.cfg.solana_network.clone(),
+            amount: "10".into(),
+            asset: state.cfg.usdc_mint.clone(),
+            pay_to: state.cfg.pay_to_usdc.clone(),
+            max_timeout_seconds: 30,
+            extra: None,
+        };
         let voucher_pay = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
-            accepted: pr.accepts[0].clone(),
+            accepted: voucher_req,
             payload: serde_json::to_value(&voucher).unwrap(),
             extensions: None,
         };
@@ -1045,7 +1093,7 @@ mod tests {
         let nf_pay = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
-            accepted: pr.accepts[4].clone(),
+            accepted: pr.accepts[2].clone(),
             payload: json!({
                 "txHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "payer": "0x000000000000000000000000000000000000cafe"
@@ -1223,8 +1271,15 @@ mod tests {
         let payer_sk = SigningKey::from_bytes(&[42u8; 32]);
         let payer_pub = bs58::encode(payer_sk.verifying_key().as_bytes()).into_string();
         let tx_b64 = build_signed_sol_transfer_wire_tx(&payer_sk, &state_a.cfg.pay_to_sol, 7_000_000);
-        let pr = build_rpc_payment_required(&state_a, "/", "test".into(), 1, None);
-        let sol_exact_accepted = pr.accepts[3].clone();
+        let sol_exact_accepted = holo_common::x402::PaymentRequirements {
+            scheme: "exact".into(),
+            network: state_a.cfg.solana_network.clone(),
+            amount: "7000000".into(),
+            asset: holo_common::x402::NATIVE_SOL_ASSET.into(),
+            pay_to: state_a.cfg.pay_to_sol.clone(),
+            max_timeout_seconds: 60,
+            extra: None,
+        };
         let pay_payload = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,

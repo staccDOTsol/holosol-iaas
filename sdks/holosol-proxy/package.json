@@ -1,0 +1,34 @@
+{
+  "name": "holosol-proxy",
+  "version": "0.1.0",
+  "description": "Zero-dependency local HTTP JSON-RPC x402 v2 bridge for Holosol SuperRPC (Solana :8899 + 13 EVM chains :8545/:chain)",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "holosol-proxy": "./bin/holosol-proxy.mjs"
+  },
+  "exports": {
+    ".": "./lib/server.mjs",
+    "./x402": "./lib/x402.mjs",
+    "./solana-tx": "./lib/solana-tx.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/holosol-proxy.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "holosol",
+    "x402",
+    "solana",
+    "evm",
+    "rpc",
+    "proxy",
+    "json-rpc",
+    "payai",
+    "kobaru",
+    "ultravioleta"
+  ]
+}

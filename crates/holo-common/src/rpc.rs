@@ -124,12 +124,22 @@ pub fn classify_method(method: &str) -> TargetPlane {
     }
 }
 
-/// Returns whether a leaf `null` or pruned-block error should transparently fall back to Plane 3/2.
-pub fn supports_archive_fallback(method: &str) -> bool {
+/// Single source of truth for methods supporting historical archive / archival overflow fallback.
+pub fn supports_archival_overflow(method: &str) -> bool {
     matches!(
         method,
-        "getBlock" | "getTransaction" | "getSignaturesForAddress" | "getBlocks"
+        "getTransaction"
+            | "getBlock"
+            | "getBlockTime"
+            | "getBlocks"
+            | "getSignaturesForAddress"
+            | "getSignatureStatuses"
     )
+}
+
+/// Alias retained for local Plane 3 archive lookup eligibility (excludes status-only backfill).
+pub fn supports_archive_fallback(method: &str) -> bool {
+    supports_archival_overflow(method) && method != "getSignatureStatuses"
 }
 
 /// Method credit weight (1 credit = 5 micro-USDC = $0.000005 by default, i.e., $5 / 1M credits).
@@ -188,10 +198,23 @@ pub fn method_credit_cost(req: &JsonRpcRequest) -> u64 {
 /// Absorbs 50-80% of dApp read RPS at Plane 0 with zero origin load.
 pub fn cache_ttl_ms(req: &JsonRpcRequest) -> Option<u64> {
     match req.method.as_str() {
-        "getSlot" | "getBlockHeight" | "getHealth" => Some(250),
-        "getLatestBlockhash" | "getRecentPrioritizationFees" => Some(400),
+        "getSlot" | "getBlockHeight" | "getHealth" => Some(400),
+        "getLatestBlockhash" | "getRecentPrioritizationFees" => Some(1_000),
+        "getAccountInfo"
+        | "getMultipleAccounts"
+        | "getBalance"
+        | "getTokenSupply"
+        | "getTokenAccountBalance" => Some(400),
+        "getProgramAccounts"
+        | "getProgramAccountsV2"
+        | "getTokenAccountsByOwner"
+        | "getTokenAccountsByDelegate"
+        | "getTokenLargestAccounts"
+        | "getAsset"
+        | "getAssetBatch"
+        | "getAssetsByOwner" => Some(3_000),
         "getEpochInfo" | "getVersion" | "getMinimumBalanceForRentExemption" => Some(5_000),
-        "getBlock" | "getTransaction" => {
+        "getBlock" | "getBlockTime" | "getTransaction" => {
             // Only cache finalized lookups aggressively
             let commitment = req
                 .params
@@ -308,6 +331,19 @@ pub fn payment_required_jsonrpc_body(
     json!({
         "jsonrpc": "2.0",
         "id": id,
+        "x402Version": pr.x402_version,
+        "resource": &pr.resource,
+        "accepts": &pr.accepts,
+        "extensions": &pr.extensions,
+        "freeTrialHeader": "X-Holosol-Trial: 1",
+        "freeTrial": {
+            "credits": 100,
+            "standardCalls": 50,
+            "claimUrl": "https://holosol.xyz/api/trial-key",
+            "upgradeUrl": "https://holosol.xyz/pricing",
+            "mppUrl": "https://holosol.xyz/api/mpp/pack",
+            "note": "POST https://holosol.xyz/api/trial-key for 50 free calls (100 credits, 24h TTL) or upgrade at https://holosol.xyz/pricing"
+        },
         "error": {
             "code": JSONRPC_ERR_PAYMENT_REQUIRED,
             "message": message,

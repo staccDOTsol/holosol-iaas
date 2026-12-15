@@ -1,0 +1,229 @@
+/**
+ * Dual local HTTP JSON-RPC bridge for Holosol x402 v2 SuperRPC:
+ *   - Solana listener: http://127.0.0.1:8899       -> https://holosol.xyz/rpc
+ *   - EVM listener:    http://127.0.0.1:8545/:chain -> https://holosol.xyz/evm/:chain (all 13 EVM chains)
+ *
+ * Translates HTTP 402 PAYMENT-REQUIRED -> signed x402 v2 retry -> caches X-Holosol-Session ->
+ * returns plain HTTP 200 JSON-RPC so solana-cli, cast, forge, web3.py, solana-client, and
+ * any existing bot works by swapping only RPC_URL.
+ */
+
+import http from "node:http";
+import {
+  HOLOSOL_DEFAULT_UPSTREAM,
+  HOLOSOL_EVM_CHAINS,
+  HolosolX402Client,
+  redactSecrets,
+  resolveEvmChain,
+} from "./x402.mjs";
+
+const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+function readRequestBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error("Request body exceeds 16 MiB limit"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function writeJson(res, status, obj, extraHeaders = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+export function createHolosolProxyServers(opts = {}) {
+  const upstreamBase = (opts.upstream ?? HOLOSOL_DEFAULT_UPSTREAM).replace(/\/$/, "");
+  const host = opts.host ?? "127.0.0.1";
+  const solanaPort = opts.solanaPort ?? 8899;
+  const evmPort = opts.evmPort ?? 8545;
+  const log = opts.log ?? (() => {});
+
+  const client =
+    opts.client instanceof HolosolX402Client
+      ? opts.client
+      : new HolosolX402Client({
+          sessionToken: opts.sessionToken,
+          payerKeypair: opts.payerKeypair,
+          payHandler: opts.payHandler,
+          facilitator: opts.facilitator ?? "auto",
+          asset: opts.asset ?? "usdc",
+          simulateOnly: opts.simulateOnly ?? false,
+          maxPaymentUsd: opts.maxPaymentUsd ?? 0.05,
+          blockhashRpcUrls: opts.blockhashRpcUrls,
+          fetchFn: opts.fetchFn,
+          onQuote: opts.onQuote,
+          onPaymentResponse: opts.onPaymentResponse,
+        });
+
+  async function forwardJsonRpc(req, res, upstreamUrl) {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization, x-holosol-session, x-api-key",
+      });
+      res.end();
+      return;
+    }
+
+    if (req.method !== "POST") {
+      writeJson(res, 405, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Only POST JSON-RPC 2.0 is supported on this endpoint" },
+      });
+      return;
+    }
+
+    try {
+      const body = await readRequestBody(req);
+      const forwardHeaders = {
+        "content-type": req.headers["content-type"] || "application/json",
+        accept: "application/json",
+      };
+      if (req.headers["authorization"]) forwardHeaders["authorization"] = req.headers["authorization"];
+      if (req.headers["x-holosol-session"]) forwardHeaders["x-holosol-session"] = req.headers["x-holosol-session"];
+      if (req.headers["x-api-key"]) forwardHeaders["x-api-key"] = req.headers["x-api-key"];
+      if (req.headers["x-holosol-force-402"]) forwardHeaders["x-holosol-force-402"] = req.headers["x-holosol-force-402"];
+      if (req.headers["x-holosol-trial"]) forwardHeaders["x-holosol-trial"] = req.headers["x-holosol-trial"];
+      if (req.headers["payment-signature"]) forwardHeaders["payment-signature"] = req.headers["payment-signature"];
+      if (req.headers["user-agent"]) forwardHeaders["user-agent"] = req.headers["user-agent"];
+
+      const upstreamResp = await client.fetch(upstreamUrl, {
+        method: "POST",
+        headers: forwardHeaders,
+        body,
+      });
+
+      const respBuf = Buffer.from(await upstreamResp.arrayBuffer());
+      const outHeaders = {
+        "content-type": upstreamResp.headers.get("content-type") || "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "x-holosol-proxy": "1",
+      };
+      for (const passthrough of [
+        "x-holosol-credits-charged",
+        "x-holosol-credits-required",
+        "x-holosol-credits-remaining",
+        "x-holosol-trial-remaining",
+        "x-holosol-fee-usd",
+        "x-holosol-cache",
+        "x-holosol-plane",
+        "x-holosol-simulate-only",
+      ]) {
+        const val = upstreamResp.headers.get(passthrough);
+        if (val !== null) outHeaders[passthrough] = val;
+      }
+
+      res.writeHead(upstreamResp.status, outHeaders);
+      res.end(respBuf);
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      log(`[holosol-proxy] error: ${safeMsg}`);
+      writeJson(res, 502, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32000, message: safeMsg },
+      });
+    }
+  }
+
+  const solanaServer = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || "/", `http://${host}:${solanaPort}`);
+    if (req.method === "GET" && (urlObj.pathname === "/health" || urlObj.pathname === "/status")) {
+      writeJson(res, 200, {
+        ok: true,
+        service: "holosol-proxy",
+        family: "solana",
+        upstream: `${upstreamBase}/rpc`,
+        ...client.getSessionStatus(),
+      });
+      return;
+    }
+    const target = `${upstreamBase}/rpc${urlObj.search}`;
+    await forwardJsonRpc(req, res, target);
+  });
+
+  const evmServer = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || "/", `http://${host}:${evmPort}`);
+    const segs = urlObj.pathname.split("/").filter(Boolean);
+
+    if (req.method === "GET" && (segs.length === 0 || segs[0] === "health" || segs[0] === "status")) {
+      writeJson(res, 200, {
+        ok: true,
+        service: "holosol-proxy",
+        family: "evm",
+        upstream: `${upstreamBase}/evm/:chain`,
+        chains: Object.keys(HOLOSOL_EVM_CHAINS),
+        ...client.getSessionStatus(),
+      });
+      return;
+    }
+
+    // Support both /:chain and /evm/:chain
+    const rawChain = segs[0] === "evm" ? segs[1] : segs[0];
+    const resolved = resolveEvmChain(rawChain);
+    if (!resolved) {
+      writeJson(res, 404, {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32601,
+          message: `Unknown EVM chain '${rawChain ?? ""}'. Supported: ${Object.keys(HOLOSOL_EVM_CHAINS).join(", ")}`,
+          data: { supportedChains: Object.keys(HOLOSOL_EVM_CHAINS) },
+        },
+      });
+      return;
+    }
+
+    const target = `${upstreamBase}/evm/${resolved.slug}${urlObj.search}`;
+    await forwardJsonRpc(req, res, target);
+  });
+
+  async function start() {
+    await new Promise((resolve, reject) => {
+      solanaServer.once("error", reject);
+      solanaServer.listen(solanaPort, host, resolve);
+    });
+    await new Promise((resolve, reject) => {
+      evmServer.once("error", reject);
+      evmServer.listen(evmPort, host, resolve);
+    });
+    const solAddr = solanaServer.address();
+    const evmAddr = evmServer.address();
+    return {
+      host,
+      solanaPort: typeof solAddr === "object" && solAddr ? solAddr.port : solanaPort,
+      evmPort: typeof evmAddr === "object" && evmAddr ? evmAddr.port : evmPort,
+      solanaUrl: `http://${host}:${typeof solAddr === "object" && solAddr ? solAddr.port : solanaPort}`,
+      evmBaseUrl: `http://${host}:${typeof evmAddr === "object" && evmAddr ? evmAddr.port : evmPort}`,
+    };
+  }
+
+  async function close() {
+    await Promise.all([
+      new Promise((r) => solanaServer.close(() => r())),
+      new Promise((r) => evmServer.close(() => r())),
+    ]);
+  }
+
+  return { solanaServer, evmServer, client, start, close };
+}

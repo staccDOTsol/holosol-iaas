@@ -58,7 +58,7 @@ def main():
     p.add_argument("--admin-secret", default=os.environ.get("HOLO_ADMIN_SECRET", "CHANGE_ME_ADMIN_SECRET"))
     p.add_argument("--pay-to-usdc", default=os.environ.get("HOLO_PAY_TO_USDC", "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"))
     p.add_argument("--pay-to-sol", default=os.environ.get("HOLO_PAY_TO_SOL", "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"))
-    p.add_argument("--pay-to-evm", default=os.environ.get("HOLO_PAY_TO_EVM", "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1"))
+    p.add_argument("--pay-to-evm", default=os.environ.get("HOLO_PAY_TO_EVM", "0x000000000000000000000000000000000000dEaD"))
     p.add_argument("--ssh-key-id", default=os.environ.get("CHERRY_SSH_KEY_ID", ""))
     args = p.parse_args()
 
