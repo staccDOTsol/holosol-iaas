@@ -124,12 +124,22 @@ pub fn classify_method(method: &str) -> TargetPlane {
     }
 }
 
-/// Returns whether a leaf `null` or pruned-block error should transparently fall back to Plane 3/2.
-pub fn supports_archive_fallback(method: &str) -> bool {
+/// Single source of truth for methods supporting historical archive / archival overflow fallback.
+pub fn supports_archival_overflow(method: &str) -> bool {
     matches!(
         method,
-        "getBlock" | "getTransaction" | "getSignaturesForAddress" | "getBlocks"
+        "getTransaction"
+            | "getBlock"
+            | "getBlockTime"
+            | "getBlocks"
+            | "getSignaturesForAddress"
+            | "getSignatureStatuses"
     )
+}
+
+/// Alias retained for local Plane 3 archive lookup eligibility (excludes status-only backfill).
+pub fn supports_archive_fallback(method: &str) -> bool {
+    supports_archival_overflow(method) && method != "getSignatureStatuses"
 }
 
 /// Method credit weight (1 credit = 5 micro-USDC = $0.000005 by default, i.e., $5 / 1M credits).
@@ -204,7 +214,7 @@ pub fn cache_ttl_ms(req: &JsonRpcRequest) -> Option<u64> {
         | "getAssetBatch"
         | "getAssetsByOwner" => Some(3_000),
         "getEpochInfo" | "getVersion" | "getMinimumBalanceForRentExemption" => Some(5_000),
-        "getBlock" | "getTransaction" => {
+        "getBlock" | "getBlockTime" | "getTransaction" => {
             // Only cache finalized lookups aggressively
             let commitment = req
                 .params

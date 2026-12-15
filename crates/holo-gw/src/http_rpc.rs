@@ -202,6 +202,9 @@ pub async fn handle_rpc_post(
             "x-holosol-leaf",
             HeaderValue::from_static(routed.leaf_origin),
         );
+        if let Some(history) = routed.history {
+            hdrs.insert("x-holosol-history", HeaderValue::from_static(history));
+        }
         if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
             hdrs.insert("x-holosol-exec-us", v);
         }
@@ -379,7 +382,12 @@ pub async fn handle_rpc_post(
     }
 
     let actual_cost =
-        dynamic_execution_credits(admission_floor, elapsed_us, resp_bytes, routed.cache_hit);
+        dynamic_execution_credits(
+            admission_floor,
+            elapsed_us.saturating_sub(routed.non_billable_us),
+            resp_bytes,
+            routed.cache_hit,
+        );
 
     // Step 5: Reconcile actual execution cost vs pre-reserved admission floor
     let mut credits_remaining = 0u64;
@@ -418,6 +426,9 @@ pub async fn handle_rpc_post(
         "x-holosol-leaf",
         HeaderValue::from_static(routed.leaf_origin),
     );
+    if let Some(history) = routed.history {
+        hdrs.insert("x-holosol-history", HeaderValue::from_static(history));
+    }
     if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
         hdrs.insert("x-holosol-exec-us", v);
     }
@@ -700,6 +711,7 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "healthy": e.healthy,
                 "slot": e.slot,
                 "rttMs": e.last_rtt_ms,
+                "firstAvailableBlock": e.first_available_block,
             })
         })
         .collect();
@@ -715,6 +727,8 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "indexerConfigured": !state.cfg.indexer_url.trim().is_empty(),
         "archiveConfigured": !state.cfg.archive_endpoint().trim().is_empty(),
         "evmArchiveConfigured": state.cfg.evm_archive_url.is_some(),
+        "archivalOverflowConfigured": !state.archival_providers.is_empty(),
+        "archivalProviderTiers": state.archival_providers.iter().map(|p| p.label).collect::<Vec<_>>(),
         "tenants": state.tenants.len(),
         "dedicatedNodes": state.dedicated_nodes.len(),
         "openVoucherChannels": state.voucher_channels.len(),
@@ -859,6 +873,8 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "plane1Leaf": m.total_plane1_leaf.load(Ordering::Relaxed),
         "plane2Indexer": m.total_plane2_indexer.load(Ordering::Relaxed),
         "plane3Archive": m.total_plane3_archive.load(Ordering::Relaxed),
+        "archivalOverflowRequestsTotal": m.archival_overflow_requests_total.load(Ordering::Relaxed),
+        "archivalOverflowHitsTotal": m.archival_overflow_hits_total.load(Ordering::Relaxed),
         "plane4SendTx": m.total_plane4_sendtx.load(Ordering::Relaxed),
         "evmRequests": evm_requests,
         "evmCacheHits": evm_cache_hits,

@@ -3,7 +3,7 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use holo_common::rpc::{
     JsonRpcPayload, JsonRpcRequest, TargetPlane, cache_ttl_ms, classify_method, jsonrpc_error,
-    supports_archive_fallback,
+    supports_archival_overflow,
 };
 use serde_json::Value;
 use std::{
@@ -12,12 +12,16 @@ use std::{
 };
 use tracing::warn;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RoutedResult {
     pub body: Bytes,
     pub plane_label: &'static str,
     pub leaf_origin: &'static str,
     pub cache_hit: bool,
+    /// Time lost on archival providers that did not answer (not billed).
+    pub non_billable_us: u64,
+    /// `complete` or `partial` for history methods (`x-holosol-history`).
+    pub history: Option<&'static str>,
 }
 
 fn classify_leaf_origin(url: &str) -> &'static str {
@@ -34,7 +38,7 @@ fn classify_leaf_origin(url: &str) -> &'static str {
     }
 }
 
-fn patch_jsonrpc_id(body: &Bytes, id: &Value) -> Bytes {
+pub(crate) fn patch_jsonrpc_id(body: &Bytes, id: &Value) -> Bytes {
     if let Ok(mut v) = serde_json::from_slice::<Value>(body) {
         v["id"] = id.clone();
         if let Ok(patched) = serde_json::to_vec(&v) {
@@ -80,8 +84,10 @@ pub async fn dispatch_rpc_payload(
             let results = join_all(futs).await;
             let mut out = Vec::with_capacity(results.len());
             let mut all_cached = !results.is_empty();
+            let mut non_billable_us = 0;
             for r in results {
                 all_cached &= r.cache_hit;
+                non_billable_us = r.non_billable_us.max(non_billable_us);
                 let parsed: Value = serde_json::from_slice(&r.body)
                     .unwrap_or_else(|_| jsonrpc_error(Value::Null, -32603, "upstream non-JSON"));
                 out.push(parsed);
@@ -92,6 +98,8 @@ pub async fn dispatch_rpc_payload(
                 plane_label: "batch",
                 leaf_origin: if all_cached { "cache" } else { "mixed" },
                 cache_hit: all_cached,
+                non_billable_us,
+                ..Default::default()
             }
         }
     }
@@ -118,6 +126,7 @@ async fn dispatch_single(
                     plane_label: "cache",
                     leaf_origin: "cache",
                     cache_hit: true,
+                    ..Default::default()
                 };
             }
             if now < hit.stale_until {
@@ -161,6 +170,7 @@ async fn dispatch_single(
                 plane_label: "cache-stale",
                 leaf_origin: "cache-stale",
                 cache_hit: true,
+                ..Default::default()
             };
         }
         return res;
@@ -206,6 +216,7 @@ async fn dispatch_indexer_singleflight(
                     plane_label: "plane2-coalesced",
                     leaf_origin: "singleflight",
                     cache_hit: true,
+                    ..Default::default()
                 };
             }
             if let Some(stale) = stale_fallback {
@@ -215,6 +226,7 @@ async fn dispatch_indexer_singleflight(
                     plane_label: "cache-stale",
                     leaf_origin: "cache-stale",
                     cache_hit: true,
+                    ..Default::default()
                 };
             }
             return RoutedResult {
@@ -222,6 +234,7 @@ async fn dispatch_indexer_singleflight(
                 plane_label: "plane2-coalesced",
                 leaf_origin: "singleflight",
                 cache_hit: false,
+                ..Default::default()
             };
         }
         // Leader dropped without broadcasting; re-check cache or fall through to stale
@@ -231,6 +244,7 @@ async fn dispatch_indexer_singleflight(
                 plane_label: "cache",
                 leaf_origin: "cache",
                 cache_hit: true,
+                ..Default::default()
             };
         }
         if let Some(stale) = stale_fallback {
@@ -239,6 +253,7 @@ async fn dispatch_indexer_singleflight(
                 plane_label: "cache-stale",
                 leaf_origin: "cache-stale",
                 cache_hit: true,
+                ..Default::default()
             };
         }
     }
@@ -271,6 +286,7 @@ async fn dispatch_indexer_singleflight(
             plane_label: "cache-stale",
             leaf_origin: "cache-stale",
             cache_hit: true,
+            ..Default::default()
         }
     } else {
         res
@@ -338,6 +354,7 @@ async fn execute_indexer_with_failover(
                     "indexer-fallback"
                 },
                 cache_hit: false,
+                ..Default::default()
             };
         }
         last_body = body;
@@ -363,6 +380,7 @@ async fn execute_indexer_with_failover(
                     },
                     leaf_origin: "paid-priority-indexer",
                     cache_hit: false,
+                    ..Default::default()
                 };
             }
             last_body = body;
@@ -374,6 +392,7 @@ async fn execute_indexer_with_failover(
         plane_label: "plane2-indexer",
         leaf_origin: "upstream-indexer",
         cache_hit: false,
+        ..Default::default()
     }
 }
 
@@ -404,6 +423,7 @@ async fn execute_on_plane(
                 plane_label: "plane3-archive",
                 leaf_origin: "upstream-archive",
                 cache_hit: false,
+                ..Default::default()
             }
         }
         TargetPlane::Leaf => {
@@ -416,23 +436,20 @@ async fn execute_on_plane(
             let mut last_origin = "upstream-leaf";
             let mut last_url = String::new();
             let mut succeeded = false;
+            let mut failed_over = false;
+            let mut peer_completed = false;
 
             for (attempt, leaf) in chain.iter().enumerate() {
                 let origin = classify_leaf_origin(leaf);
-                let body = post_json_rpc(state, leaf, req).await;
+                let (body, _, history) = post_json_rpc_full(state, leaf, req).await;
                 if !is_upstream_error_response(&body) {
                     last_body = body;
                     last_origin = origin;
                     last_url = leaf.clone();
                     succeeded = true;
-                    if attempt > 0 {
-                        return RoutedResult {
-                            body: last_body,
-                            plane_label: "plane1-failover",
-                            leaf_origin: last_origin,
-                            cache_hit: false,
-                        };
-                    }
+                    failed_over = attempt > 0;
+                    // The leaf can be another Holosol gateway that has already been to the archive.
+                    peer_completed = history.as_deref() == Some(crate::history::HISTORY_COMPLETE);
                     break;
                 }
                 last_body = body;
@@ -440,12 +457,29 @@ async fn execute_on_plane(
                 last_url = leaf.clone();
             }
 
-            // Transparent fallback to Plane 3/2 indexer/upstream on HTTP 429/5xx, RPC/transport error,
-            // or pruned/null slot on archive-fallback methods (never double-call same URL).
+            let leaf_label = if failed_over { "plane1-failover" } else { "plane1-leaf" };
+            if supports_archival_overflow(&req.method) {
+                let mut res = if peer_completed {
+                    RoutedResult {
+                        body: last_body,
+                        plane_label: "plane1-leaf",
+                        history: Some(crate::history::HISTORY_COMPLETE),
+                        ..Default::default()
+                    }
+                } else {
+                    crate::history::complete_leaf_answer(state, req, &last_url, last_body).await
+                };
+                if res.plane_label == "plane1-leaf" {
+                    res.plane_label = leaf_label;
+                    res.leaf_origin = last_origin;
+                }
+                return res;
+            }
+
+            // Transparent fallback to Plane 3/2 indexer/upstream on HTTP 429/5xx or RPC/transport error
+            // (never double-call same URL).
             let fallback_url = state.cfg.archive_endpoint();
-            let needs_archive =
-                supports_archive_fallback(&req.method) && should_fallback_to_archive(&last_body);
-            if fallback_url != last_url && (!succeeded || needs_archive) {
+            if fallback_url != last_url && !succeeded {
                 state
                     .metrics
                     .total_plane3_archive
@@ -475,22 +509,20 @@ async fn execute_on_plane(
                 if !is_upstream_error_response(&arch_body) {
                     return RoutedResult {
                         body: arch_body,
-                        plane_label: if !succeeded {
-                            "plane1-fallback"
-                        } else {
-                            "plane3-archive"
-                        },
+                        plane_label: "plane1-fallback",
                         leaf_origin: "upstream-fallback",
                         cache_hit: false,
+                        ..Default::default()
                     };
                 }
             }
 
             RoutedResult {
                 body: last_body,
-                plane_label: "plane1-leaf",
+                plane_label: leaf_label,
                 leaf_origin: last_origin,
                 cache_hit: false,
+                ..Default::default()
             }
         }
     }
@@ -524,6 +556,7 @@ async fn dispatch_sendtx_fanout(
                 plane_label: "plane4-sendtx",
                 leaf_origin: "sendtx-fanout",
                 cache_hit: false,
+                ..Default::default()
             };
         }
     }
@@ -543,6 +576,7 @@ async fn dispatch_sendtx_fanout(
         plane_label: "plane4-sendtx",
         leaf_origin: "sendtx-fanout",
         cache_hit: false,
+        ..Default::default()
     }
 }
 
@@ -557,17 +591,6 @@ fn is_upstream_error_response(body: &[u8]) -> bool {
     false
 }
 
-fn should_fallback_to_archive(body: &[u8]) -> bool {
-    let Ok(v) = serde_json::from_slice::<Value>(body) else {
-        return true;
-    };
-    if let Some(err) = v.get("error") {
-        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-        return matches!(code, -32004 | -32007 | -32009 | -32601 | -32603);
-    }
-    v.get("result").map(|r| r.is_null()).unwrap_or(false)
-}
-
 async fn post_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcRequest) -> Bytes {
     post_json_rpc_detailed(state, url, req).await.0
 }
@@ -577,9 +600,25 @@ async fn post_json_rpc_detailed(
     url: &str,
     req: &JsonRpcRequest,
 ) -> (Bytes, Option<Duration>) {
-    match state.http.post(url).json(req).send().await {
+    let (body, cooldown, _) = post_json_rpc_full(state, url, req).await;
+    (body, cooldown)
+}
+
+/// Returns the body, a cooldown if the upstream asked for one, and its `x-holosol-history` header.
+async fn post_json_rpc_full(
+    state: &Arc<AppState>,
+    url: &str,
+    req: &JsonRpcRequest,
+) -> (Bytes, Option<Duration>, Option<String>) {
+    let mut history = None;
+    let (body, cooldown) = match state.http.post(url).json(req).send().await {
         Ok(resp) => {
             let status = resp.status();
+            history = resp
+                .headers()
+                .get("x-holosol-history")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 let err_txt = resp.text().await.unwrap_or_default();
                 let is_quota = err_txt.to_ascii_lowercase().contains("max usage");
@@ -605,6 +644,7 @@ async fn post_json_rpc_detailed(
                         .unwrap(),
                     ),
                     cooldown,
+                    None,
                 );
             }
             match resp.bytes().await {
@@ -663,7 +703,8 @@ async fn post_json_rpc_detailed(
                 Some(Duration::from_secs(5)),
             )
         }
-    }
+    };
+    (body, cooldown, history)
 }
 
 #[cfg(test)]

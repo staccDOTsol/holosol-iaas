@@ -53,6 +53,15 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_ARCHIVE_URL")]
     pub archive_url: Option<String>,
 
+    /// Optional dedicated Old Faithful full-history Solana RPC endpoint tried first on pruned archival misses
+    #[arg(long, env = "OLD_FAITHFUL_RPC_URL", hide_env_values = true)]
+    pub old_faithful_rpc_url: Option<String>,
+
+    /// Comma-separated full-history RPC endpoints, tried in order when the leaf has pruned the answer
+    /// (defaults to the indexer fallbacks)
+    #[arg(long, env = "ARCHIVAL_FALLBACK_RPC_URL", value_delimiter = ',', hide_env_values = true)]
+    pub archival_fallback_rpc_url: Vec<String>,
+
     /// Optional upstream SWQoS / Jito / Sender endpoints for Plane 4 sendTransaction fanout
     #[arg(long, env = "HOLO_SENDTX_FANOUT_URLS", value_delimiter = ',')]
     pub sendtx_fanout_urls: Vec<String>,
@@ -83,7 +92,7 @@ pub struct GwConfig {
 
     /// Hex-encoded 32-byte Ed25519 seed for gateway feePayer sponsorship & ticket HMAC
     /// (generated ephemerally if omitted; set explicitly in production!)
-    #[arg(long, env = "HOLO_FEE_PAYER_SEED_HEX")]
+    #[arg(long, env = "HOLO_FEE_PAYER_SEED_HEX", hide_env_values = true)]
     pub fee_payer_seed_hex: Option<String>,
 
     /// Elysium CAIP-2 network for NOFLOWERS ERC-20 x402 rail
@@ -139,11 +148,11 @@ pub struct GwConfig {
     pub dedicated_node_micro_usdc: u64,
 
     /// Pre-seeded API keys in format `key1:credits1,key2:credits2` (for internal apps like torosol.fun)
-    #[arg(long, env = "HOLO_BOOTSTRAP_API_KEYS", value_delimiter = ',')]
+    #[arg(long, env = "HOLO_BOOTSTRAP_API_KEYS", value_delimiter = ',', hide_env_values = true)]
     pub bootstrap_api_keys: Vec<String>,
 
     /// Admin bearer secret for minting/topping up API keys or inspecting fleet state
-    #[arg(long, env = "HOLO_ADMIN_SECRET", default_value = "holosol-dev-admin")]
+    #[arg(long, env = "HOLO_ADMIN_SECRET", default_value = "holosol-dev-admin", hide_env_values = true)]
     pub admin_secret: String,
 
     /// Bearer token for trusted first-party apps (e.g. the FTL server) to charge prepaid sessions
@@ -152,7 +161,7 @@ pub struct GwConfig {
     pub app_charge_token: Option<String>,
 
     /// Cherry Servers API token (enables live 1-click POST /x402/nodes bare-metal provisioning)
-    #[arg(long, env = "CHERRY_AUTH_TOKEN")]
+    #[arg(long, env = "CHERRY_AUTH_TOKEN", hide_env_values = true)]
     pub cherry_auth_token: Option<String>,
 
     /// Cherry Servers Project ID for 1-click deployments
@@ -261,4 +270,40 @@ impl GwConfig {
     pub fn parsed_evm_upstreams(&self) -> std::collections::BTreeMap<String, String> {
         holo_common::evm::parse_evm_upstreams(&self.evm_upstreams)
     }
+}
+
+/// Strips userinfo, path, query string, and fragment from an RPC URL so credentials in ANY
+/// position (`?api-key=...`, `/v2/<secret>`, `user:pass@host`) are never leaked in logs, errors, or `/health`.
+pub fn redact_rpc_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let scheme = parsed.scheme();
+        if let Some(host) = parsed.host_str() {
+            let formatted_host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            return match parsed.port() {
+                Some(port) => format!("{scheme}://{formatted_host}:{port}"),
+                None => format!("{scheme}://{formatted_host}"),
+            };
+        }
+        return format!("{scheme}://[REDACTED]");
+    }
+    "[REDACTED_URL]".to_string()
+}
+
+/// Normalizes an endpoint URL for duplicate/self-reference detection across logical tiers.
+pub fn normalize_endpoint_identity(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_fragment(None);
+        let path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&path);
+        return parsed.to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
 }

@@ -74,12 +74,61 @@ pub struct VoucherChannelState {
     pub latest_voucher: BatchVoucher,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchivalTier {
+    /// Self-hosted Old Faithful (`faithful-cli rpc`): supports block/tx/blockTime/blocks/gsfa,
+    /// does NOT natively support `getSignatureStatuses` or default-build `jsonParsed`.
+    OldFaithful,
+    /// Full Solana JSON-RPC archival fallback (e.g. archival Cherry node or Helius): supports all 6 methods.
+    FullArchivalFallback,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchivalProvider {
+    pub tier: ArchivalTier,
+    pub label: &'static str,
+    pub url: String,
+}
+
+impl ArchivalProvider {
+    /// Returns whether this archival provider can natively serve `req` without a guaranteed-failing hop.
+    pub fn supports_request(&self, req: &holo_common::rpc::JsonRpcRequest) -> bool {
+        match self.tier {
+            ArchivalTier::FullArchivalFallback => true,
+            ArchivalTier::OldFaithful => {
+                // Upstream yellowstone-faithful@fe631879 has no getSignatureStatuses handler
+                if req.method == "getSignatureStatuses" {
+                    return false;
+                }
+                // Default Go builds of faithful-cli lack jsonParsed support unless built with jsonParsed-linux
+                if matches!(req.method.as_str(), "getTransaction" | "getBlock") {
+                    let encoding = req
+                        .params
+                        .as_array()
+                        .and_then(|a| a.get(1))
+                        .and_then(|cfg| cfg.get("encoding"))
+                        .and_then(|e| e.as_str());
+                    if encoding == Some("jsonParsed") {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// How long a probed `firstAvailableBlock` boundary is considered fresh before triggering safety refresh.
+pub const FIRST_AVAILABLE_BLOCK_MAX_AGE: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct LeafHealth {
     pub http_url: String,
     pub ws_url: String,
     pub healthy: bool,
     pub slot: u64,
+    pub first_available_block: Option<u64>,
+    pub first_available_block_checked_at: Option<Instant>,
     pub last_rtt_ms: u64,
     pub last_checked: Instant,
 }
@@ -107,6 +156,8 @@ pub struct GwMetrics {
     pub total_plane1_leaf: AtomicU64,
     pub total_plane2_indexer: AtomicU64,
     pub total_plane3_archive: AtomicU64,
+    pub archival_overflow_requests_total: AtomicU64,
+    pub archival_overflow_hits_total: AtomicU64,
     pub total_plane4_sendtx: AtomicU64,
     pub total_evm_requests: AtomicU64,
     pub total_evm_cache_hits: AtomicU64,
@@ -201,6 +252,14 @@ pub struct AppState {
     /// Live health + slot lag of Plane 1 shared leaves
     pub leaf_health: DashMap<usize, LeafHealth>,
     pub rr_counter: AtomicUsize,
+    /// Pre-parsed, deduplicated archival overflow providers (parsed once at startup; zero per-request alloc)
+    pub archival_providers: Vec<ArchivalProvider>,
+    /// Answers from archival providers. Old history does not change, so repeat polls stay off the providers.
+    pub archival_cache: Cache<String, CachedRpcBody>,
+    /// Providers to leave alone for a while after a 429 or an outage (`url` or `url#method` -> until)
+    pub archival_cooldowns: DashMap<String, Instant>,
+    /// Caps archival calls in flight, so a burst of misses cannot flood a provider
+    pub archival_permits: tokio::sync::Semaphore,
     /// Short-TTL + stale-while-revalidate cache for safe read-only JSON-RPC responses
     pub response_cache: Cache<String, CachedRpcBody>,
     /// Per-URL Plane 2 indexer 429 cooldowns (`url -> cooldown_until`)
@@ -243,6 +302,10 @@ struct PersistedMetrics {
     total_plane2_indexer: u64,
     #[serde(default)]
     total_plane3_archive: u64,
+    #[serde(default)]
+    archival_overflow_requests_total: u64,
+    #[serde(default)]
+    archival_overflow_hits_total: u64,
     #[serde(default)]
     total_plane4_sendtx: u64,
     #[serde(default)]
@@ -317,6 +380,7 @@ impl AppState {
             .map(|s| holo_common::evm::normalize_evm_chain_slug(s))
             .filter(|s| !s.is_empty())
             .collect();
+        let archival_providers = Self::build_archival_providers(&cfg);
         let now_unix = chrono::Utc::now().timestamp();
         let metrics = GwMetrics::default();
         metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
@@ -341,6 +405,14 @@ impl AppState {
             dedicated_nodes: DashMap::new(),
             leaf_health: DashMap::new(),
             rr_counter: AtomicUsize::new(0),
+            archival_providers,
+            archival_cache: Cache::builder()
+                .weigher(|k: &String, v: &CachedRpcBody| (k.len() + v.body.len()) as u32)
+                .max_capacity(64 * 1024 * 1024)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            archival_cooldowns: DashMap::new(),
+            archival_permits: tokio::sync::Semaphore::new(16),
             response_cache,
             indexer_cooldowns: DashMap::new(),
             inflight_scans: DashMap::new(),
@@ -367,6 +439,8 @@ impl AppState {
                     ws_url,
                     healthy: true,
                     slot: 0,
+                    first_available_block: None,
+                    first_available_block_checked_at: None,
                     last_rtt_ms: 0,
                     last_checked: Instant::now(),
                 },
@@ -513,6 +587,12 @@ impl AppState {
                         .total_plane3_archive
                         .store(m.total_plane3_archive, Ordering::Relaxed);
                     self.metrics
+                        .archival_overflow_requests_total
+                        .store(m.archival_overflow_requests_total, Ordering::Relaxed);
+                    self.metrics
+                        .archival_overflow_hits_total
+                        .store(m.archival_overflow_hits_total, Ordering::Relaxed);
+                    self.metrics
                         .total_plane4_sendtx
                         .store(m.total_plane4_sendtx, Ordering::Relaxed);
                     self.metrics
@@ -630,6 +710,10 @@ impl AppState {
             total_plane1_leaf: m.total_plane1_leaf.load(Ordering::Relaxed),
             total_plane2_indexer: m.total_plane2_indexer.load(Ordering::Relaxed),
             total_plane3_archive: m.total_plane3_archive.load(Ordering::Relaxed),
+            archival_overflow_requests_total: m
+                .archival_overflow_requests_total
+                .load(Ordering::Relaxed),
+            archival_overflow_hits_total: m.archival_overflow_hits_total.load(Ordering::Relaxed),
             total_plane4_sendtx: m.total_plane4_sendtx.load(Ordering::Relaxed),
             total_evm_requests: m.total_evm_requests.load(Ordering::Relaxed),
             total_evm_cache_hits: m.total_evm_cache_hits.load(Ordering::Relaxed),
@@ -1283,19 +1367,96 @@ impl AppState {
         self.evm_upstreams.get(chain).cloned()
     }
 
-    /// Probes every configured Plane 1 Solana leaf via `getHealth` AND `getSlot` concurrently.
+    /// Parses and deduplicates archival overflow endpoints once at startup, rejecting
+    /// duplicates and self-references to leaves or the public gateway URL.
+    ///
+    /// Full-history fallbacks are tried in order. When none are set, the indexer fallbacks are used, so a
+    /// node never answers from its own pruned ledger alone.
+    fn build_archival_providers(cfg: &GwConfig) -> Vec<ArchivalProvider> {
+        let mut forbidden: HashSet<String> = HashSet::new();
+        for leaf in &cfg.leaf_urls {
+            forbidden.insert(crate::config::normalize_endpoint_identity(leaf));
+        }
+        forbidden.insert(crate::config::normalize_endpoint_identity(&cfg.public_url));
+
+        let mut providers = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let full_fallbacks = if cfg.archival_fallback_rpc_url.iter().any(|u| !u.trim().is_empty()) {
+            &cfg.archival_fallback_rpc_url
+        } else {
+            &cfg.indexer_fallback_urls
+        };
+        let candidates = cfg
+            .old_faithful_rpc_url
+            .iter()
+            .map(|u| (ArchivalTier::OldFaithful, "old-faithful", u))
+            .chain(
+                full_fallbacks
+                    .iter()
+                    .map(|u| (ArchivalTier::FullArchivalFallback, "archival-fallback", u)),
+            );
+        for (tier, label, raw) in candidates {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = crate::config::normalize_endpoint_identity(trimmed);
+            if forbidden.contains(&norm) {
+                warn!(
+                    tier = label,
+                    endpoint = %crate::config::redact_rpc_url(trimmed),
+                    "ignoring archival overflow URL that points back at a leaf or this gateway"
+                );
+                continue;
+            }
+            if seen.insert(norm) {
+                providers.push(ArchivalProvider {
+                    tier,
+                    label,
+                    url: trimmed.to_string(),
+                });
+            }
+        }
+        providers
+    }
+
+    /// Returns a FRESH `firstAvailableBlock` for `leaf_http_url` (expires after `FIRST_AVAILABLE_BLOCK_MAX_AGE`).
+    pub fn leaf_first_available_block(&self, leaf_http_url: &str) -> Option<u64> {
+        self.leaf_health
+            .iter()
+            .find(|e| e.http_url == leaf_http_url)
+            .and_then(|e| {
+                let checked = e.first_available_block_checked_at?;
+                if checked.elapsed() <= FIRST_AVAILABLE_BLOCK_MAX_AGE {
+                    e.first_available_block
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Returns the last observed healthy slot tip for `leaf_http_url` (if > 0).
+    pub fn leaf_slot(&self, leaf_http_url: &str) -> Option<u64> {
+        self.leaf_health
+            .iter()
+            .find(|e| e.http_url == leaf_http_url && e.healthy && e.slot > 0)
+            .map(|e| e.slot)
+    }
+
+    /// Probes every configured Plane 1 Solana leaf via `getHealth`, `getSlot`, and `getFirstAvailableBlock` concurrently.
     /// Marks a leaf `healthy = true` ONLY when `getHealth` returns `"ok"` AND its slot lag
     /// relative to the highest observed leaf slot is `<= max_slot_lag`.
     pub async fn probe_leaves_once(&self) {
         let slot_body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
         let health_body = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"getHealth"});
+        let fab_body = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"getFirstAvailableBlock"});
         let count = self.cfg.leaf_urls.len();
-        let mut results: Vec<(usize, bool, Option<u64>, u64)> = Vec::with_capacity(count);
+        let mut results: Vec<(usize, bool, Option<u64>, Option<u64>, u64)> = Vec::with_capacity(count);
 
         for i in 0..count {
             let url = self.cfg.leaf_urls[i].clone();
             let t0 = Instant::now();
-            let (health_res, slot_res) = tokio::join!(
+            let (health_res, slot_res, fab_res) = tokio::join!(
                 self.http
                     .post(&url)
                     .timeout(Duration::from_secs(3))
@@ -1305,6 +1466,11 @@ impl AppState {
                     .post(&url)
                     .timeout(Duration::from_secs(3))
                     .json(&slot_body)
+                    .send(),
+                self.http
+                    .post(&url)
+                    .timeout(Duration::from_secs(3))
+                    .json(&fab_body)
                     .send(),
             );
             let rtt = t0.elapsed().as_millis() as u64;
@@ -1332,21 +1498,41 @@ impl AppState {
                 _ => None,
             };
 
-            results.push((i, health_ok, slot_opt, rtt));
+            let fab_opt = match fab_res {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("result").and_then(|s| s.as_u64())),
+                _ => None,
+            };
+
+            results.push((i, health_ok, slot_opt, fab_opt, rtt));
         }
 
         let max_slot = results
             .iter()
-            .filter_map(|(_, _, slot, _)| *slot)
+            .filter_map(|(_, _, slot, _, _)| *slot)
             .max()
             .unwrap_or(0);
 
-        for (i, health_ok, slot_opt, rtt) in results {
+        for (i, health_ok, slot_opt, fab_opt, rtt) in results {
             if let Some(mut h) = self.leaf_health.get_mut(&i) {
                 h.last_checked = Instant::now();
                 h.last_rtt_ms = rtt;
                 if let Some(slot) = slot_opt {
                     h.slot = slot;
+                }
+                if let Some(fab) = fab_opt {
+                    h.first_available_block = Some(fab);
+                    h.first_available_block_checked_at = Some(Instant::now());
+                } else if h
+                    .first_available_block_checked_at
+                    .map(|t| t.elapsed() > FIRST_AVAILABLE_BLOCK_MAX_AGE)
+                    .unwrap_or(false)
+                {
+                    h.first_available_block = None;
+                    h.first_available_block_checked_at = None;
                 }
                 let lag_ok = match slot_opt {
                     Some(slot) => {

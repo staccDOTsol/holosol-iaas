@@ -148,7 +148,7 @@ pub struct SettlementOutcome {
 /// 1. Base `eip155:8453` USDC `exact` via PayAI facilitator ($0.0001 / 100 micro-USDC min)
 /// 2. Elysium `eip155:99901` `NOFLOWERS` `exact` via `holosol-native` (tail rail)
 /// Note: `batch-settlement` vouchers and bulk session top-ups stay off per-call 402 `accepts[]`
-/// (bulk top-ups live on `/x402/claim` and `/x402/session`; `verify_and_settle` still accepts them).
+/// (bulk top-ups live on `/x402/claim` and `/x402/session`; vouchers are refused outside offline tests).
 pub fn build_rpc_payment_required(
     state: &AppState,
     resource_path: &str,
@@ -312,7 +312,7 @@ pub fn build_agent_guide(state: &AppState) -> Value {
             }
         },
         "quickstartHttp": [
-            "1. Pick any rail in `accepts[]` (fastest for bots: Solana USDC/SOL `exact` session top-up -> 1 tx mints 200,000 credits, then 0.3ms calls; or `batch-settlement` Ed25519 voucher for zero-gas per-call; or Elysium 99901 NOFLOWERS ERC-20 transfer).",
+            "1. Pick any rail in `accepts[]` (fastest for bots: Solana USDC/SOL `exact` session top-up -> 1 tx mints 200,000 credits, then 0.3ms calls; or Elysium 99901 NOFLOWERS ERC-20 transfer).",
             "2. Build PaymentPayload JSON: { \"x402Version\": 2, \"accepted\": <chosen accepts[] entry>, \"payload\": <rail payload below> }.",
             "3. Base64-encode PaymentPayload JSON and retry your EXACT request with HTTP header `PAYMENT-SIGNATURE: <base64>`.",
             "4. Read base64-decoded `PAYMENT-RESPONSE` header on HTTP 200 and save `sessionToken`.",
@@ -325,19 +325,6 @@ pub fn build_agent_guide(state: &AppState) -> Value {
                     "Transfer >= accepted.amount of accepted.asset to accepted.payTo. To pay with USDC when you hold 0 SOL, set account_keys[0] = feePayer ({}) with 64 zero bytes in signature[0]; Holosol co-signs as feePayer and lands via local Bank.",
                     state.fee_payer_pubkey
                 )
-            },
-            "solana_batch_settlement_voucher": {
-                "payloadShape": {
-                    "channelPda": "<base58 PDA>",
-                    "payer": "<base58 Ed25519 pubkey>",
-                    "payee": "<accepted.payTo>",
-                    "asset": "<accepted.asset>",
-                    "seq": "monotonic u64 > previous seq",
-                    "cumulativeAmount": "previous + >= accepted.amount",
-                    "expiryUnix": "unix timestamp > now",
-                    "signature": "<base58 64-byte Ed25519 sig>"
-                },
-                "canonicalSigningBytes": "175 bytes exact: b\"holosol-x402-voucher-v1\" (23B) || channel_pda(32B) || payer(32B) || payee(32B) || asset(32B) || seq(u64le) || cumulative_amount(u64le) || expiry_unix(i64le)"
             },
             "elysium_99901_noflowers_exact": {
                 "payloadShape": { "txHash": "0x<64-hex confirmed ERC-20 Transfer tx on Elysium Chain 99901>" },
@@ -546,6 +533,11 @@ pub async fn verify_and_settle(
         settle_via_payai(state, payload, credits_to_charge, override_min_usdc).await?
     } else {
         match (scheme, network) {
+            // A voucher proves who signed it, not that its channel holds any money.
+            // Nothing here checks the deposit, so only offline tests may credit one.
+            ("batch-settlement", _) if !state.cfg.dev_offline_settle => {
+                return Err("voucher deposit cannot be verified; use an exact payment".into());
+            }
             ("batch-settlement", n) if n == state.cfg.solana_network => {
                 settle_solana_voucher(state, payload, credits_to_charge)?
             }
@@ -1335,6 +1327,42 @@ mod tests {
         assert_eq!(pr.accepts[0].pay_to, state.cfg.pay_to_usdc);
         assert_eq!(pr.accepts[1].pay_to, state.cfg.pay_to_evm);
         let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn unfunded_vouchers_are_refused() {
+        use ed25519_dalek::SigningKey;
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.dev_offline_settle = false;
+        cfg.state_path = format!("/tmp/holo-gw-voucher-{}.json", uuid::Uuid::new_v4().simple());
+        let state = AppState::new(cfg);
+        let mut terms = build_rpc_payment_required(&state, "/", "test".into(), 2, None).accepts.remove(0);
+        terms.scheme = "batch-settlement".into();
+        terms.extra = None;
+
+        let sk = SigningKey::from_bytes(&[21u8; 32]);
+        let mut voucher = BatchVoucher {
+            channel_pda: bs58::encode([9u8; 32]).into_string(),
+            payer: bs58::encode(sk.verifying_key().as_bytes()).into_string(),
+            payee: state.cfg.pay_to_usdc.clone(),
+            asset: state.cfg.usdc_mint.clone(),
+            seq: 1,
+            cumulative_amount: 1_000_000,
+            expiry_unix: chrono::Utc::now().timestamp() + 3600,
+            signature: String::new(),
+        };
+        voucher.sign(&sk).unwrap();
+        let payment = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: terms,
+            payload: serde_json::to_value(&voucher).unwrap(),
+            extensions: None,
+        };
+        let refused = verify_and_settle(&state, &payment, 2, None).await;
+        assert!(refused.err().unwrap().contains("cannot be verified"));
+        assert!(state.voucher_channels.is_empty());
+        assert!(state.tenants.is_empty());
     }
 }
 
