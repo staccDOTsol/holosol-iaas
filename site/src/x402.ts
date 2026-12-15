@@ -8,7 +8,7 @@ import {
   refreshFacilitatorSupported,
   verifyWithFacilitatorPool,
 } from "./facilitators";
-import { ledgerCreate, ledgerDebit, ledgerPay, ledgerRead, ledgerRefund, usesLedger } from "./session-ledger";
+import { ledgerCreate, ledgerDebit, ledgerPay, ledgerRead, ledgerRefund, ledgerVoid, SessionStoreUnavailable, usesLedger } from "./session-ledger";
 import { sha256HexSync } from "./stripe-commerce";
 import { buildOpenRpcDocument } from "./protocols-2026";
 import {
@@ -2599,6 +2599,21 @@ async function lockClaimedTxInKv(
   return true;
 }
 
+/**
+ * A facilitator payment bought one call, so it must never buy credits too. KV
+ * can be a minute behind on other servers, so the payment's own record is closed as well.
+ */
+async function lockFacilitatedTx(
+  env: GatewayEnv, runtime: EdgeRuntime, chain: string, txId: string, meta: Record<string, unknown>
+): Promise<void> {
+  const id = chain === "solana" ? txId.trim() : txId.trim().toLowerCase();
+  if (!id) return;
+  await Promise.all([
+    lockClaimedTxInKv(env, runtime, chain, id, meta),
+    paymentGrant(env, txGrantRef(chain, id), { token: "", lease: crypto.randomUUID(), strict: true, remaining: 0 }).catch(() => null),
+  ]);
+}
+
 const txGrantRef = (chain: string, txId: string) => sha256HexSync(`grant:tx:${chain}:${txId}`).slice(0, 32);
 
 /**
@@ -2653,7 +2668,19 @@ async function creditTransaction(
     return { ok: false, reason: "unavailable" };
   }
   try {
-    const paid = await ledgerPay(env, runtime, grant.token, {
+    if (grant.token !== p.token) {
+      // An earlier attempt that proved nothing stopped before recording its
+      // result. If its key was credited, this caller must not learn the key. If
+      // not, close it to this payment and use the caller's own.
+      const earlier = await ledgerVoid(env, runtime, grant.token, ref);
+      if (earlier) {
+        await paymentGrant(env, ref, { ...ask, remaining: earlier.credits }).catch(() => null);
+        return { ok: false, reason: "claimed" };
+      }
+      const moved = await paymentGrant(env, ref, { ...ask, replace: true });
+      if (moved?.state !== "grant" || moved.token !== p.token) return { ok: false, reason: "busy" };
+    }
+    const paid = await ledgerPay(env, runtime, p.token, {
       ref, credits: p.credits, usd: p.usd, usdField: "usdDeposited", create: p.create,
     });
     // The credit landed earlier but nobody was told which key has it. A public
@@ -2662,7 +2689,7 @@ async function creditTransaction(
     await paymentGrant(env, ref, {
       ...ask, remaining: paid.session.credits, receipt: { ...p.receipt, creditsMinted: paid.credited },
     }).catch(() => null);
-    rememberSession(runtime, grant.token, paid.session);
+    rememberSession(runtime, p.token, paid.session);
     return { ok: true, session: paid.session, credited: paid.credited, applied: paid.applied };
   } catch {
     await release();
@@ -6058,17 +6085,68 @@ function trialRpcSucceeded(body: string, preview: boolean): boolean {
   }
 }
 
+const nativePaymentReceipt = (runtime: EdgeRuntime, s: VerifiedSettlement) => ({
+  success: true,
+  transaction: s.transaction,
+  network: s.network,
+  payer: s.payer,
+  sessionToken: s.sessionToken,
+  creditsCharged: 0,
+  creditsRemaining: runtime.sessions.get(s.sessionToken)?.credits ?? s.creditsMinted,
+});
+
+/** A payment made on chain is already spent. If its call fails, the payer needs the key that holds the credits. */
+function withFailedCallReceipt(response: Response, receipt: Record<string, unknown> | null): Response {
+  if (!receipt) return response;
+  const exposed = response.headers.get("access-control-expose-headers");
+  response.headers.set(HEADER_PAYMENT_RESPONSE, encodeHeaderJson(receipt));
+  response.headers.set("x-holosol-credits-charged", "0");
+  if (!/payment-response/i.test(exposed ?? "")) {
+    response.headers.set("access-control-expose-headers", [exposed, HEADER_PAYMENT_RESPONSE].filter(Boolean).join(", "));
+  }
+  response.headers.set("cache-control", "no-store");
+  return response;
+}
+
+type RpcUpstreamOverride = {
+  url?: string;
+  planeLabel?: string;
+  sessionTokenOverride?: string;
+  waitUntil?: (p: Promise<unknown>) => void;
+};
+
 export async function handleRpcPost(
   request: Request,
   env: GatewayEnv,
   runtime: EdgeRuntime,
   activeBurnUsdPerHr = HELIUS_EDGE_BURN_USD_PER_HR,
-  upstreamOverride?: {
-    url?: string;
-    planeLabel?: string;
-    sessionTokenOverride?: string;
-    waitUntil?: (p: Promise<unknown>) => void;
+  upstreamOverride?: RpcUpstreamOverride
+): Promise<Response> {
+  const native: { settled?: VerifiedSettlement } = {};
+  const receipt = () => native.settled ? nativePaymentReceipt(runtime, native.settled) : null;
+  try {
+    const response = await serveRpcPost(request, env, runtime, activeBurnUsdPerHr, upstreamOverride, native);
+    return response.ok ? response : withFailedCallReceipt(response, receipt());
+  } catch (err) {
+    if (!native.settled) throw err;
+    const message = err instanceof SessionStoreUnavailable ? err.message : "The call failed after its payment. Use the returned key.";
+    return withFailedCallReceipt(
+      Response.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32005, message } },
+        { status: 503, headers: { "access-control-allow-origin": "*", "retry-after": "5" } }
+      ),
+      receipt()
+    );
   }
+}
+
+async function serveRpcPost(
+  request: Request,
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  activeBurnUsdPerHr: number,
+  upstreamOverride: RpcUpstreamOverride | undefined,
+  native: { settled?: VerifiedSettlement }
 ): Promise<Response> {
   runtime.metrics.httpRequests += 1;
   const url = new URL(request.url);
@@ -6548,6 +6626,7 @@ export async function handleRpcPost(
           classification.bucket
         );
       }
+      native.settled = res.settlement;
       activeSession = runtime.sessions.get(res.settlement.sessionToken) ?? null;
       callerId = res.settlement.payer;
       nativeUsdSettled = res.settlement.usdSettled;
@@ -7316,13 +7395,12 @@ export async function handleRpcPost(
     // Lock settled facilitator tx in KV + memory so observers can NEVER double-claim it via /x402/claim!
     if (settleRes.transaction) {
       const settledChain = caip2ToCanonicalChain(settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2);
-      const lockP = lockClaimedTxInKv(
+      const lockP = lockFacilitatedTx(
         env,
         runtime,
         settledChain,
         settleRes.transaction,
-        { settledAtMs: finishMs, source: "x402-facilitator", facilitator: settleRes.facilitatorName ?? facilitatedName ?? "pool" },
-        false
+        { settledAtMs: finishMs, source: "x402-facilitator", facilitator: settleRes.facilitatorName ?? facilitatedName ?? "pool" }
       );
       if (upstreamOverride?.waitUntil) {
         upstreamOverride.waitUntil(lockP);
@@ -7736,13 +7814,12 @@ export async function handleArenaAllocatePost(
       return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "arena_allocate", 0, settleRes.error ?? "settlement failed", undefined, classification.bucket);
     }
     if (settleRes.transaction) {
-      const lockP = lockClaimedTxInKv(
+      const lockP = lockFacilitatedTx(
         env,
         runtime,
         caip2ToCanonicalChain(settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2),
         settleRes.transaction,
-        { settledAtMs: Date.now(), source: "arena-allocate" },
-        false
+        { settledAtMs: Date.now(), source: "arena-allocate" }
       );
       if (waitUntil) waitUntil(lockP);
       else await lockP;
@@ -8098,13 +8175,12 @@ export async function handleBridgeQuotePost(
       return build402Response(env, runtime, pricing, quote, 1, resourceUrl, "bridge_quote", 0, settleRes.error ?? "settlement failed", bridgeContext, classification.bucket);
     }
     if (settleRes.transaction) {
-      const lockP = lockClaimedTxInKv(
+      const lockP = lockFacilitatedTx(
         env,
         runtime,
         caip2ToCanonicalChain(settleRes.network ?? facilitatedNetwork ?? SOLANA_MAINNET_CAIP2),
         settleRes.transaction,
-        { settledAtMs: Date.now(), source: "bridge-quote" },
-        false
+        { settledAtMs: Date.now(), source: "bridge-quote" }
       );
       if (waitUntil) waitUntil(lockP);
       else await lockP;
@@ -8543,6 +8619,7 @@ export async function handleSnapshotEdgeRequest(
   let settleNet = String(acc?.network ?? SOLANA_MAINNET_CAIP2);
   let settlePayer = "x402-payer";
   let settleCreditsRem = 0;
+  let nativeReceipt: Record<string, unknown> | null = null;
 
   if (isNativeVoucher || isNativeElysium || isNativeSolSig) {
     const res = await verifyAndSettlePayment(env, runtime, pricing, snapQuote, payPayload);
@@ -8553,6 +8630,7 @@ export async function handleSnapshotEdgeRequest(
     settleNet = res.settlement.network;
     settlePayer = res.settlement.payer;
     settleCreditsRem = runtime.sessions.get(res.settlement.sessionToken)?.credits ?? 0;
+    nativeReceipt = nativePaymentReceipt(runtime, res.settlement);
   } else {
     const validAccepts = buildMultiChainAccepts({
       pool: runtime.facilitators,
@@ -8618,12 +8696,22 @@ export async function handleSnapshotEdgeRequest(
     settleNet = sRes.network ?? matched.network;
     settlePayer = sRes.payer ?? vRes.payer;
     recordPaidCredits(runtime, snapCredits, feeUsd, nowMs);
+    if (sRes.transaction) {
+      const lockP = lockFacilitatedTx(env, runtime, caip2ToCanonicalChain(settleNet), sRes.transaction, {
+        settledAtMs: Date.now(), source: "snapshot",
+      });
+      if (opts.waitUntil) opts.waitUntil(lockP);
+      else await lockP;
+    }
   }
 
   if (!fleetToken) {
-    return Response.json(
-      { error: "Snapshot upstream auth not configured" },
-      { status: 503, headers: { "access-control-allow-origin": "*" } }
+    return withFailedCallReceipt(
+      Response.json(
+        { error: "Snapshot upstream auth not configured" },
+        { status: 503, headers: { "access-control-allow-origin": "*" } }
+      ),
+      nativeReceipt
     );
   }
   fwdHeaders.set("x-holosol-fleet-token", fleetToken);
@@ -8636,9 +8724,10 @@ export async function handleSnapshotEdgeRequest(
     creditsCharged: snapCredits,
     creditsRemaining: settleCreditsRem,
   };
-  return streamUpstream({
+  const sent = await streamUpstream({
     [HEADER_PAYMENT_RESPONSE]: encodeHeaderJson(payResp),
     "x-holosol-credits-charged": String(snapCredits),
     "x-holosol-credits-remaining": String(settleCreditsRem),
   });
+  return sent.status >= 400 ? withFailedCallReceipt(sent, nativeReceipt) : sent;
 }

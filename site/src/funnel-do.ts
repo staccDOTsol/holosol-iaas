@@ -410,6 +410,8 @@ interface PaymentGrantRequest { ref: string; token: string; lease: string; nowMs
   proven?: boolean;
   /** Look without taking the lease. */
   peek?: boolean;
+  /** The lease holder moves an unproven payment to its own key. */
+  replace?: boolean;
   receipt?: Record<string, unknown>;
 }
 interface PaymentGrantRecord { token: string; lease: string; leaseUntilMs: number; remaining: number | null; proven?: boolean; receipt?: Record<string, unknown> }
@@ -462,8 +464,17 @@ export class HolosolFunnelDO {
 
   /** One object per payment. The first caller fixes the key and holds the lease. */
   private paymentGrantAtomic(req: PaymentGrantRequest): PaymentGrantResult {
-    const sql = this.ensureSqlTables() ? this.state.storage.sql! : null;
     const key = "payment_grant:" + req.ref;
+    if (req.peek && this.state.storage?.sql && !this.initializedSql) {
+      // Anyone can ask about a made-up payment. Answering must not create tables.
+      try {
+        if (!this.state.storage.sql.exec("SELECT val FROM rail_meta WHERE key = ?", key).toArray().length) return { state: "none" };
+      } catch (error) {
+        if (/no such table/i.test(String(error))) return { state: "none" };
+        throw error;
+      }
+    }
+    const sql = this.ensureSqlTables() ? this.state.storage.sql! : null;
     const raw = sql
       ? sql.exec("SELECT val FROM rail_meta WHERE key = ?", key).toArray()[0]?.val
       : this.memGrants.get(key);
@@ -492,6 +503,10 @@ export class HolosolFunnelDO {
       return { state: "done", token: rec.token, remaining: req.remaining };
     }
     if (rec.leaseUntilMs > req.nowMs && rec.lease !== req.lease) return { state: "busy", token: rec.token };
+    if (req.replace && rec.lease === req.lease && !rec.proven) {
+      rec.token = req.token;
+      if (req.proven) rec.proven = true;
+    }
     rec.lease = req.lease;
     rec.leaseUntilMs = req.release ? 0 : req.nowMs + PAYMENT_GRANT_LEASE_MS;
     save(rec);

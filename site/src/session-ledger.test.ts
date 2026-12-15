@@ -3,9 +3,9 @@ import { fakeObjects } from "./durable-objects.test-helper";
 import { chatBalance } from "./chat-billing";
 import { ledgerPay, ledgerRefund, SessionStoreUnavailable } from "./session-ledger";
 import worker from "./index";
-import { mintPrepaidSessionKey } from "./stripe-commerce";
+import { handleAcpRequest, handleMppPackRequest, mintPrepaidSessionKey } from "./stripe-commerce";
 import {
-  claimSession, createEdgeRuntime, createSession, debitSession, handleRpcPost, loadSessionByToken,
+  claimSession, createEdgeRuntime, createSession, debitSession, handleRpcPost, handleSnapshotEdgeRequest, loadSessionByToken,
   USDC_MAINNET_MINT, type GatewayEnv, type SessionLedgerEntry,
 } from "./x402";
 
@@ -24,17 +24,17 @@ const usdc = (micro: number, over = {}) => Response.json({ jsonrpc: "2.0", id: 1
 
 function setup() {
   const data = new Map<string, string>();
-  const fault: { get?: RegExp; put?: RegExp } = {};
+  const fault: { get?: RegExp; put?: RegExp; slowPutMs?: number } = {};
   const kv = {
     get: async (k: string) => { if (fault.get?.test(k)) throw new Error("KV down"); return data.get(k) ?? null; },
-    put: async (k: string, v: string) => { if (fault.put?.test(k)) throw new Error("KV down"); data.set(k, v); },
+    put: async (k: string, v: string) => { if (fault.put?.test(k)) throw new Error("KV down"); if (fault.slowPutMs && /^session:/.test(k)) await Bun.sleep(fault.slowPutMs); data.set(k, v); },
     delete: async (k: string) => { data.delete(k); },
   };
   const objects = fakeObjects(kv);
   const env = {
     RPC_ORIGIN: "https://holosol.xyz", REPO_AGAVE: "", REPO_IAAS: "", NOFLOWERS_CA: "0x1", ELYSIUM_RPC: "https://ely.test",
     TREASURY_SOL: TREASURY, HELIUS_RPC_URL: "https://rpc.test", STRIPE_SECRET_KEY: "fixture",
-    HOLOSOL_TELEMETRY_KV: kv, FUNNEL_DO: objects,
+    HOLOSOL_TELEMETRY_KV: kv, FUNNEL_DO: objects, HOLOSOL_FLEET_TOKEN: "fleet", MPP_SECRET_KEY: "fixture",
   } as unknown as GatewayEnv;
   // What the release now in production reads and writes.
   const old = {
@@ -147,16 +147,6 @@ test("a retried trial creation cannot refill a spent key", async () => {
   expect((await createSession(t.env, createEdgeRuntime(), fresh()))!.credits).toBe(40);
 });
 
-test("a charged card always ends with a usable key, even if balances are down", async () => {
-  const t = setup(); t.old.write(500, 5); t.objects.fault.down = true;
-  const runtime = createEdgeRuntime();
-  const g = await mintPrepaidSessionKey({ env: t.env, runtime, credits: 20_000, usd: 1, sourceChain: "mpp-stripe", payerLabel: "p", topUpToken: KEY });
-  expect(g.sessionToken).not.toBe(KEY);
-  t.objects.fault.down = false;
-  expect((await loadSessionByToken(t.env, createEdgeRuntime(), g.sessionToken))!.credits).toBe(20_000);
-  expect((await load(t.env))!.credits).toBe(500);
-}, 10_000);
-
 // --- Switch, rollback and roll forward ---------------------------------------
 
 test("existing keys move over on first use with nothing lost", async () => {
@@ -207,6 +197,13 @@ test("a purchase is copied to KV at once, so a rollback never hides it", async (
   const t = setup(); t.old.write(100, 5);
   await pay(t.env, "topup", 20_000);
   expect(t.copy()!.credits).toBe(20_100);
+});
+
+test("a charge right after a purchase reaches KV within seconds", async () => {
+  const t = setup(); t.old.write(100, 5); await pay(t.env, "topup", 900); await spend(t.env, 1);
+  expect(t.objects.objects.get("session:" + KEY)!.alarmAt! - Date.now()).toBeLessThanOrEqual(2_000);
+  await t.objects.alarms();
+  expect(t.copy()!.credits).toBe(999);
 });
 
 test("a failed copy retries after a restart with the newest balance", async () => {
@@ -433,3 +430,263 @@ test("every caller gets a retryable 503, not a crash, while balances are down", 
   t.objects.fault.down = false;
   expect((await load(t.env))!.credits).toBe(100);
 }, 60_000);
+
+// --- Independent review, 2026-12-15 --------------------------------------------
+
+const THIEF = "cd".repeat(32);
+const SOLANA = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+const later = (ms: number) => { const at = Date.now(); Date.now = () => at + ms; };
+const b64 = (v: unknown) => btoa(JSON.stringify(v));
+const url64 = (v: unknown) => b64(v).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const direct = b64({ x402Version: 2, accepted: { scheme: "exact", network: SOLANA, amount: "100", asset: USDC_MAINNET_MINT, payTo: TREASURY },
+  payload: { signature: SIG } });
+const paidCall = (env: GatewayEnv) => handleRpcPost(new Request("https://holosol.xyz/rpc", { method: "POST",
+  headers: { "content-type": "application/json", "payment-signature": direct },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [TREASURY] }) }), env, createEdgeRuntime());
+const loseFirstPay = (t: ReturnType<typeof setup>) => {
+  let n = 0;
+  t.objects.fault.match = (name, _, body) => name.startsWith("session:") && body.includes('"op":"pay"') && n++ === 0 ? "after" : undefined;
+};
+const receiptOf = (r: Response) => JSON.parse(atob(r.headers.get("payment-response") ?? btoa("null"))) as Record<string, unknown> | null;
+
+test("a stranger with a secret of their own cannot collect a credited key", async () => {
+  const t = setup();
+  t.objects.fault.match = (n, _, b) => n.startsWith("payment-grant") && b.includes('"remaining"') ? "before" : undefined;
+  const mine = await t.claim(); if (!mine.ok) throw new Error(mine.error);
+  t.objects.fault.match = undefined; later(20_000);
+  for (const over of [{ claimSecret: THIEF }, {}, { claimSecret: THIEF }]) {
+    const r = await t.claim(over);
+    expect(r).toMatchObject({ ok: false, code: "REPLAY_REJECTED" });
+    expect(JSON.stringify(r)).not.toContain(mine.token);
+  }
+  expect(t.keys()).toHaveLength(1);
+});
+
+test("a named claim after an unnamed failure credits the named key, and repeats", async () => {
+  const t = setup(); t.old.write(7, 5); await load(t.env);
+  t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? "before" : undefined;
+  expect((await t.claim()).ok).toBe(false);
+  t.objects.fault.match = undefined;
+  for (let i = 0; i < 2; i++) {
+    const r = await t.claim({ topUpToken: KEY }); if (!r.ok) throw new Error(r.error);
+    expect([r.token, r.creditsRemaining]).toEqual([KEY, 7 + r.creditsMinted]);
+  }
+  expect(t.keys()).toHaveLength(1);
+}, 20_000);
+
+test("a credit that arrives after its claim was taken over lands nowhere", async () => {
+  const t = setup(); const held: Array<() => Promise<unknown>> = [];
+  const get = t.objects.get;
+  // The first payer's credit is stuck in the network until everyone has moved on.
+  t.objects.get = (id) => ({ fetch: async (u, i) => {
+    if (held.length < 4 && String(i?.body).includes('"op":"pay"')) { held.push(() => get(id).fetch(u, { ...i, signal: undefined })); throw new Error("stuck"); }
+    return get(id).fetch(u, i);
+  } });
+  expect((await t.claim()).ok).toBe(false);
+  const won = await t.claim({ claimSecret: SECRET }); if (!won.ok) throw new Error(won.error);
+  for (const send of held) await send();
+  expect(t.keys().reduce((n, s) => n + s.credits, 0)).toBe(won.creditsMinted);
+});
+
+test("a first claim survives one lost reply, with or without a secret, and so does a paid call", async () => {
+  for (const over of [{}, { claimSecret: SECRET }]) {
+    const t = setup(); loseFirstPay(t);
+    const r = await t.claim(over); if (!r.ok) throw new Error(r.error);
+    expect(r.creditsRemaining).toBe(r.creditsMinted);
+    later(20_000);
+    expect(await t.claim({ claimSecret: THIEF })).toMatchObject({ ok: false, code: "REPLAY_REJECTED" });
+    expect(t.keys()).toHaveLength(1);
+    Date.now = realNow;
+  }
+  const t = setup(); loseFirstPay(t);
+  const answer = { jsonrpc: "2.0", id: 1, result: 1 };
+  globalThis.fetch = (async (_: unknown, i?: RequestInit) => String(i?.body).includes("getTransaction") ? usdc(1_000_000) : Response.json(answer)) as unknown as typeof fetch;
+  expect((await paidCall(t.env)).status).toBe(200);
+});
+
+test("a slow KV copy does not turn a first claim into a refusal", async () => {
+  const t = setup(); t.fault.slowPutMs = 3_500;
+  const started = performance.now();
+  const r = await t.claim(); if (!r.ok) throw new Error(r.error);
+  expect(performance.now() - started).toBeLessThan(3_000);
+  // The copy is still owed if the object stops now.
+  t.objects.restart(); t.fault.slowPutMs = 0; later(30_000);
+  await t.objects.alarms();
+  expect(t.copy(r.token)!.credits).toBe(r.creditsMinted);
+}, 20_000);
+
+test("a snapshot paid through a facilitator cannot be claimed again", async () => {
+  const t = setup(); t.objects.fault.match = undefined;
+  globalThis.fetch = (async (u: unknown, i?: RequestInit) => {
+    const at = String((u as Request)?.url ?? u);
+    if (at.endsWith("/verify")) return Response.json({ isValid: true, payer: "payer" });
+    if (at.endsWith("/settle")) return Response.json({ success: true, transaction: SIG, network: SOLANA, payer: "payer" });
+    if (String(i?.body).includes("getTransaction")) return usdc(1_000_000);
+    return at.includes("/supported") ? Response.json({ kinds: [] }) : new Response("SNAPSHOT");
+  }) as unknown as typeof fetch;
+  const snapshot = (headers: Record<string, string>) => handleSnapshotEdgeRequest(
+    new Request("https://holosol.xyz/snapshot.tar.bz2", { headers }), t.env, createEdgeRuntime(), 1, { upstreamPath: "/snapshot.tar.bz2" });
+  const offer = ((await (await snapshot({ accept: "application/json" })).json()) as { accepts: Array<Record<string, string>> })
+    .accepts.find((a) => a.scheme === "exact" && a.asset === USDC_MAINNET_MINT)!;
+  const paid = await snapshot({ "payment-signature": b64({ x402Version: 2, accepted: offer, payload: { transaction: btoa("x".repeat(300)) } }) });
+  expect([paid.status, await paid.text()]).toEqual([200, "SNAPSHOT"]);
+  // Another server, whose KV does not show the lock yet.
+  const locks = [...t.data.keys()].filter((k) => k.includes(SIG));
+  expect(locks).toHaveLength(1);
+  for (const k of locks) t.data.delete(k);
+  expect(await t.claim({ claimSecret: SECRET })).toMatchObject({ ok: false, code: "REPLAY_REJECTED" });
+  expect(t.keys()).toHaveLength(0);
+});
+
+test("a paid call that fails always says which key holds the credits", async () => {
+  for (const kind of ["upstream", "balance"] as const) {
+    const t = setup();
+    globalThis.fetch = (async (_: unknown, i?: RequestInit) => String(i?.body).includes("getTransaction") ? usdc(1_000_000)
+      : kind === "upstream" ? new Response("x", { status: 500 }) : Response.json({ jsonrpc: "2.0", id: 1, result: 1 })) as unknown as typeof fetch;
+    if (kind === "balance") t.objects.fault.match = (_, __, b) => b.includes('"op":"debit"') ? "before" : undefined;
+    const r = await paidCall(t.env);
+    expect([kind, r.status]).toEqual([kind, kind === "upstream" ? 502 : 503]);
+    expect(r.headers.get("access-control-expose-headers")).toContain("PAYMENT-RESPONSE");
+    const receipt = receiptOf(r)!;
+    expect(receipt).toMatchObject({ success: true, transaction: SIG, sessionToken: t.keys()[0].token, creditsCharged: 0 });
+    t.objects.fault.match = undefined;
+    const held = await loadSessionByToken(t.env, createEdgeRuntime(), String(receipt.sessionToken));
+    expect(held!.credits).toBe(20_000);
+    expect((await paidCall(t.env)).status).toBe(402);
+  }
+}, 20_000);
+
+test("a snapshot paid on chain that cannot be sent names the key too", async () => {
+  for (const fleet of ["fleet", ""]) {
+    const t = setup(); t.env.HOLOSOL_FLEET_TOKEN = fleet;
+    globalThis.fetch = (async (_: unknown, i?: RequestInit) => {
+      if (String(i?.body).includes("getTransaction")) return usdc(1_000_000);
+      throw new Error("down");
+    }) as unknown as typeof fetch;
+    const r = await handleSnapshotEdgeRequest(new Request("https://holosol.xyz/snapshot.tar.bz2", { headers: { "payment-signature": direct } }),
+      t.env, createEdgeRuntime(), 1, { upstreamPath: "/snapshot.tar.bz2" });
+    expect(r.status).toBe(fleet ? 502 : 503);
+    expect(receiptOf(r)).toMatchObject({ sessionToken: t.keys()[0].token, creditsCharged: 0, creditsRemaining: 20_000 });
+  }
+});
+
+// Stripe as documented: one Idempotency-Key always returns the same charge.
+function cardFixture(t: ReturnType<typeof setup>) {
+  const charges = new Map<string, Record<string, unknown>>(), uid = crypto.randomUUID().slice(0, 8);
+  globalThis.fetch = (async (u: unknown, i?: RequestInit) => {
+    const at = String(u), form = new URLSearchParams(String(i?.body ?? ""));
+    if (i?.method === "POST" && form.has("payment_method_data[shared_payment_granted_token]")) {
+      const id = new Headers(i.headers).get("idempotency-key") ?? crypto.randomUUID();
+      if (!charges.has(id)) charges.set(id, { id: `pi_${uid}_${charges.size + 1}`, status: "succeeded", currency: "usd",
+        amount_received: Number(form.get("amount")), amount: Number(form.get("amount")) });
+      return Response.json(charges.get(id));
+    }
+    const found = [...charges.values()].find((c) => at.endsWith("/v1/payment_intents/" + c.id));
+    return found ? Response.json(found) : Response.json({ error: { message: "declined" } }, { status: 402 });
+  }) as unknown as typeof fetch;
+  const challenge = async () => {
+    const r = await handleMppPackRequest(new Request("https://holosol.xyz/api/mpp/pack", { method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": uid }, body: JSON.stringify({ pack: "try" }) }), t.env, createEdgeRuntime());
+    const part = (r.headers.get("www-authenticate") ?? "").split(/Payment (?=id=|realm=)/).find((p) => p.includes('method="stripe"')) ?? "";
+    return Object.fromEntries([...part.matchAll(/(\w+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+  };
+  const mpp = async (ch: Record<string, string>, body = {}) => {
+    const r = await handleMppPackRequest(new Request("https://holosol.xyz/api/mpp/pack", { method: "POST",
+      headers: { "content-type": "application/json", authorization: "Payment " + url64({ challenge: ch, payload: { spt: "spt_fixture_" + uid } }) },
+      body: JSON.stringify(body) }), t.env, createEdgeRuntime());
+    return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+  };
+  const acp = async (path: string, body: unknown = {}) => {
+    const r = await handleAcpRequest(new Request("https://holosol.xyz/acp/checkout_sessions" + path, { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), t.env, createEdgeRuntime());
+    return { status: r.status, body: (await r.json()) as Record<string, any> };
+  };
+  return { charges, challenge, mpp, acp };
+}
+const outages: Array<[string, (t: ReturnType<typeof setup>) => void]> = [
+  ["KV down", (t) => { t.fault.get = /^session:/; t.fault.put = /^session:/; }],
+  ["balances down", (t) => { t.objects.fault.match = (n) => n.startsWith("session:") ? "before" : undefined; }],
+  ["credited, every reply lost", (t) => { t.objects.fault.match = (n, _, b) => n.startsWith("session:") && b.includes('"op":"pay"') ? "after" : undefined; }],
+  ["credited, then unreachable", (t) => { let n = 0; t.objects.fault.match = (_, __, b) => b.includes('"op":"pay"') ? (n++ ? "before" : "after") : undefined; }],
+  ["payment record down", (t) => { t.objects.fault.match = (n) => n.startsWith("payment-grant") ? "before" : undefined; }],
+];
+const mend = (t: ReturnType<typeof setup>) => { t.fault.get = t.fault.put = undefined; t.objects.fault.match = undefined; };
+
+test("a card charged during an outage is credited once, on retry, without a second charge", async () => {
+  for (const [name, breakIt] of outages) for (const topUpToken of [undefined, KEY]) {
+    const t = setup(); t.old.write(500, 5); await load(t.env);
+    const card = cardFixture(t), ch = await card.challenge();
+    breakIt(t);
+    const first = await card.mpp(ch, { topUpToken });
+    // A top-up of a key that already moved over does not need KV.
+    if (first.status !== 200) expect([name, first.status, first.body.paymentIntentId]).toEqual([name, 503, [...card.charges.values()][0].id]);
+    mend(t);
+    // Even after the ten-minute offer has run out.
+    later(11 * 60_000);
+    const again = await Promise.all([card.mpp(ch, { topUpToken }), card.mpp(ch, { topUpToken })]);
+    for (const r of again) expect([name, r.status, r.body.sessionToken]).toEqual([name, 200, again[0].body.sessionToken]);
+    expect([name, card.charges.size]).toEqual([name, 1]);
+    const total = t.keys().reduce((n, s) => n + s.credits, 0);
+    expect([name, total]).toEqual([name, 20_500]);
+    if (topUpToken) expect(again[0].body.sessionToken).toBe(KEY);
+    Date.now = realNow;
+  }
+}, 120_000);
+
+test("an expired offer that was never charged is still refused", async () => {
+  const t = setup(); const card = cardFixture(t), ch = await card.challenge();
+  later(11 * 60_000);
+  expect((await card.mpp(ch)).status).toBe(402);
+  expect(card.charges.size).toBe(0);
+});
+
+test("an agent checkout charged during an outage completes on retry, and cannot be changed or cancelled", async () => {
+  for (const [name, breakIt] of outages) {
+    const t = setup(); const card = cardFixture(t);
+    const made = await card.acp("", { items: [{ id: "try", quantity: 1 }] });
+    expect(made.status).toBe(201);
+    const at = "/" + made.body.id, token = { payment_data: { token: "spt_fixture_000002" } };
+    breakIt(t);
+    const first = await card.acp(at + "/complete", token);
+    expect([name, first.status]).toEqual([name, 503]);
+    mend(t);
+    expect((await card.acp(at + "/cancel")).status).toBe(409);
+    expect((await card.acp(at, { items: [{ id: "scale", quantity: 1 }] })).status).toBe(409);
+    for (let i = 0; i < 2; i++) {
+      const done = await card.acp(at + "/complete", token);
+      expect([name, done.status, done.body.status]).toEqual([name, 200, "completed"]);
+      expect(done.body.order.fulfillment.sessionToken).toBe(t.keys()[0].token);
+    }
+    expect([name, card.charges.size, t.keys().length, t.keys()[0].credits]).toEqual([name, 1, 1, 20_000]);
+  }
+}, 120_000);
+
+test("a lost reply on a busy key is still applied once", async () => {
+  const t = setup(); t.old.write(1_000, 5); await load(t.env);
+  let lost = false;
+  t.objects.fault.match = (_, __, b) => { if (!lost && b.includes('"credits":100,')) { lost = true; return "after"; } return undefined; };
+  const slow = spend(t.env, 100);
+  await Bun.sleep(20); expect(lost).toBe(true);
+  await Promise.all(Array.from({ length: 70 }, () => spend(t.env, 1)));
+  expect(await slow).toBe(true);
+  expect((await load(t.env))!.credits).toBe(830);
+});
+
+test("recent charges are forgotten, so a busy key's record stays small", async () => {
+  const t = setup(); t.old.write(100_000, 5); await load(t.env);
+  const start = realNow();
+  for (let i = 0; i < 600; i++) { Date.now = () => start + i * 100; await spend(t.env, 1); }
+  const stored = t.objects.objects.get("session:" + KEY)!.data;
+  expect(JSON.stringify([...stored]).length).toBeLessThan(10_000);
+  expect((await load(t.env))!.credits).toBe(99_400);
+});
+
+test("claims of made-up transactions store nothing", async () => {
+  const t = setup(); chain = () => Response.json({ result: null });
+  for (const end of ["1", "2", "3"]) expect((await t.claim({ txSig: "5".repeat(87) + end, claimSecret: SECRET })).ok).toBe(false);
+  for (const o of t.objects.objects.values()) {
+    expect(o.db.query("SELECT name FROM sqlite_master").all()).toEqual([]);
+    expect(o.data.size).toBe(0);
+  }
+  expect(t.data.size).toBe(0);
+});

@@ -11,6 +11,8 @@ type Op =
   | { op: "create"; session: SessionLedgerEntry }
   | {
       op: "pay";
+      /** Names this attempt, so its own retry is told that it applied. */
+      id: string;
       ref: string;
       credits: number;
       usd: number;
@@ -19,7 +21,9 @@ type Op =
       create: SessionLedgerEntry;
       /** The key was derived from this payment, so its existence proves the credit. */
       derived?: boolean;
-    };
+    }
+  /** Reports whether this key got the payment. If not, makes sure it never will. */
+  | { op: "void"; ref: string };
 
 type Request_ = Op & {
   token: string;
@@ -38,13 +42,20 @@ interface LedgerRecord {
   /** Revision and content of the last copy known to be in KV. */
   copiedRev: number;
   base: { credits: number; updatedAtMs: number };
-  /** Recent debits and refunds, so a retried request is applied once. */
-  ops: Array<[id: string, ok: boolean]>;
 }
 
+/** Payment `by` attempt. Zero credits marks a payment this key may never take. */
+type Paid = { credits: number; by: string };
+/** Debits and refunds applied in one period, so a retried request is applied once. */
+type Recent = { period: number; ids: string[] };
+
 const KEY = "ledger";
-const OPS_KEPT = 64;
+// A caller gives up within 13 seconds. The five newest periods cover at least 20.
+const PERIOD_MS = 5_000;
+const PERIODS = 5;
 const COPY_DELAY_MS = 2_000;
+// The caller waits this long for the KV copy. It finishes by itself after that.
+const COPY_WAIT_MS = 1_500;
 // KV can serve an old value for a minute. Until then a copy could overwrite a
 // balance that the previous release wrote just before the switch.
 const IMPORT_HOLD_MS = 90_000;
@@ -90,8 +101,11 @@ export class SessionLedger {
     const result = await this.locked(() => this.apply(req)).catch(() => null);
     if (!result) return Response.json({ error: "ledger failed" }, { status: 500 });
     const { reply, copy } = result;
-    if (copy === "now") await this.copyToKv(req.nowMs);
-    else if (copy) await this.wake(req.nowMs + copy);
+    if (copy === "now") {
+      // Backs up the copy, and must not delay the copy of a charge that follows.
+      await this.wake(req.nowMs + COPY_DELAY_MS);
+      await Promise.race([this.copyToKv(req.nowMs), new Promise((r) => setTimeout(r, COPY_WAIT_MS))]);
+    } else if (copy) await this.wake(req.nowMs + copy);
     return Response.json(reply);
   }
 
@@ -106,7 +120,7 @@ export class SessionLedger {
       if (req.kv === undefined) return { reply: { state: "need-kv" } };
       if (req.kv) {
         rec = {
-          session: req.kv, rev: 1, copiedRev: 0, ops: [],
+          session: req.kv, rev: 1, copiedRev: 0,
           base: { credits: req.kv.credits, updatedAtMs: req.kv.updatedAtMs ?? req.kv.createdAtMs },
         };
         changed = true;
@@ -129,7 +143,7 @@ export class SessionLedger {
     const expired = rec && typeof rec.session.expiresAtMs === "number" && rec.session.expiresAtMs <= req.nowMs;
     const fresh = (session: SessionLedgerEntry, credits: number): LedgerRecord => ({
       session: { ...session, token: req.token, credits },
-      rev: rec?.rev ?? 0, copiedRev: rec?.copiedRev ?? 0, ops: rec?.ops ?? [],
+      rev: rec?.rev ?? 0, copiedRev: rec?.copiedRev ?? 0,
       base: rec?.base ?? { credits: 0, updatedAtMs: 0 },
     });
 
@@ -140,10 +154,20 @@ export class SessionLedger {
       return finish({ state: "ok", session: rec.session, applied: true }, "now");
     }
 
+    if (req.op === "void") {
+      const prior = await this.get<Paid>("paid:" + req.ref);
+      if (rec && (prior?.credits || rec.session.grantRefs?.includes(req.ref))) {
+        return finish({ state: "ok", session: rec.session, applied: false });
+      }
+      await this.put({ ["paid:" + req.ref]: { credits: 0, by: "" } satisfies Paid });
+      return finish({ state: "missing" });
+    }
+
     if (req.op === "pay") {
-      const prior = await this.get<number>("paid:" + req.ref);
-      if (rec && (prior !== undefined || rec.session.grantRefs?.includes(req.ref) || req.derived)) {
-        return finish({ state: "ok", session: rec.session, applied: false, credited: prior ?? req.credits });
+      const prior = await this.get<Paid>("paid:" + req.ref);
+      if (prior?.credits === 0) return finish({ state: "missing" });
+      if (rec && (prior || rec.session.grantRefs?.includes(req.ref) || req.derived)) {
+        return finish({ state: "ok", session: rec.session, applied: prior?.by === req.id, credited: prior?.credits ?? req.credits });
       }
       if (!rec || expired) rec = fresh(req.create, 0);
       const s = rec.session;
@@ -156,7 +180,7 @@ export class SessionLedger {
         if (req.create.sourceChain) s.sourceChain = req.create.sourceChain;
       }
       s.grantRefs = [...(s.grantRefs ?? []), req.ref].slice(-50);
-      write["paid:" + req.ref] = req.credits;
+      write["paid:" + req.ref] = { credits: req.credits, by: req.id } satisfies Paid;
       changed = true;
       return finish({ state: "ok", session: s, applied: true, credited: req.credits }, "now");
     }
@@ -165,12 +189,16 @@ export class SessionLedger {
     const s = rec.session;
     if (req.op === "read") return finish({ state: "ok", session: s });
 
-    const done = rec.ops.find(([id]) => id === req.id);
-    if (done) return finish({ state: done[1] ? "ok" : "insufficient", session: s, applied: false });
+    const period = Math.floor(Date.now() / PERIOD_MS);
+    const id = req.id.replace(/-/g, "").slice(0, 16);
+    const slots = await Promise.all(Array.from({ length: PERIODS }, (_, i) => this.get<Recent>("recent:" + i)));
+    if (slots.some((r) => r?.ids.includes(id))) return finish({ state: "ok", session: s, applied: false });
     const ok = req.op === "refund" || req.clamp || s.credits >= req.credits;
     if (ok) {
       s.credits = req.op === "refund" ? s.credits + req.credits : Math.max(0, s.credits - req.credits);
-      rec.ops = [...rec.ops, [req.id, true] as [string, boolean]].slice(-OPS_KEPT);
+      const slot = period % PERIODS;
+      const kept = slots[slot];
+      write["recent:" + slot] = { period, ids: kept?.period === period ? [...kept.ids, id] : [id] } satisfies Recent;
       changed = true;
     }
     return finish({ state: ok ? "ok" : "insufficient", session: s, applied: ok });
@@ -326,9 +354,15 @@ export async function ledgerCreate(env: GatewayEnv, runtime: EdgeRuntime, sessio
 }
 
 export async function ledgerPay(
-  env: GatewayEnv, runtime: EdgeRuntime, token: string, payment: Omit<Extract<Op, { op: "pay" }>, "op">
+  env: GatewayEnv, runtime: EdgeRuntime, token: string, payment: Omit<Extract<Op, { op: "pay" }>, "op" | "id">
 ) {
-  const r = await call(env, runtime, token, { op: "pay", ...payment }, true);
+  const r = await call(env, runtime, token, { op: "pay", id: crypto.randomUUID(), ...payment }, true);
   if (!("session" in r)) throw new SessionStoreUnavailable();
   return { session: r.session, applied: r.applied === true, credited: r.credited ?? payment.credits };
+}
+
+/** The key if it already got this payment. Null means it never will. */
+export async function ledgerVoid(env: GatewayEnv, runtime: EdgeRuntime, token: string, ref: string) {
+  const r = await call(env, runtime, token, { op: "void", ref }, true);
+  return "session" in r ? r.session : null;
 }
