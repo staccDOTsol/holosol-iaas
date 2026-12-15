@@ -6,6 +6,7 @@ import {
   loadSessionByToken,
   redactSecrets,
   saveSessionToKv,
+  SESSION_KV_PREFIX,
   SESSION_KV_TTL_SECS,
   SessionLedgerEntry,
   USDC_MAINNET_MINT,
@@ -790,6 +791,8 @@ export async function mintPrepaidSessionKey(params: {
   payerLabel: string;
   topUpToken?: string;
   nowMs?: number;
+  /** Verified payment ID. Makes the grant repeatable: same key, credited once. */
+  grantId?: string;
 }): Promise<{
   sessionToken: string;
   rpcUrl: string;
@@ -798,18 +801,31 @@ export async function mintPrepaidSessionKey(params: {
   creditsRemaining: number;
   ttlDays: number;
   sessionTtlSecs: number;
+  alreadyGranted?: true;
 }> {
-  const { env, runtime, credits, usd, sourceChain, payerLabel, topUpToken } = params;
+  const { env, runtime, credits, usd, sourceChain, payerLabel, topUpToken, grantId } = params;
   const nowMs = params.nowMs ?? Date.now();
   const cleanTopUp = typeof topUpToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(topUpToken.trim())
     ? topUpToken.trim()
     : "";
 
+  const grantRef = grantId ? sha256HexSync("grant:" + grantId).slice(0, 32) : "";
+  // Derived from the payment, so a lost receipt or a concurrent return finds
+  // the same key. The server secret keeps it unguessable from the payment ID.
+  const grantToken = grantId
+    ? "hs_" + sha256HexSync(`holosol-grant:v1:${env.STRIPE_SECRET_KEY ?? ""}:${grantId}`).slice(0, 32)
+    : "";
+  const target = cleanTopUp || grantToken;
+
   let session: SessionLedgerEntry | null = null;
-  if (cleanTopUp) {
-    session = await loadSessionByToken(env, runtime, cleanTopUp);
+  if (target) {
+    // loadSessionByToken treats an unreadable store as "no session". Here that
+    // would replace an existing balance, so let the read failure surface.
+    if (grantId && env.HOLOSOL_TELEMETRY_KV) await env.HOLOSOL_TELEMETRY_KV.get(SESSION_KV_PREFIX + target);
+    session = await loadSessionByToken(env, runtime, target);
   }
-  if (session) {
+  const alreadyGranted = Boolean(grantRef && session?.grantRefs?.includes(grantRef));
+  if (session && !alreadyGranted) {
     session.credits += credits;
     session.totalDepositedUsd = Number(((session.totalDepositedUsd ?? 0) + usd).toFixed(6));
     session.updatedAtMs = nowMs;
@@ -817,8 +833,9 @@ export async function mintPrepaidSessionKey(params: {
       session.isTrial = false;
       delete session.expiresAtMs;
     }
-  } else {
-    const token = cleanTopUp || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
+    if (grantRef) session.grantRefs = [...(session.grantRefs ?? []), grantRef].slice(-50);
+  } else if (!session) {
+    const token = target || `hs_${crypto.randomUUID().replace(/-/g, "")}`;
     session = {
       token,
       credits,
@@ -827,10 +844,12 @@ export async function mintPrepaidSessionKey(params: {
       updatedAtMs: nowMs,
       sourceChain,
       payer: payerLabel,
+      ...(grantRef ? { grantRefs: [grantRef] } : {}),
     };
   }
   runtime.sessions.set(session.token, session);
-  await saveSessionToKv(env, session);
+  const saved = await saveSessionToKv(env, session);
+  if (grantId && !saved) throw new Error("Session store unavailable");
   const urls = buildSessionUrls(session.token, "https://holosol.xyz");
   return {
     sessionToken: session.token,
@@ -840,6 +859,7 @@ export async function mintPrepaidSessionKey(params: {
     creditsRemaining: session.credits,
     ttlDays: PREPAID_KEY_TTL_DAYS,
     sessionTtlSecs: SESSION_KV_TTL_SECS,
+    ...(alreadyGranted ? { alreadyGranted: true as const } : {}),
   };
 }
 
@@ -998,6 +1018,18 @@ export async function handleStripeCheckoutPost(
 
 const STRIPE_CLAIM_KV_PREFIX = "stripe_cs:";
 
+function isStoredClaim(value: unknown, sessionId: string): value is Record<string, unknown> {
+  const r = value as Record<string, unknown> | null;
+  return Boolean(
+    r && typeof r === "object" &&
+    r.stripeSessionId === sessionId &&
+    typeof r.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(r.sessionToken) &&
+    r.rpcUrl === buildSessionUrls(r.sessionToken, "https://holosol.xyz").rpcUrl &&
+    Number.isSafeInteger(r.creditsGranted) && Number(r.creditsGranted) > 0 &&
+    Number.isSafeInteger(r.creditsRemaining) && Number(r.creditsRemaining) >= 0
+  );
+}
+
 export async function handleStripeClaimGet(
   request: Request,
   env: GatewayEnv,
@@ -1017,23 +1049,36 @@ export async function handleStripeClaimGet(
     );
   }
 
+  const refuse = (status: number, code: string, error: string) =>
+    new Response(JSON.stringify({ ok: false, code, error }), { status, headers: cors });
+  const paused = () =>
+    refuse(503, "CLAIM_STORE_UNAVAILABLE", "Payment records are unavailable. Check again shortly. Do not pay again.");
+
   const kvKey = STRIPE_CLAIM_KV_PREFIX + sessionId;
   if (env.HOLOSOL_TELEMETRY_KV) {
+    let existingRaw: string | null;
     try {
-      const existingRaw = await env.HOLOSOL_TELEMETRY_KV.get(kvKey);
-      if (existingRaw) {
-        const saved = JSON.parse(existingRaw) as Record<string, unknown>;
-        return new Response(
-          JSON.stringify({ ok: true, idempotent: true, ...saved }),
-          { status: 200, headers: cors }
-        );
-      }
+      existingRaw = await env.HOLOSOL_TELEMETRY_KV.get(kvKey);
     } catch {
-      // fall through to Stripe verify
+      // Unknown is not unclaimed. Issuing here would pay out twice.
+      return paused();
+    }
+    if (existingRaw) {
+      let saved: unknown = null;
+      try { saved = JSON.parse(existingRaw); } catch { /* refused below */ }
+      if (!isStoredClaim(saved, sessionId)) {
+        return refuse(503, "RECEIPT_UNREADABLE", "This payment was already claimed but its receipt needs support. Do not pay again.");
+      }
+      return new Response(
+        JSON.stringify({ ...saved, ok: true, idempotent: true }),
+        { status: 200, headers: cors }
+      );
     }
   }
 
-  const res = await stripeApiRequest(env, "GET", `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
+  const res = await stripeApiRequest(env, "GET", `/v1/checkout/sessions/${encodeURIComponent(sessionId)}`)
+    .catch(() => null);
+  if (!res) return refuse(502, "PROVIDER_UNAVAILABLE", "Stripe did not respond. Check again. Do not pay again.");
   if (!res.ok) {
     return new Response(
       JSON.stringify({ ok: false, error: safeStripeErrMsg(res.data, "Unable to retrieve Stripe session") }),
@@ -1042,6 +1087,13 @@ export async function handleStripeClaimGet(
   }
 
   const payStatus = String(res.data.payment_status ?? "");
+  if (
+    res.data.id !== sessionId ||
+    res.data.livemode !== sessionId.startsWith("cs_live_") ||
+    (payStatus === "paid" && res.data.status !== "complete")
+  ) {
+    return refuse(502, "PROVIDER_CONTRADICTION", "Stripe returned conflicting payment details. Check again. Do not pay again.");
+  }
   if (payStatus !== "paid") {
     return new Response(
       JSON.stringify({ ok: false, error: "Stripe checkout session not paid", paymentStatus: payStatus }),
@@ -1072,7 +1124,7 @@ export async function handleStripeClaimGet(
     ? (res.data.metadata as Record<string, unknown>)
     : {}) as Record<string, unknown>;
 
-  const minted = await mintPrepaidSessionKey({
+  const grant = await mintPrepaidSessionKey({
     env,
     runtime,
     credits,
@@ -1080,21 +1132,26 @@ export async function handleStripeClaimGet(
     sourceChain: "stripe",
     payerLabel: `stripe:${sessionId.slice(0, 18)}`,
     topUpToken: typeof meta.top_up_token === "string" ? meta.top_up_token : undefined,
-  });
-  await recordTrialConversionIfApplicable(env, runtime, {
-    topUpToken: typeof meta.top_up_token === "string" ? meta.top_up_token : undefined,
-    request,
-  });
-  await recordRailFunnelDelta(
-    env,
-    runtime,
-    {
-      "stripeCheckout.sessionsClaimed": 1,
-      "stripeCheckout.usdSettled": paidUsd,
-      "stripeCheckout.creditsMinted": credits,
-    },
-    request
-  );
+    grantId: "stripe:" + sessionId,
+  }).catch(() => null);
+  if (!grant) return paused();
+  const { alreadyGranted, ...minted } = grant;
+  if (!alreadyGranted) {
+    await recordTrialConversionIfApplicable(env, runtime, {
+      topUpToken: typeof meta.top_up_token === "string" ? meta.top_up_token : undefined,
+      request,
+    });
+    await recordRailFunnelDelta(
+      env,
+      runtime,
+      {
+        "stripeCheckout.sessionsClaimed": 1,
+        "stripeCheckout.usdSettled": paidUsd,
+        "stripeCheckout.creditsMinted": credits,
+      },
+      request
+    );
+  }
 
   const receipt = {
     ...minted,
@@ -1112,7 +1169,7 @@ export async function handleStripeClaimGet(
   }
 
   return new Response(
-    JSON.stringify({ ok: true, idempotent: false, ...receipt }),
+    JSON.stringify({ ok: true, idempotent: Boolean(alreadyGranted), ...receipt }),
     { status: 200, headers: cors }
   );
 }

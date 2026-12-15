@@ -171,6 +171,17 @@ export const checkoutScript = String.raw`
     if(!r.ok || !j.url || new URL(j.url).origin!=="https://checkout.stripe.com") throw new Error(r.status===429?"Too many checkouts. Please retry later.":"Card checkout unavailable. Retry or pay in USDC.");
     return j;
   };
+  // A reply is a key only if it agrees with itself and with this payment.
+  const count=n=>Number.isSafeInteger(n) && n>=0;
+  function issued(res,data,stripe,id) {
+    if(!res.ok || !data || data.ok!==true || typeof data.rpcUrl!=="string") return false;
+    const token=data.rpcUrl.slice("https://holosol.xyz/s/".length);
+    const granted=data.creditsGranted ?? data.creditsMinted;
+    return data.rpcUrl==="https://holosol.xyz/s/"+token && /^hs_[A-Za-z0-9_-]{8,80}$/.test(token) &&
+      (data.sessionToken===undefined || data.sessionToken===token) &&
+      count(granted) && granted>0 && count(data.creditsRemaining) &&
+      (!stripe || data.stripeSessionId===id);
+  }
   async function claim(chain,id) {
     const stripe=chain==="stripe";
     lock(true);
@@ -183,11 +194,11 @@ export const checkoutScript = String.raw`
       note("Checking "+(stripe?"Stripe":chain)+" confirmation · "+(i+1)+"/8");
       try {
         const res=stripe
-          ? await fetch("/api/stripe/claim?session_id="+encodeURIComponent(id),{cache:"no-store",signal:AbortSignal.timeout(12000)})
+          ? await fetch("/api/stripe/claim?session_id="+encodeURIComponent(id),{cache:"no-store",redirect:"error",signal:AbortSignal.timeout(12000)})
           : await fetch("/x402/claim",{method:"POST",headers:{"content-type":"application/json"},
             body:JSON.stringify(chain==="base"?{chain,txHash:id}:{chain,txSig:id}),signal:AbortSignal.timeout(12000)});
         const data=await res.json();
-        if(res.ok && data.ok && data.rpcUrl) {
+        if(issued(res,data,stripe,id)) {
           showKey(data,false);
           if(stripe) history.replaceState(null,"",location.pathname);
           else {
@@ -204,9 +215,10 @@ export const checkoutScript = String.raw`
       if(i<7) await delay(2000);
     }
     $("heading").textContent="Payment unconfirmed";
-    $("summary").textContent="Check again without sending another payment.";
-    note("We couldn’t verify this payment."+(stripe?"":" Save this transaction ID: "+id),true);
+    $("summary").textContent="Do not pay again. Check the same payment.";
+    note(stripe?"Keep your Stripe receipt. This link still works.":"Save this transaction ID: "+id,true);
     $("retry").hidden=false;
+    $("retry").focus();
     $("retry").onclick=()=>claim(chain,id);
   }
   async function pay(w) {
@@ -279,7 +291,17 @@ export const checkoutScript = String.raw`
   render();
   if(args.get("canceled")==="1") note("Checkout canceled. No key was issued.");
   const sid=args.get("session_id");
-  if(sid && /^cs_(live|test)_[A-Za-z0-9_]{8,140}$/.test(sid)) claim("stripe",sid);
+  if(args.has("session_id")) {
+    if(args.getAll("session_id").length===1 && /^cs_(live|test)_[A-Za-z0-9_]{8,140}$/.test(sid)) claim("stripe",sid);
+    else {
+      // Someone returning from Stripe may have paid. Never show them a fresh checkout.
+      form.hidden=true;
+      $("benefit").hidden=true;
+      $("heading").textContent="Return link incomplete";
+      $("summary").textContent="Do not pay again. Reopen the full link from Stripe.";
+      note("Keep your Stripe receipt.",true);
+    }
+  }
   const mc=document.modelContext || navigator.modelContext;
   if(mc && typeof mc.registerTool==="function"){
     mc.registerTool({name:"holosol_get_pricing",description:"Get current API key prices.",inputSchema:{type:"object",properties:{}},

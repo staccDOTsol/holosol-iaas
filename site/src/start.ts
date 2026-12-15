@@ -220,7 +220,7 @@ button:disabled{cursor:wait;opacity:.72}
 .primary{display:block;width:100%;text-align:center;margin:20px 0 10px;font-weight:700;background:var(--mint);color:#061d17;border:0;padding:15px;font-size:16px}
 .primary:hover{color:#061d17;background:#96ffdb}
 button:active,.primary:active{transform:translateY(1px)}
-.alt{display:block;background:none;text-align:center;border:0;margin:12px auto 0;color:var(--mint);padding:6px;font-size:14px}
+.alt{display:block;background:none;text-align:center;border:0;margin:8px auto 0;color:var(--mint);padding:10px 12px;min-height:44px;font-size:14px}
 #packs,.samples{gap:8px;margin:18px 0}
 #packs button,.samples button{flex:1;white-space:nowrap;padding:11px 4px;font-weight:630}
 #packs [aria-pressed=true]{background:#10352a;color:var(--mint);border-color:var(--mint)}

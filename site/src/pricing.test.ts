@@ -4568,6 +4568,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         return Response.json({
           id: "cs_test_holosol_999000111",
           payment_status: "paid",
+          status: "complete",
+          livemode: false,
           currency: "usd",
           amount_total: 2900,
           metadata: { pack_id: "pro", usd: "29", credits: "580000" },
@@ -4577,6 +4579,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         return Response.json({
           id: "cs_test_tamper_1usd",
           payment_status: "paid",
+          status: "complete",
+          livemode: false,
           currency: "usd",
           amount_total: 100,
           metadata: { pack_id: "scale", usd: "99", credits: "1980000" },
@@ -4586,6 +4590,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         return Response.json({
           id: "cs_test_bad_cur_999",
           payment_status: "paid",
+          status: "complete",
+          livemode: false,
           currency: "eur",
           amount_total: 2900,
         });
@@ -4594,6 +4600,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
         return Response.json({
           id: "cs_test_zero_amt_999",
           payment_status: "paid",
+          status: "complete",
+          livemode: false,
           currency: "usd",
           amount_total: 0,
         });
@@ -5506,6 +5514,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
           id: "cs_test_trialconv1",
           payment_status: "paid",
           status: "complete",
+          livemode: false,
           amount_total: 100,
           currency: "usd",
           metadata: { packId: "try" },
@@ -5986,6 +5995,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
           id: "cs_test_funnel01",
           payment_status: "paid",
           status: "complete",
+          livemode: false,
           amount_total: 100,
           currency: "usd",
           metadata: { packId: "try" },

@@ -718,6 +718,8 @@ export interface SessionLedgerEntry {
   totalDepositedUsd?: number;
   isTrial?: boolean;
   expiresAtMs?: number;
+  /** Payments already credited here. Saved with the credits so a retry cannot apply one twice. */
+  grantRefs?: string[];
 }
 
 interface CacheEntry {
@@ -2204,6 +2206,7 @@ export async function loadSessionByToken(
         ...(typeof parsed.totalDepositedUsd === "number" ? { totalDepositedUsd: parsed.totalDepositedUsd } : {}),
         ...(typeof parsed.isTrial === "boolean" ? { isTrial: parsed.isTrial } : {}),
         ...(typeof parsed.expiresAtMs === "number" ? { expiresAtMs: parsed.expiresAtMs } : {}),
+        ...(Array.isArray(parsed.grantRefs) ? { grantRefs: parsed.grantRefs.filter((r) => typeof r === "string") } : {}),
       };
     } catch {
       return null;
@@ -2254,14 +2257,16 @@ export async function loadSessionByToken(
   return best;
 }
 
+/** Resolves false when the durable copy was not written. */
 export async function saveSessionToKv(
   env: GatewayEnv,
   session: SessionLedgerEntry
-): Promise<void> {
+): Promise<boolean> {
   const nowMs = Date.now();
   session.updatedAtMs = nowMs;
   const body = JSON.stringify(session);
   const ops: Promise<unknown>[] = [];
+  let saved = true;
   const kvTtlSecs =
     session.isTrial || typeof session.expiresAtMs === "number"
       ? Math.max(60, Math.min(86_400, Math.ceil(((session.expiresAtMs ?? nowMs + 86_400_000) - nowMs) / 1000)))
@@ -2282,10 +2287,11 @@ export async function saveSessionToKv(
     ops.push(
       env.HOLOSOL_TELEMETRY_KV
         .put(SESSION_KV_PREFIX + session.token, body, { expirationTtl: kvTtlSecs })
-        .catch(() => {})
+        .catch(() => { saved = false; })
     );
   }
   if (ops.length > 0) await Promise.all(ops);
+  return saved;
 }
 
 export function buildSessionUrls(token: string, origin = "https://holosol.xyz") {
