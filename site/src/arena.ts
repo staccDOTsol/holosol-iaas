@@ -411,8 +411,8 @@ export interface DynamicWaresPayload {
     toroSolNavSol?: number | null;
     totalVerifiableGames: number;
     chains: number;
-    ftlDexVenues: number;
-    ftlIncumbentSavedUsdPerMo: number;
+    ftlDexVenues: number | null;
+    ftlIncumbentSavedUsdPerMo: number | null;
     chi1SnapshotReady: boolean;
     liveUsdPer1k: number;
     treasuryAta: string;
@@ -484,7 +484,8 @@ export interface HolosolNativeArenaContext {
   pricing: DynamicPricingSnapshot;
   chi1Slot: number;
   chi1Healthy: boolean;
-  ftlIncumbentSavedUsdPerMo: number;
+  ftlIncumbentSavedUsdPerMo: number | null;
+  ftlDexVenues?: number | null;
 }
 
 export interface ArenaCacheState {
@@ -1583,7 +1584,7 @@ export function buildDynamicWaresPayload(
       ...(snapshot.toroSolNavSol ? { toroSolNavSol: Number(snapshot.toroSolNavSol.toFixed(4)) } : {}),
       totalVerifiableGames: snapshot.totalVerifiableGames,
       chains: 14,
-      ftlDexVenues: 37,
+      ftlDexVenues: ctx.ftlDexVenues ?? null,
       ftlIncumbentSavedUsdPerMo: ctx.ftlIncumbentSavedUsdPerMo,
       chi1SnapshotReady: ctx.chi1Healthy,
       liveUsdPer1k: Number(ctx.pricing.effectiveCostPer1k.toFixed(3)),
@@ -1691,10 +1692,10 @@ export function buildFallbackWaresPayload(
     ],
     wrap: buildWrapLaunchpadWare(),
     liveProof: {
-      productsLive: 1,
+      productsLive: 0,
       totalVerifiableGames: nativeGames.length,
       chains: 14,
-      ftlDexVenues: 37,
+      ftlDexVenues: ctx.ftlDexVenues ?? null,
       ftlIncumbentSavedUsdPerMo: ctx.ftlIncumbentSavedUsdPerMo,
       chi1SnapshotReady: ctx.chi1Healthy,
       liveUsdPer1k: eff1k,

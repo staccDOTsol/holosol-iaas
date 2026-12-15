@@ -139,7 +139,6 @@ interface FleetNodeConfig {
 export interface Env extends GatewayEnv {
   BARE_METAL_RPC_ORIGIN?: string;
   FLEET_NODES?: string | FleetNodeConfig[];
-  CHERRY_CREDIT_EUR?: string;
   CHERRY_API_TOKEN?: string;
 }
 
@@ -168,7 +167,6 @@ const FTL_STATUS_URL = "https://ftl.holosol.xyz/api/status";
 const FTL_FLY_PERF_8X_USD_MO = 247;
 const FTL_HELIUS_BIZ_STREAM_USD_MO = 499;
 const FTL_EGRESS_USD_PER_GB = 0.08;
-const DEFAULT_CHERRY_CREDIT_EUR = 220.47;
 const CHERRY_CREDIT_KV_KEY = "cherry:credit:v1";
 const CHERRY_CREDIT_CACHE_TTL_MS = 60_000;
 const CHERRY_API_SYNC_TTL_MS = 5 * 60_000;
@@ -176,9 +174,10 @@ const PULSE_UPSTREAM_ORIGIN = "https://holosol-pulse.jarettrsdunn.workers.dev";
 const COMBOS_UPSTREAM_ORIGIN = "https://holosol-combos.jarettrsdunn.workers.dev";
 
 interface CherryCreditRecord {
-  creditEur: number;
+  /** null when no real balance is known. */
+  creditEur: number | null;
   updatedAtMs: number;
-  source: "cherry-api" | "kv-sync" | "env-default";
+  source: "cherry-api" | "kv-sync" | "unavailable";
 }
 
 let cherryCreditCache: { fetchedAtMs: number; record: CherryCreditRecord } | null = null;
@@ -188,8 +187,9 @@ async function resolveLiveCherryCredit(
   hourlyBurnEur: number,
   nowMs: number,
   forceRefresh = false
-): Promise<{ creditEur: number; updatedAt: string; source: CherryCreditRecord["source"] }> {
+): Promise<{ creditEur: number | null; updatedAt: string | null; source: CherryCreditRecord["source"] }> {
   const applyDecay = (rec: CherryCreditRecord) => {
+    if (rec.creditEur === null) return { creditEur: null, updatedAt: null, source: rec.source };
     const elapsedHrs = Math.max(0, (nowMs - rec.updatedAtMs) / 3_600_000);
     // Bound decay to <= 30d so a stale record never produces NaN/negative
     const decayed = Math.max(0, rec.creditEur - Math.min(elapsedHrs, 720) * Math.max(0, hourlyBurnEur));
@@ -265,14 +265,9 @@ async function resolveLiveCherryCredit(
     }
   }
 
-  // 3. Fallback to explicit env.CHERRY_CREDIT_EUR or baseline constant
+  // 3. A typed-in balance has no date, so it cannot be shown as today's. Say it is unavailable.
   if (!bestRec) {
-    const envVal = Number(env.CHERRY_CREDIT_EUR);
-    bestRec = {
-      creditEur: Number.isFinite(envVal) && envVal >= 0 ? envVal : DEFAULT_CHERRY_CREDIT_EUR,
-      updatedAtMs: nowMs,
-      source: "env-default",
-    };
+    bestRec = { creditEur: null, updatedAtMs: nowMs, source: "unavailable" };
   }
 
   cherryCreditCache = { fetchedAtMs: nowMs, record: bestRec };
@@ -282,7 +277,8 @@ async function resolveLiveCherryCredit(
 interface FtlProofSnapshot {
   live: boolean;
   url: string;
-  filterPrograms: number;
+  /** null when FTL has not reported it. */
+  filterPrograms: number | null;
   eventsPerHr: number;
   msgsPerHr: number;
   mibPerHr: number;
@@ -297,7 +293,7 @@ interface FtlProofSnapshot {
 interface FtlStatusRawCache {
   checkedAtMs: number;
   live: boolean;
-  filterPrograms: number;
+  filterPrograms: number | null;
   eventsPerHr: number;
   msgsPerHr: number;
   mibPerHr: number;
@@ -306,16 +302,16 @@ interface FtlStatusRawCache {
 
 let lastFtlStatusCache: FtlStatusRawCache | null = null;
 
-async function fetchFtlLiveStatus(nowMs = Date.now()): Promise<FtlStatusRawCache> {
-  if (lastFtlStatusCache && nowMs - lastFtlStatusCache.checkedAtMs < FTL_STATUS_CACHE_TTL_MS) {
+async function fetchFtlLiveStatus(nowMs = Date.now(), fresh = false): Promise<FtlStatusRawCache> {
+  if (!fresh && lastFtlStatusCache && nowMs - lastFtlStatusCache.checkedAtMs < FTL_STATUS_CACHE_TTL_MS) {
     return lastFtlStatusCache;
   }
   const fallback: FtlStatusRawCache = lastFtlStatusCache
-    ? { ...lastFtlStatusCache, checkedAtMs: nowMs }
+    ? { ...lastFtlStatusCache, live: false, checkedAtMs: nowMs }
     : {
         checkedAtMs: nowMs,
         live: false,
-        filterPrograms: 37,
+        filterPrograms: null,
         eventsPerHr: 0,
         msgsPerHr: 0,
         mibPerHr: 0,
@@ -357,9 +353,9 @@ async function fetchFtlLiveStatus(nowMs = Date.now()): Promise<FtlStatusRawCache
     const lr = data.liveRates;
     const startedTs = asNum(data.startedTs);
     const derivedUptimeSec = startedTs > 0 && nowMs > startedTs ? Math.max(1, (nowMs - startedTs) / 1000) : 0;
-    const uptimeSec = Math.max(1, Math.round(asNum(lr?.uptimeSec) || derivedUptimeSec || 60));
+    const uptimeSec = Math.round(asNum(lr?.uptimeSec) || derivedUptimeSec);
     const windowHrs = Math.max(1 / 60, Math.min(1, uptimeSec / 3600));
-    const filterPrograms = Math.max(1, Math.round(asNum(lr?.filterPrograms) || asNum(primary?.filterPrograms) || 37));
+    const filterPrograms = Math.round(asNum(lr?.filterPrograms) || asNum(primary?.filterPrograms)) || null;
     const msgsPerHr = Math.round(
       asNum(lr?.msgsPerHr) > 0 ? asNum(lr?.msgsPerHr) : asNum(primary?.msgs) / windowHrs
     );
@@ -372,7 +368,7 @@ async function fetchFtlLiveStatus(nowMs = Date.now()): Promise<FtlStatusRawCache
     );
     const fresh: FtlStatusRawCache = {
       checkedAtMs: nowMs,
-      live: Boolean(primary?.connected ?? true),
+      live: Boolean(primary?.connected),
       filterPrograms,
       eventsPerHr,
       msgsPerHr,
@@ -683,7 +679,7 @@ async function fetchStreamInfo(env: Env) {
     wsEndpoint: wsFallback,
     streamEndpoint: `${bareMetalOrigin}/x402/stream`,
     headSlot: headSlot > 0 ? headSlot : null,
-    ramRingCapacitySlots: asNum(first?.ramRingCapacitySlots ?? first?.ram_ring_capacity_slots) || 4096,
+    ramRingCapacitySlots: asNum(first?.ramRingCapacitySlots ?? first?.ram_ring_capacity_slots) || null,
     e8ArchiveSlots: asNum(first?.e8ArchiveSlots ?? first?.e8_archive_slots) || null,
     activeGrpcStreams: asNum(first?.activeGrpcStreams ?? first?.active_grpc_streams),
     activeSseStreams: asNum(first?.activeSseStreams ?? first?.active_sse_streams),
@@ -763,9 +759,9 @@ interface FleetStatsPayload {
     liveRevUsdPerHr: number;
     liveBurnUsdPerHr: number;
     cherryBurnEurPerHr: number;
-    cherryCreditEur: number;
-    cherryCreditSource: "cherry-api" | "kv-sync" | "env-default";
-    cherryCreditUpdatedAt: string;
+    cherryCreditEur: number | null;
+    cherryCreditSource: CherryCreditRecord["source"];
+    cherryCreditUpdatedAt: string | null;
     cherryRunwayDays: number | null;
     pmfCoveragePct: number;
     conv402ToPaidPct: number;
@@ -976,7 +972,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const [edgeHealth, treasuryOnchain, ftlRaw, activeProbes, cherryCreditState] = await Promise.all([
     probeHeliusEdgeHealth(env, runtime, nowMs),
     probeTreasuryOnchainSettlements(env, runtime, nowMs),
-    fetchFtlLiveStatus(nowMs),
+    fetchFtlLiveStatus(nowMs, !allowCache),
     Promise.all(
       activeConfigs.map(async (cfg) => {
         const base = cfg.url.replace(/\/$/, "");
@@ -1162,7 +1158,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
         if (app && !upstreamFleetAppCounts.has(app)) upstreamFleetAppCounts.set(app, 1);
         const method = redactSecrets(String(ev.method ?? ev.proto ?? "rpc"));
         const evRtt = Math.round(asNum(ev.rttMs ?? ev.rtt_ms));
-        const evStatus = asNum(ev.status) || 200;
+        const evStatus = asNum(ev.status);
         const tsStr =
           typeof ev.ts === "number"
             ? new Date(ev.ts > 1e12 ? ev.ts : ev.ts * 1000).toISOString().slice(11, 19)
@@ -1175,7 +1171,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
           ts: tsStr,
           bucket: "stacc",
           kind: evStatus === 402 ? "402" : "req",
-          label: `${method} ${evStatus}`,
+          label: evStatus ? `${method} ${evStatus}` : method,
           detail: `${app} · ${evRtt > 0 ? evRtt + "ms · " : ""}${cfg.name}`,
         });
       }
@@ -1232,7 +1228,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
     }
 
     const runwayDays =
-      hourlyBurnEur > 0 ? Number((cherryCreditEur / (hourlyBurnEur * 24)).toFixed(1)) : null;
+      hourlyBurnEur > 0 && cherryCreditEur !== null ? Number((cherryCreditEur / (hourlyBurnEur * 24)).toFixed(1)) : null;
 
     const statusLabel = healthy
       ? leafHealthy
@@ -1388,9 +1384,6 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const staccApps = Array.from(upstreamFleetAppCounts.entries())
     .sort((a, b) => b[1] - a[1])
     .map(([name]) => name);
-  if (staccApps.length === 0) {
-    staccApps.push("kash-mac", "torosol.fun", "staccgoldmine.fun", "surebets.fun", "holosol.xyz");
-  }
 
   // Compute live RPS and emit activity deltas into isolate tape
   let liveRps = staccRps;
@@ -1422,7 +1415,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
   const cacheHitRatePct =
     totalHttpRequests > 0 ? Number(((totalCacheHits / totalHttpRequests) * 100).toFixed(2)) : 0;
   const cherryRunwayDays =
-    cherryBurnEurPerHr > 0 ? Number((cherryCreditEur / (cherryBurnEurPerHr * 24)).toFixed(1)) : null;
+    cherryBurnEurPerHr > 0 && cherryCreditEur !== null ? Number((cherryCreditEur / (cherryBurnEurPerHr * 24)).toFixed(1)) : null;
   const activeBreakEvenRps = Number(
     (liveBurnUsdPerHr / pricing.liveUsdPerCredit / (3600 * DEFAULT_PRICING_CONFIG.avgCreditsPerReq)).toFixed(2)
   );
@@ -1550,7 +1543,7 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       liveRevUsdPerHr: Number(extRevUsdPerHr.toFixed(6)),
       liveBurnUsdPerHr: Number(liveBurnUsdPerHr.toFixed(6)),
       cherryBurnEurPerHr: Number(cherryBurnEurPerHr.toFixed(4)),
-      cherryCreditEur: Number(cherryCreditEur.toFixed(2)),
+      cherryCreditEur,
       cherryCreditSource: cherryCreditState.source,
       cherryCreditUpdatedAt: cherryCreditState.updatedAt,
       cherryRunwayDays,
@@ -1735,7 +1728,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
     name: "Holosol x402 Genesis",
     symbol: "HX402",
     description:
-      "Holosol x402 v2 on-chain payment specification genesis mint for sovereign 14-chain SuperRPC.",
+      "Holosol x402 v2 on-chain payment specification genesis mint for the 14-chain SuperRPC.",
     image: `${edgeOrigin}/hx402-logo.png`,
     external_url: edgeOrigin,
     activeBackend: "cherry-lt1+helius-edge",
@@ -1768,7 +1761,7 @@ function wellKnownX402(env: Env, pricing: DynamicPricingSnapshot, methodFees: Li
       downloadBase: `${edgeOrigin}/snapshots/`,
       network: "10 Gbps",
       billing: "pay-per-snapshot over x402 v2 or /s/<token> 24h Range resume pass (latest.json + genesis.tar.bz2 free)",
-      node: "holosol-chi-1 (sovereign bare metal, live 2-file full+inc)",
+      node: "holosol-chi-1 (own bare metal, live 2-file full+inc)",
     },
     pricingEndpoint: `${edgeOrigin}/x402/pricing`,
     fleetStatsEndpoint: `${edgeOrigin}/api/fleet-stats`,
@@ -1940,7 +1933,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       const fleetTag = n.fleetReqs > 0 ? `<span>Fleet <b class="hi">${n.fleetRps.toFixed(1)} RPS</b></span>` : "";
       const evmTag =
         n.evmChainsSynced && n.evmChainsSynced > 0
-          ? `<span>EVM <b class="hi">${n.evmChainsSynced} E8 · ${Math.round(n.evmLocalHitRatePct ?? 100)}%</b></span>`
+          ? `<span>EVM <b class="hi">${n.evmChainsSynced} E8 · ${n.evmLocalHitRatePct == null ? "n/a" : `${Math.round(n.evmLocalHitRatePct)}%`}</b></span>`
           : "";
       const diskTag =
         n.diskFreeGib !== null && n.diskFreeGib !== undefined && n.diskFreeGib > 0
@@ -1977,7 +1970,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
           .slice(0, 5)
           .map(
             (d) =>
-              `<span class="pill ${d.stage === "verify_failed" || d.stage === "settle_failed" ? "bad" : "warn"}" title="${escHtml(d.sampleMethod + " · " + d.sampleUa)}">${escHtml(d.reason)} (${d.count})</span>`
+              `<span class="pill ${d.stage === "verify_failed" || d.stage === "settle_failed" ? "bad" : "warn"}" title="${escHtml([d.sampleMethod, d.sampleUa].filter(Boolean).join(" · "))}">${escHtml(d.reason)} (${d.count})</span>`
           )
           .join("")
       : '<span class="pill">0 DROP-OFFS</span>';
@@ -1988,14 +1981,14 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       ? `${ftl.mibPerHr.toFixed(1)} MiB/hr`
       : ftl.msgsPerHr > 0
         ? `${fmtCompactRate(ftl.msgsPerHr)} msgs/hr`
-        : "live WSS";
+        : "no stream data";
   const totalEvmSynced = stats.nodes.reduce((acc, n) => acc + (n.evmChainsSynced ?? 0), 0);
-  const heroSovLabel = totalEvmSynced >= 13 ? "14/14 SOVEREIGN · 100% LOCAL E8" : "14/14 SOVEREIGN · SHARDED E8";
+  const heroSovLabel = `${totalEvmSynced}/13 EVM ARCHIVES SYNCING`;
   const heroRpsVal = Math.max(pmf.liveRps, pmf.stacc.sustainedRps + pmf.external.challenges402Rps);
   const cachedSnap = arenaCache.snapshot;
-  const ssrArenaLive = cachedSnap ? `${cachedSnap.productsLive}/${cachedSnap.productsChecked}` : "10/10";
-  const ssrArenaGames = cachedSnap ? cachedSnap.totalVerifiableGames : 48;
-  const ssrArenaPlayable = cachedSnap ? cachedSnap.playableGamesCount : 36;
+  const ssrArenaLive = cachedSnap ? `${cachedSnap.productsLive}/${cachedSnap.productsChecked}` : "n/a";
+  const ssrArenaGames = cachedSnap ? cachedSnap.totalVerifiableGames : "n/a";
+  const ssrArenaPlayable = cachedSnap ? cachedSnap.playableGamesCount : "n/a";
   const ssrCapitalPlayable = cachedSnap?.capitalPlayableGames ?? [];
   const ssrTopGame = cachedSnap?.topPlayableGame ?? ssrCapitalPlayable[0];
   const ssrTopGameId = ssrTopGame?.gameId ?? "lping:fee-gobbler";
@@ -2301,7 +2294,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
     </div>
   </header>
 
-  <section class="hero-strip" id="hero-strip" aria-label="Live Sovereign Status">
+  <section class="hero-strip" id="hero-strip" aria-label="Live status">
     <div class="hero-metrics">
       <span class="hero-rps" id="hero-rps">${heroRpsVal.toFixed(1)} RPS</span>
       <span class="pill" id="hero-sov">${heroSovLabel}</span>
@@ -2387,7 +2380,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       </div>
       <div class="mini-kpis">
         <div class="mk"><div class="l">Fleet Rate / hr</div><div class="v" id="st-reqs">${fmtCompactRate(pmf.stacc.reqsPerHr)}/hr</div><div class="s" id="st-rps">${pmf.stacc.sustainedRps.toFixed(1)} RPS · ${fmtCompactRate(pmf.stacc.projected24hReqs)}/24h</div></div>
-        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays ?? 0}d</div></div>
+        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays === null ? "runway n/a" : `${pmf.cherryRunwayDays}d`}</div></div>
         <div class="mk"><div class="l">Active Apps (1h)</div><div class="v" id="st-apps-cnt">${pmf.stacc.activeApps.length}</div><div class="s" id="st-apps">${escHtml(pmf.stacc.activeApps.slice(0, 3).join(", "))}</div></div>
         <div class="mk"><div class="l">Break-Even / hr</div><div class="v hi" id="st-be-hr">${fmtCompactRate(pmf.stacc.breakEvenPaidPerHr)}/hr</div><div class="s" id="st-be-rps">${pmf.stacc.breakEvenRps.toFixed(2)} RPS for €${pmf.cherryBurnEurPerHr.toFixed(3)}/h</div></div>
       </div>
@@ -2423,11 +2416,11 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   <section class="proof-bar sec-proof">
     <div class="proof-pills">
       <b class="hi">LIVE PROOF: FTL</b>
-      <span class="pill" id="ftl-dexs">${ftl.filterPrograms} DEXS</span>
-      <span class="pill" id="ftl-ev-hr">${ftl.eventsPerHr > 0 ? fmtCompactRate(ftl.eventsPerHr) + " ev/hr" : "live feed"}</span>
+      <span class="pill" id="ftl-dexs">${ftl.filterPrograms ?? "n/a"} DEXS</span>
+      <span class="pill" id="ftl-ev-hr">${ftl.eventsPerHr > 0 ? fmtCompactRate(ftl.eventsPerHr) + " ev/hr" : "0 ev/hr"}</span>
       <span class="pill" id="ftl-mib-hr">${ftlStreamPill}</span>
-      <span class="pill" id="ftl-rpc-hr">${ftl.ftlRpcPerHr > 0 ? fmtCompactRate(ftl.ftlRpcPerHr) + " RPC/hr" : "DAS + WSS"}</span>
-      <span class="pill warn" id="ftl-vs-pill" title="${escHtml(ftl.incumbentFormula)}">$0 INCR vs $${ftl.incumbentUsdPerMo.toLocaleString()}/mo INCUMBENT (live rate)</span>
+      <span class="pill" id="ftl-rpc-hr">${ftl.ftlRpcPerHr > 0 ? fmtCompactRate(ftl.ftlRpcPerHr) + " RPC/hr" : "0 RPC/hr"}</span>
+      <span class="pill warn" id="ftl-vs-pill" title="${escHtml(ftl.incumbentFormula)}">EST. $${ftl.incumbentUsdPerMo.toLocaleString()}/mo AT LIST PRICES ELSEWHERE</span>
     </div>
     <a class="proof-cta" href="https://ftl.holosol.xyz" target="_blank" rel="noopener">Open FTL &#8599;</a>
   </section>
@@ -2707,7 +2700,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       var a = await r.json();
       arenaData = a;
       arenaLoaded = true;
-      var liveTag = String(a.productsLive || 0) + "/" + String(a.productsChecked || 10);
+      var liveTag = String(a.productsLive || 0) + "/" + String(a.productsChecked || 0);
       var totalG = String(a.totalVerifiableGames || 0);
       var playG = String(a.playableGamesCount || 0);
       setTxt("ar-live", liveTag);
@@ -2914,7 +2907,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     shareFlexBtn.addEventListener("click", function(){
       var slotTxt = (document.getElementById("sync-slot-pill") && document.getElementById("sync-slot-pill").textContent) || "LIVE";
       var navTxt = (document.getElementById("sync-toro-pill") && document.getElementById("sync-toro-pill").textContent) || "toroSOL";
-      var flex = "Holosol 14-Chain Sovereign SuperRPC (" + slotTxt + " · " + navTxt + " · 13/13 origins · 10k getMultipleAccounts in 1.5s) -> https://holosol.xyz | Live Pulse: https://holosol.xyz/pulse";
+      var flex = "Holosol 14-Chain SuperRPC (" + slotTxt + " · " + navTxt + " · 13/13 origins · 10k getMultipleAccounts in 1.5s) -> https://holosol.xyz | Live Pulse: https://holosol.xyz/pulse";
       if (navigator.clipboard) navigator.clipboard.writeText(flex).catch(function(){});
       shareFlexBtn.textContent = "COPIED FLEX!";
       sendPulseBeacon("ui_cta", "", 0);
@@ -3032,8 +3025,6 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           d = {
             slot: oc.slot || (s.holosol && s.holosol.slot) || 0,
             toroSolNavSol: oc.toroSol ? oc.toroSol.navSol : null,
-            originsCount: 14,
-            originsLive: 14,
             recentPlays: pl.slice(0, 5).map(function(p){
               return { player: p.id || "P1", badge: "HOUSE", game: "toroSOL", action: Number(p.sol || 0).toFixed(3) + " SOL", origin: "https://holosol.xyz/pulse" };
             })
@@ -3066,8 +3057,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
             toroSolNavSol: s.toroSolNavSol || (oc.toroSol ? oc.toroSol.navSol : 0),
             live402PerHr: s.live402PerHr || (s.x402 ? s.x402.live402PerHr : null),
             rps: s.rps || (s.holosol ? s.holosol.rps : null),
-            originsCount: s.originsCount || s.syncCount || 14,
-            originsLive: s.syncCount || s.originsLive || 14,
+            originsCount: s.originsCount || 0,
+            originsLive: s.syncCount || s.originsLive || 0,
             recentPlays: s.recentPlays || []
           });
         } catch (_) {}
@@ -3224,7 +3215,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       setTxt("hero-rps", hRps.toFixed(1) + " RPS");
       if (Array.isArray(d.nodes)) {
         var evmSyncedSum = d.nodes.reduce(function(a, x){ return a + Number(x.evmChainsSynced || 0); }, 0);
-        if (evmSyncedSum >= 13) setTxt("hero-sov", "14/14 SOVEREIGN · 100% LOCAL E8");
+        setTxt("hero-sov", evmSyncedSum + "/13 EVM ARCHIVES SYNCING");
       }
 
       if (prev) {
@@ -3261,7 +3252,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       setTxt("st-rps", Number(st.sustainedRps || st.rps || 0).toFixed(1) + " RPS · " + fmtRate(st.projected24hReqs) + "/24h");
       setTxt("st-onchain-pill", "ON-CHAIN " + Number(st.settledCalls || 0) + " TX · $" + Number(st.paidUsd || 0).toFixed(4) + " USDC");
       setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + "/h");
-      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays || 0) + "d");
+      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays == null ? "runway n/a" : pmf.cherryRunwayDays + "d"));
       if (Array.isArray(st.activeApps)) {
         setTxt("st-apps-cnt", String(st.activeApps.length));
         setTxt("st-apps", st.activeApps.slice(0, 3).join(", "));
@@ -3270,13 +3261,13 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       setTxt("st-be-rps", Number(st.breakEvenRps || pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS for €" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h");
 
       var fp = d.ftlProof || {};
-      setTxt("ftl-dexs", Number(fp.filterPrograms || 37) + " DEXS");
-      setTxt("ftl-ev-hr", Number(fp.eventsPerHr || 0) > 0 ? fmtRate(fp.eventsPerHr) + " ev/hr" : "live feed");
-      setTxt("ftl-mib-hr", Number(fp.mibPerHr || 0) > 0 ? Number(fp.mibPerHr).toFixed(1) + " MiB/hr" : (Number(fp.msgsPerHr || 0) > 0 ? fmtRate(fp.msgsPerHr) + " msgs/hr" : "live WSS"));
-      setTxt("ftl-rpc-hr", Number(fp.ftlRpcPerHr || 0) > 0 ? fmtRate(fp.ftlRpcPerHr) + " RPC/hr" : "DAS + WSS");
+      setTxt("ftl-dexs", (fp.filterPrograms || "n/a") + " DEXS");
+      setTxt("ftl-ev-hr", Number(fp.eventsPerHr || 0) > 0 ? fmtRate(fp.eventsPerHr) + " ev/hr" : "0 ev/hr");
+      setTxt("ftl-mib-hr", Number(fp.mibPerHr || 0) > 0 ? Number(fp.mibPerHr).toFixed(1) + " MiB/hr" : (Number(fp.msgsPerHr || 0) > 0 ? fmtRate(fp.msgsPerHr) + " msgs/hr" : "no stream data"));
+      setTxt("ftl-rpc-hr", Number(fp.ftlRpcPerHr || 0) > 0 ? fmtRate(fp.ftlRpcPerHr) + " RPC/hr" : "0 RPC/hr");
       var fvEl = document.getElementById("ftl-vs-pill");
       if (fvEl) {
-        fvEl.textContent = "$0 INCR vs $" + Number(fp.incumbentUsdPerMo || 746).toLocaleString() + "/mo INCUMBENT (live rate)";
+        fvEl.textContent = fp.incumbentUsdPerMo ? "EST. $" + Number(fp.incumbentUsdPerMo).toLocaleString() + "/mo AT LIST PRICES ELSEWHERE" : "ESTIMATE UNAVAILABLE";
         if (fp.incumbentFormula) fvEl.setAttribute("title", fp.incumbentFormula);
       }
 
@@ -3321,7 +3312,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           var cls = n.status === "LIVE" ? "" : (n.status === "DEGRADED" ? "bad" : "warn");
           var rw = n.runwayDays != null ? " · " + n.runwayDays + "d" : "";
           var flt = Number(n.fleetReqs || 0) > 0 ? '<span>Fleet <b class="hi">' + Number(n.fleetRps || 0).toFixed(1) + ' RPS</b></span>' : '';
-          var evmT = Number(n.evmChainsSynced || 0) > 0 ? '<span>EVM <b class="hi">' + Number(n.evmChainsSynced) + ' E8 · ' + Math.round(Number(n.evmLocalHitRatePct || 100)) + '%</b></span>' : '';
+          var evmT = Number(n.evmChainsSynced || 0) > 0 ? '<span>EVM <b class="hi">' + Number(n.evmChainsSynced) + ' E8 · ' + (n.evmLocalHitRatePct == null ? 'n/a' : Math.round(Number(n.evmLocalHitRatePct)) + '%') + '</b></span>' : '';
           var dsk = (n.diskFreeGib != null && Number(n.diskFreeGib) > 0) ? '<span>Disk <b class="' + (n.diskEmergency ? 'warn-t' : 'hi') + '">' + Math.round(Number(n.diskFreeGib)) + 'G free</b></span>' : '';
           return '<div class="node-card"><div class="node-top"><b>' + esc(n.name) + ' <span class="mut">' + esc(n.region) + '</span></b><span class="pill ' + cls + '">' + esc(n.status) + '</span></div><div class="node-metrics"><span>Tip <b class="hi">' + (n.slot > 0 ? '#' + Number(n.slot).toLocaleString() : 'syncing') + '</b></span><span>RTT <b>' + (n.rttMs > 0 ? n.rttMs + 'ms' : 'syncing') + '</b></span><span>Reqs <b>' + Number(n.httpRequests || 0).toLocaleString() + '</b></span><span>402s <b>' + Number(n.x402Challenges || 0).toLocaleString() + '</b></span>' + evmT + flt + dsk + '<span>Rev <b class="hi">$' + Number(n.settledUsd || 0).toFixed(4) + '</b></span><span>Burn <b class="warn-t">$' + Number(n.hourlyBurnUsd || 0).toFixed(3) + '/hr</b>' + rw + '</span></div></div>';
         }).join("");
@@ -3355,8 +3346,9 @@ function buildArenaNativeContext(env: Env): HolosolNativeArenaContext {
   return {
     pricing,
     chi1Slot: chi1Node?.slot ?? lastFleetSample?.payload.pmf.maxSlot ?? 0,
-    chi1Healthy: chi1Node ? chi1Node.status === "LIVE" : true,
-    ftlIncumbentSavedUsdPerMo: lastFleetSample?.payload.ftlProof.incumbentUsdPerMo ?? 746,
+    chi1Healthy: chi1Node?.status === "LIVE",
+    ftlIncumbentSavedUsdPerMo: lastFleetSample?.payload.ftlProof.incumbentUsdPerMo ?? null,
+    ftlDexVenues: lastFleetSample?.payload.ftlProof.filterPrograms ?? null,
   };
 }
 
@@ -4082,7 +4074,7 @@ async function routeRequest(
     }
     const configs = parseFleetNodes(env);
     const activeBurnEur = configs.filter((c) => c.mode === "active").reduce((a, c) => a + c.hourlyBurnEur, 0);
-    const runwayDays = activeBurnEur > 0 ? Number((rec.creditEur / (activeBurnEur * 24)).toFixed(1)) : null;
+    const runwayDays = activeBurnEur > 0 ? Number((creditEur / (activeBurnEur * 24)).toFixed(1)) : null;
     return Response.json(
       { ok: true, creditEur: rec.creditEur, source: rec.source, updatedAt: new Date(rec.updatedAtMs).toISOString(), runwayDays },
       { status: 200, headers: { "access-control-allow-origin": "*" } }
@@ -4889,7 +4881,7 @@ async function routeRequest(
       name: "Holosol x402 Genesis",
       symbol: "HX402",
       description:
-        "Holosol x402 v2 on-chain payment specification genesis mint for sovereign 14-chain SuperRPC.",
+        "Holosol x402 v2 on-chain payment specification genesis mint for the 14-chain SuperRPC.",
       image: "https://holosol.xyz/hx402-logo.png",
       external_url: "https://holosol.xyz",
       mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",

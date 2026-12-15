@@ -770,9 +770,10 @@ export interface FunnelDropoffRecord {
   stage: "challenged_402" | "attempted_payment" | "verify_failed" | "settle_failed";
   reason: string;
   count: number;
-  lastSeen: string;
-  sampleMethod: string;
-  sampleUa: string;
+  /** null when only a count is known, as for totals reported by a server. */
+  lastSeen: string | null;
+  sampleMethod: string | null;
+  sampleUa: string | null;
   facilitator?: string;
 }
 
@@ -1643,9 +1644,9 @@ export function buildFunnelSnapshot(
       stage: "challenged_402",
       reason: "no_retry_after_402",
       count: extRes.summary.no_retry_after_402,
-      lastSeen: extRes.sampleNoRetry?.ts ?? new Date().toISOString(),
-      sampleMethod: extRes.sampleNoRetry?.method ?? "rpc",
-      sampleUa: extRes.sampleNoRetry?.ua ?? "external",
+      lastSeen: extRes.sampleNoRetry?.ts ?? null,
+      sampleMethod: extRes.sampleNoRetry?.method ?? null,
+      sampleUa: extRes.sampleNoRetry?.ua ?? null,
     });
   }
   const upVerifyFailed = Number(upstreamExt?.verify_failed ?? upstreamExt?.verifyFailed ?? 0) || 0;
@@ -1656,9 +1657,9 @@ export function buildFunnelSnapshot(
       stage: "verify_failed",
       reason: "lt1_verify_failed",
       count: (cur?.count ?? 0) + upVerifyFailed,
-      lastSeen: new Date().toISOString(),
-      sampleMethod: "rpc",
-      sampleUa: "holosol-lt-1",
+      lastSeen: null,
+      sampleMethod: null,
+      sampleUa: null,
     });
   }
 
@@ -3635,7 +3636,7 @@ details summary{cursor:pointer;color:var(--m);font-size:11.5px;font-weight:700}
 function cp(t,b){if(navigator.clipboard)navigator.clipboard.writeText(t);b.textContent='COPIED';setTimeout(function(){b.textContent='COPY'},1200);}
 function beacon(kind,txSig){var src=(typeof navigator!=='undefined'&&navigator.webdriver)?'house':'outside';fetch('/pulse/api/ingest',{method:'POST',keepalive:true,headers:{'content-type':'application/json'},body:JSON.stringify({origin:'https://holosol.xyz',kind:kind,txSig:txSig||'',source:src})}).catch(function(){});}
 document.getElementById('share-btn').onclick=function(){
-  var txt='Just unlocked 14-chain sovereign SuperRPC on https://holosol.xyz ($${pricing.effectiveCostPer1k.toFixed(2)}/1k, 0 signup, live pulse: https://holosol.xyz/pulse)';
+  var txt='Just unlocked 14-chain SuperRPC on https://holosol.xyz ($${pricing.effectiveCostPer1k.toFixed(2)}/1k, 0 signup, live pulse: https://holosol.xyz/pulse)';
   if(navigator.clipboard)navigator.clipboard.writeText(txt);
   this.textContent='COPIED FLEX!';var el=this;setTimeout(function(){el.textContent='SHARE FLEX'},1500);
   beacon('ui_cta','');
@@ -4487,7 +4488,6 @@ export function buildAgentGuide(
         endpoint: "https://grpc.holosol.xyz:443",
         bareIpPort: 10000,
         service: "geyser.Geyser",
-        backend: "Helius LaserStream Yellowstone gRPC via x402",
         status: "LIVE",
       },
       solanaWebSockets: {
@@ -4701,7 +4701,6 @@ export function getRuntimeWaresFor402(
         netAprPct: null,
         measuredAt: nowIso,
         activeGameState: {
-          chi1Healthy: true,
           genesisFree: true,
           snapshotPriceUsd: 0.25,
         },
@@ -4715,8 +4714,6 @@ export function getRuntimeWaresFor402(
     ],
     liveProof: {
       chains: 14,
-      ftlDexVenues: 37,
-      chi1SnapshotReady: true,
       liveUsdPer1k: eff1k,
       treasuryAta: TREASURY_USDC_ATA,
     },

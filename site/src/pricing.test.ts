@@ -833,7 +833,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain("Active holosol-lt-1");
     expect(html).toContain("Scale 2x Leaf");
     expect(html).toContain("LIVE PROOF: FTL");
-    expect(html).toContain("INCUMBENT (live rate)");
+    expect(html).toContain("AT LIST PRICES ELSEWHERE");
     expect(html).toContain("https://ftl.holosol.xyz");
     expect(html).toContain('data-lens="live"');
     expect(html).toContain('data-lens="dev"');
@@ -847,7 +847,7 @@ describe("multi-facilitator auto-rotation, 12 mainnet rails & Bazaar discovery",
     expect(html).toContain("holosol-chi-1");
     expect(html).not.toContain("holosol-eu-1");
     // #747 UI/UX supe-up invariants: instant dopamine hero, 0ms Arena spotlight, Bridge/T22 actions, zero em/en dashes, zero dead loaders
-    expect(html).toContain("14/14 SOVEREIGN");
+    expect(html).toContain("/13 EVM ARCHIVES SYNCING");
     expect(html).toContain("22 sBPFv3 + 20 EVM LIVE");
     expect(html).toContain("BRIDGE QUOTE (SOL &lt;-&gt; BASE)");
     expect(html).toContain("T22 x402 VERIFY (HX402)");
