@@ -26,7 +26,7 @@ use tracing::debug;
 pub const WARES_URL: &str = "https://holosol.xyz/api/x402/wares.json";
 pub const ARENA_URL: &str = "https://holosol.xyz/api/x402/arena";
 pub const DEFAULT_TOP_EV_HEADER: &str =
-    "holosol:superrpc=14-chains;holosol:snapshots=live;ftl:dex-venues=37";
+    "holosol:superrpc=14-chains;ftl:dex-venues=37";
 const PARLAY_WINDOW_SEC: u64 = 30;
 
 #[derive(Debug, Clone)]

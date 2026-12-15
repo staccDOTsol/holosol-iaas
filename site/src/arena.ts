@@ -1563,7 +1563,7 @@ export function buildDynamicWaresPayload(
   const topEvHeader = sanitizeHeaderValue(
     headerParts.length > 0
       ? headerParts.join(";")
-      : `holosol:rpc=$${ctx.pricing.effectiveCostPer1k.toFixed(2)}/1k;holosol:snapshots=live`
+      : `holosol:rpc=$${ctx.pricing.effectiveCostPer1k.toFixed(2)}/1k`
   );
 
   const payload: DynamicWaresPayload = {
@@ -1705,7 +1705,7 @@ export function buildFallbackWaresPayload(
       evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
       evmWave2Contracts: ONCHAIN_EVM_WAVE2_REGISTRY.totalNewWave2Contracts,
     },
-    topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k;holosol:snapshots=live`),
+    topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k`),
   };
 }
 
