@@ -4353,7 +4353,7 @@ export interface BatchFeeQuote {
   effectiveUsdPerCredit?: number;
   uncappedWorkUnits?: number;
   gmaKeyCount: number;
-  items: CallFeeQuote[];
+  items?: CallFeeQuote[];
 }
 
 export function quoteRpcPayload(
