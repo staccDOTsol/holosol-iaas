@@ -295,7 +295,7 @@ pub fn build_agent_guide(state: &AppState) -> Value {
             "supportedChains": evm_chains,
             "endpoints": evm_endpoints,
             "auth": "Uses the exact same x402 v2 auth headers (PAYMENT-REQUIRED / PAYMENT-SIGNATURE / PAYMENT-RESPONSE, SIGN-IN-WITH-X, or Bearer/api-key session token) and shared credit balance across Solana and all EVM chains.",
-            "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+            "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor((req_bytes + resp_bytes) / 131072) + floor(exec_us / 25000), 1, 500)",
             "admissionFloors": {
                 "readAndArchive": 1,
                 "eth_getLogs": 3,
@@ -365,7 +365,7 @@ pub fn build_agent_guide(state: &AppState) -> Value {
             "midStreamReup": "When server sends notification `{\"jsonrpc\":\"2.0\",\"method\":\"x402PaymentRequired\",\"params\":{\"graceSeconds\":30,...}}`, reply in-band with `{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"x402PaymentSubmit\",\"params\":{\"paymentPayload\":<PaymentPayload>}}` to top up with ZERO dropped subscriptions. Unpaid grace expiry closes with code 4402."
         },
         "dynamicCostMetering": {
-            "formula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+            "formula": "cache_hit ? 1 : clamp(admission_floor + floor((req_bytes + resp_bytes) / 131072) + floor(exec_us / 25000), 1, 500)",
             "responseHeaders": ["X-Holosol-Plane", "X-Holosol-Exec-Us", "X-Holosol-Resp-Bytes", "X-Holosol-Actual-Credits", "PAYMENT-RESPONSE"],
             "planes": {
                 "plane1-leaf": "Point reads, simulateTransaction, WebSockets (non-voting 64GB compact-file Holosol Agave)",

@@ -124,6 +124,7 @@ pub async fn handle_rpc_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let request_bytes = body.len();
     state
         .metrics
         .total_http_requests
@@ -385,7 +386,7 @@ pub async fn handle_rpc_post(
         dynamic_execution_credits(
             admission_floor,
             elapsed_us.saturating_sub(routed.non_billable_us),
-            resp_bytes,
+            request_bytes + resp_bytes,
             routed.cache_hit,
         );
 
@@ -531,7 +532,7 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
         "menu": pricing_menu_json(state.cfg.micro_usdc_per_credit, state.cfg.lamports_per_credit),
         "evmEndpoints": evm_endpoints,
         "evmMenu": holo_common::evm::evm_pricing_menu_json(state.cfg.micro_usdc_per_credit, state.cfg.lamports_per_credit),
-        "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+        "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor((req_bytes + resp_bytes) / 131072) + floor(exec_us / 25000), 1, 500)",
         "dedicatedNodeMicroUsdc": state.cfg.dedicated_node_micro_usdc,
         "feePayer": state.fee_payer_pubkey,
         "escrowProgram": state.cfg.escrow_program,

@@ -895,6 +895,7 @@ dependencies = [
  "hmac",
  "holo-common",
  "http",
+ "http-body",
  "moka",
  "prost",
  "protoc-bin-vendored",

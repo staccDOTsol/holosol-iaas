@@ -55,6 +55,7 @@ pub async fn handle_evm_rpc_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let request_bytes = body.len();
     let chain = normalize_evm_chain_slug(&chain_raw);
     if !state.supports_evm_chain(&chain) {
         let supported = state.supported_evm_chains();
@@ -300,7 +301,7 @@ pub async fn handle_evm_rpc_post(
     let resp_bytes = routed.body.len();
 
     let actual_cost =
-        dynamic_execution_credits(admission_floor, elapsed_us, resp_bytes, routed.cache_hit);
+        dynamic_execution_credits(admission_floor, elapsed_us, request_bytes + resp_bytes, routed.cache_hit);
 
     // Step 5: Reconcile actual execution cost vs pre-reserved admission floor
     let mut credits_remaining = 0u64;

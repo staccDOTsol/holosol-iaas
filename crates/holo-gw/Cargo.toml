@@ -19,6 +19,7 @@ hex.workspace = true
 hmac.workspace = true
 holo-common = { path = "../holo-common" }
 http.workspace = true
+http-body.workspace = true
 moka.workspace = true
 rand.workspace = true
 reqwest.workspace = true

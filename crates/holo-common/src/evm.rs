@@ -256,7 +256,7 @@ pub fn evm_pricing_menu_json(micro_usdc_per_credit: u64, lamports_per_credit: u6
         "x402Version": 2,
         "microUsdcPerCredit": micro_usdc_per_credit,
         "lamportsPerCredit": lamports_per_credit,
-        "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+        "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor((req_bytes + resp_bytes) / 131072) + floor(exec_us / 25000), 1, 500)",
         "admissionFloors": {
             "eth_blockNumber": 1,
             "eth_gasPrice": 1,

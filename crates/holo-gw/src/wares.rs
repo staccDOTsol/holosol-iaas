@@ -26,7 +26,7 @@ use tracing::debug;
 pub const WARES_URL: &str = "https://holosol.xyz/api/x402/wares.json";
 pub const ARENA_URL: &str = "https://holosol.xyz/api/x402/arena";
 pub const DEFAULT_TOP_EV_HEADER: &str =
-    "holosol:superrpc=14-chains;holosol:snapshots=live;ftl:dex-venues=37";
+    "holosol:superrpc=14-chains";
 const PARLAY_WINDOW_SEC: u64 = 30;
 
 #[derive(Debug, Clone)]
@@ -111,8 +111,6 @@ pub fn default_wares_body() -> Value {
         ],
         "liveProof": {
             "chains": 14,
-            "ftlDexVenues": 37,
-            "chi1SnapshotReady": true,
             "chi1Genesis": "https://chi1.holosol.xyz/genesis.tar.bz2",
             "chi1Snapshot": "https://chi1.holosol.xyz/snapshot.tar.bz2",
             "treasuryAta": "BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ"
@@ -123,7 +121,6 @@ pub fn default_wares_body() -> Value {
                 "product": "holosol",
                 "chain": "solana",
                 "playableNow": true,
-                "expectedValueBps": 45,
                 "activeGameState": {
                     "network": "solana-mainnet-beta",
                     "genesisUrl": "https://chi1.holosol.xyz/genesis.tar.bz2",
@@ -140,25 +137,6 @@ pub fn default_wares_body() -> Value {
                 },
                 "x402Endpoint": "https://chi1.holosol.xyz/snapshot.tar.bz2",
                 "verifyCurl": "curl -s https://chi1.holosol.xyz/snapshots/latest.json"
-            },
-            {
-                "gameId": "ftl:fee-sniper",
-                "product": "ftl",
-                "chain": "solana",
-                "playableNow": true,
-                "expectedValueBps": 60,
-                "activeGameState": {
-                    "dexVenues": 37,
-                    "lpZapProgram": "ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ",
-                    "lpZapFeeBps": 1,
-                    "gamesEndpoint": "https://ftl.holosol.xyz/api/x402/games"
-                },
-                "equilibrium": {
-                    "strategy": "ATOMIC_1TX_LP_ZAP_HIGH_FEE_VELOCITY_POOLS",
-                    "verifyCurl": "curl -s https://ftl.holosol.xyz/api/x402/games"
-                },
-                "x402Endpoint": "https://ftl.holosol.xyz/api/x402/game/fee-sniper",
-                "verifyCurl": "curl -s https://ftl.holosol.xyz/api/x402/games"
             }
         ],
         "topEvHeader": DEFAULT_TOP_EV_HEADER,

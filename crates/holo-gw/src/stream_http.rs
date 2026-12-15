@@ -25,6 +25,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use holo_common::{
+    pricing::StreamUsage,
     rpc::{ZERO_SDK_CLAIM_URL, format_zero_sdk_unlock_message},
     x402::{
         HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -173,6 +174,7 @@ pub async fn handle_x402_stream(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let request_bytes = body.len();
     let req: HttpStreamRequest = if body.is_empty() {
         HttpStreamRequest::default()
     } else {
@@ -276,8 +278,8 @@ pub async fn handle_x402_stream(
         let _guard = state_task.stream_hub.track_sse_stream();
         let mut live_rx = snapshot.live_rx;
         let mut last_emitted_seq = snapshot.watermark_seq;
-        let mut frame_counter: u64 = 0;
-        let mut byte_accumulator: usize = 0;
+        let mut usage = StreamUsage::default();
+        let mut request_bytes = request_bytes;
 
         let format_chunk = |event_type: &str, payload: &Value| -> Bytes {
             let line = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
@@ -290,16 +292,7 @@ pub async fn handle_x402_stream(
 
         let mut send_metered = |event_type: &str, payload: &Value| -> Result<Bytes, Value> {
             let chunk = format_chunk(event_type, payload);
-            frame_counter += 1;
-            byte_accumulator += chunk.len();
-            let mut due = 0u64;
-            if frame_counter.is_multiple_of(100) {
-                due += 1;
-            }
-            if byte_accumulator >= 65_536 {
-                due += (byte_accumulator / 65_536) as u64;
-                byte_accumulator %= 65_536;
-            }
+            let due = usage.add((std::mem::take(&mut request_bytes) + chunk.len()) as u64, 1);
             if due > 0
                 && let Err(rem) = state_task.try_debit(&api_key, due)
             {
@@ -309,6 +302,7 @@ pub async fn handle_x402_stream(
                     "message": format!("Payment Required: credits exhausted ({rem} < {due})")
                 }));
             }
+            usage.mark_paid(due);
             Ok(chunk)
         };
 

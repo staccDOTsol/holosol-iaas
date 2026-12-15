@@ -4,9 +4,11 @@ mod config;
 mod evm_rpc;
 mod facilitator;
 mod grpc_auth;
+mod grpc_meter;
 mod grpc_server;
 mod history;
 mod http_rpc;
+mod owned;
 mod router;
 mod session_charge;
 mod snapshots;
@@ -39,7 +41,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = GwConfig::parse();
+    let mut cfg = GwConfig::parse();
+    for removed in owned::enforce(&mut cfg)? {
+        info!(%removed, "own machines only: upstream switched off");
+    }
     let bind = cfg.bind.clone();
     let grpc_bind = cfg.grpc_bind.clone();
     let state = AppState::new(cfg);

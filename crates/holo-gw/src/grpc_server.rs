@@ -5,7 +5,7 @@
 //! every call (`x-token` / `x-api-key` / `authorization: Bearer` / `payment-signature`):
 //! - Unary RPCs (`Ping`, `GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`, `IsBlockhashValid`,
 //!   `GetVersion`, `SubscribeReplayInfo`): `1 cr`
-//! - `Subscribe` stream: `10 cr` open + `1 cr / 64 KiB` encoded egress + `1 cr / 100` updates
+//! - `Subscribe` stream: `10 cr` open + `1 cr` per started 64 KiB (both directions) + `1 cr / 100` updates
 //! - Returns `UNAUTHENTICATED` or `RESOURCE_EXHAUSTED` with x402 `payment-required` metadata when unpaid.
 
 pub mod geyser {
@@ -40,6 +40,7 @@ use geyser::{
     subscribe_update::UpdateOneof,
 };
 use holo_common::{
+    pricing::StreamUsage,
     solana_tx::DecodedSolanaTx,
     x402::{PaymentPayload, decode_header_json, encode_header_json},
 };
@@ -56,6 +57,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
     Code, Request, Response, Status, Streaming,
     metadata::{MetadataMap, MetadataValue},
+    service::Routes,
     transport::Server,
 };
 use tracing::{info, warn};
@@ -80,9 +82,14 @@ impl HolosolGeyserService {
 }
 
 pub async fn serve_grpc(state: Arc<AppState>, bind_addr: SocketAddr) -> anyhow::Result<()> {
-    let svc = HolosolGeyserService::new(state.clone()).into_server();
+    let upstream = state.cfg.grpc_upstream.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    let routes = match upstream {
+        Some(url) => Routes::from(crate::grpc_meter::router(state.clone(), url)?),
+        None => Routes::new(HolosolGeyserService::new(state.clone()).into_server()),
+    };
     info!(
         grpc_bind = %bind_addr,
+        own_yellowstone_node = upstream.is_some(),
         public_grpc = %state.cfg.grpc_public_url,
         "holo-gw Yellowstone Dragon's Mouth gRPC server listening"
     );
@@ -90,7 +97,7 @@ pub async fn serve_grpc(state: Arc<AppState>, bind_addr: SocketAddr) -> anyhow::
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .tcp_nodelay(true)
-        .add_service(svc)
+        .add_routes(routes)
         .serve(bind_addr)
         .await?;
     Ok(())
@@ -104,7 +111,7 @@ fn now_proto_timestamp() -> Option<ProtoTimestamp> {
     })
 }
 
-fn grpc_payment_status(
+pub(crate) fn grpc_payment_status(
     state: &AppState,
     code: Code,
     msg: String,
@@ -132,7 +139,7 @@ fn grpc_payment_status(
     status
 }
 
-async fn authenticate_grpc_metadata(
+pub(crate) async fn authenticate_grpc_metadata(
     state: &Arc<AppState>,
     md: &MetadataMap,
     cost_credits: u64,
@@ -609,29 +616,15 @@ impl Geyser for HolosolGeyserService {
 
         tokio::spawn(async move {
             let _guard = state.stream_hub.track_grpc_stream();
-            let mut update_counter: u64 = 0;
-            let mut byte_accumulator: usize = 0;
+            let mut usage = StreamUsage::default();
 
-            let charge_update = |st: &AppState,
-                                 key: &str,
-                                 encoded_len: usize,
-                                 updates: &mut u64,
-                                 bytes_acc: &mut usize|
-             -> Result<(), Status> {
-                *updates += 1;
-                *bytes_acc += encoded_len;
-                let mut due = 0u64;
-                if (*updates).is_multiple_of(100) {
-                    due += 1;
-                }
-                if *bytes_acc >= 65_536 {
-                    due += (*bytes_acc / 65_536) as u64;
-                    *bytes_acc %= 65_536;
-                }
+            // Pays for `bytes` in either direction and `messages` delivered.
+            let charge = |usage: &mut StreamUsage, bytes: usize, messages: u64| -> Result<(), Status> {
+                let due = usage.add(bytes as u64, messages);
                 if due > 0 {
-                    st.try_debit(key, due).map_err(|rem| {
+                    state.try_debit(&api_key, due).map_err(|rem| {
                         grpc_payment_status(
-                            st,
+                            &state,
                             Code::ResourceExhausted,
                             format!(
                                 "x402 credits exhausted mid-stream ({rem} < {due}); top up via POST /x402/session"
@@ -639,6 +632,7 @@ impl Geyser for HolosolGeyserService {
                             due,
                         )
                     })?;
+                    usage.mark_paid(due);
                 }
                 Ok(())
             };
@@ -647,6 +641,10 @@ impl Geyser for HolosolGeyserService {
             let initial_req = loop {
                 match in_stream.message().await {
                     Ok(Some(req)) => {
+                        if let Err(st) = charge(&mut usage, req.encoded_len(), 0) {
+                            let _ = out_tx.send(Err(st)).await;
+                            return;
+                        }
                         let is_only_ping = req.ping.is_some()
                             && req.accounts.is_empty()
                             && req.slots.is_empty()
@@ -690,6 +688,15 @@ impl Geyser for HolosolGeyserService {
                 }
             }
 
+            if !initial_req.blocks.is_empty() {
+                // The built-in stream has no full blocks. Say so and return the opening price.
+                state.reconcile_execution_cost(&api_key, GRPC_SUBSCRIBE_OPEN_CREDITS, 0);
+                let _ = out_tx
+                    .send(Err(Status::unimplemented("block subscriptions are not available on this node")))
+                    .await;
+                return;
+            }
+
             let mut filter = compile_proto_filter(&initial_req);
             let from_slot = initial_req.from_slot;
 
@@ -727,13 +734,7 @@ impl Geyser for HolosolGeyserService {
                             }
                             if let Some(upd) = event_to_proto_update(&ev, matched, &filter, true) {
                                 let enc_len = upd.encoded_len();
-                                if let Err(st) = charge_update(
-                                    &state,
-                                    &api_key,
-                                    enc_len,
-                                    &mut update_counter,
-                                    &mut byte_accumulator,
-                                ) {
+                                if let Err(st) = charge(&mut usage, enc_len, 1) {
                                     let _ = out_tx.send(Err(st)).await;
                                     return;
                                 }
@@ -759,13 +760,7 @@ impl Geyser for HolosolGeyserService {
                     }
                     if let Some(upd) = event_to_proto_update(&ev, matched, &filter, true) {
                         let enc_len = upd.encoded_len();
-                        if let Err(st) = charge_update(
-                            &state,
-                            &api_key,
-                            enc_len,
-                            &mut update_counter,
-                            &mut byte_accumulator,
-                        ) {
+                        if let Err(st) = charge(&mut usage, enc_len, 1) {
                             let _ = out_tx.send(Err(st)).await;
                             return;
                         }
@@ -791,6 +786,10 @@ impl Geyser for HolosolGeyserService {
                     req_msg = in_stream.message(), if client_stream_open => {
                         match req_msg {
                             Ok(Some(req)) => {
+                                if let Err(st) = charge(&mut usage, req.encoded_len(), 0) {
+                                    let _ = out_tx.send(Err(st)).await;
+                                    break;
+                                }
                                 if let Some(ref ping) = req.ping {
                                     let pong = SubscribeUpdate {
                                         filters: Vec::new(),
@@ -833,13 +832,7 @@ impl Geyser for HolosolGeyserService {
                                 }
                                 if let Some(upd) = event_to_proto_update(&ev, matched, &filter, false) {
                                     let enc_len = upd.encoded_len();
-                                    if let Err(st) = charge_update(
-                                        &state,
-                                        &api_key,
-                                        enc_len,
-                                        &mut update_counter,
-                                        &mut byte_accumulator,
-                                    ) {
+                                    if let Err(st) = charge(&mut usage, enc_len, 1) {
                                         let _ = out_tx.send(Err(st)).await;
                                         break;
                                     }
@@ -862,13 +855,7 @@ impl Geyser for HolosolGeyserService {
                                     }
                                     if let Some(upd) = event_to_proto_update(&ev, matched, &filter, false) {
                                         let enc_len = upd.encoded_len();
-                                        if let Err(st) = charge_update(
-                                            &state,
-                                            &api_key,
-                                            enc_len,
-                                            &mut update_counter,
-                                            &mut byte_accumulator,
-                                        ) {
+                                        if let Err(st) = charge(&mut usage, enc_len, 1) {
                                             let _ = out_tx.send(Err(st)).await;
                                             return;
                                         }
@@ -1009,14 +996,21 @@ impl Geyser for HolosolGeyserService {
         &self,
         request: Request<GetVersionRequest>,
     ) -> Result<Response<GetVersionResponse>, Status> {
-        let (_api_key, _rem) =
+        let (api_key, _rem) =
             authenticate_grpc_metadata(&self.state, request.metadata(), GRPC_UNARY_CREDITS).await?;
+        let node = leaf_jsonrpc_call(
+            &self.state,
+            &api_key,
+            json!({"jsonrpc":"2.0","id":1,"method":"getVersion"}),
+        )
+        .await
+        .unwrap_or(Value::Null);
         let version = json!({
             "version": {
                 "package": "holosol-yellowstone-grpc",
                 "version": env!("CARGO_PKG_VERSION"),
                 "proto": "geyser.Geyser",
-                "solana": "5.0.0-alpha.1",
+                "solana": node["solana-core"],
                 "nodeId": self.state.cfg.node_id,
                 "region": self.state.cfg.node_region_label(),
             }
@@ -1392,9 +1386,9 @@ mod tests {
             other => panic!("expected Transaction update, got {other:?}"),
         }
 
-        // Verify CRDT credit debits: 3 unary (3 cr) + 1 subscribe open (10 cr) = 13 cr spent
+        // Verify CRDT credit debits: 3 unary (3 cr) + 1 subscribe open (10 cr) + 1 started 64 KiB (1 cr) = 14 cr spent
         let remaining = state.tenants.get(&api_key).unwrap().credits;
-        assert_eq!(remaining, 1_000 - 13);
+        assert_eq!(remaining, 1_000 - 14);
 
         drop(req_tx);
         drop(stream);

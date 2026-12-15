@@ -4,7 +4,7 @@
 //! 1. Handshake auth via `?api-key=`, `Authorization: Bearer`, `?ticket=` (from `POST /x402/ws-ticket`),
 //!    `PAYMENT-SIGNATURE` header (Node/Rust/Agents), OR `Sec-WebSocket-Protocol: solana-x402-v2, x402.<b64url>` (browsers!).
 //! 2. Returns `HTTP 402 Payment Required` + `PAYMENT-REQUIRED` header BEFORE `101 Switching Protocols` if unpaid.
-//! 3. Continuously meters subscription opens (5 cr) + egress bytes (1 cr per 64 KiB) + notification frames (1 cr per 100).
+//! 3. Continuously meters subscription opens (5 cr) + bytes in both directions (1 cr per started 64 KiB) + notification frames (1 cr per 100).
 //! 4. Seamless mid-stream re-up with ZERO dropped subscriptions:
 //!    - Emits `{"jsonrpc":"2.0","method":"x402PaymentRequired","params":{...}}` when credits dip below threshold.
 //!    - Handles client `{"jsonrpc":"2.0","id":...,"method":"x402PaymentSubmit","params":{"paymentPayload":{...}}}` in-band!
@@ -29,6 +29,7 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use holo_common::{
+    pricing::StreamUsage,
     rpc::{ZERO_SDK_CLAIM_URL, format_zero_sdk_unlock_message},
     x402::{
         HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -193,6 +194,26 @@ fn ws_402(state: &AppState, err: Option<String>) -> Response {
     resp
 }
 
+/// Pays for WebSocket usage. `None` when nothing is due, `Some(Err(balance))` when the balance is short:
+/// the debt is kept and the session's grace period decides when to close.
+fn pay_ws_usage(
+    state: &AppState,
+    api_key: &str,
+    usage: &mut StreamUsage,
+    bytes: usize,
+    messages: u64,
+) -> Option<Result<u64, u64>> {
+    let due = usage.add(bytes as u64, messages);
+    if due == 0 {
+        return None;
+    }
+    let paid = state.try_debit(api_key, due);
+    if paid.is_ok() {
+        usage.mark_paid(due);
+    }
+    Some(paid)
+}
+
 async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key: String) {
     let _ws_guard = state.stream_hub.track_ws_connection();
     let upstream_url = state.pick_leaf_ws(Some(&api_key));
@@ -213,8 +234,7 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
     };
 
     let (mut up_sink, mut up_stream) = upstream.split();
-    let mut frame_counter: u64 = 0;
-    let mut byte_accumulator: usize = 0;
+    let mut usage = StreamUsage::default();
     let mut grace_started: Option<Instant> = None;
     let grace_limit = Duration::from_secs(30);
     let low_balance_warn_threshold: u64 = 25;
@@ -231,6 +251,7 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
                 };
                 match msg {
                     Message::Text(txt) => {
+                        pay_ws_usage(&state, &api_key, &mut usage, txt.len(), 0);
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                             let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
@@ -332,6 +353,7 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
                         }
                     }
                     Message::Binary(b) => {
+                        pay_ws_usage(&state, &api_key, &mut usage, b.len(), 0);
                         if up_sink.send(TungMsg::Binary(b)).await.is_err() {
                             break;
                         }
@@ -353,18 +375,8 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
                 };
                 match up_msg {
                     TungMsg::Text(txt) => {
-                        frame_counter += 1;
-                        byte_accumulator += txt.len();
-                        let mut due_credits = 0u64;
-                        if frame_counter % 100 == 0 {
-                            due_credits += 1;
-                        }
-                        if byte_accumulator >= 65_536 {
-                            due_credits += (byte_accumulator / 65_536) as u64;
-                            byte_accumulator %= 65_536;
-                        }
-                        if due_credits > 0 {
-                            match state.try_debit(&api_key, due_credits) {
+                        if let Some(paid) = pay_ws_usage(&state, &api_key, &mut usage, txt.len(), 1) {
+                            match paid {
                                 Ok(rem) => {
                                     grace_started = None;
                                     if rem <= low_balance_warn_threshold && !warned_low {
@@ -402,6 +414,7 @@ async fn run_ws_session(mut client_ws: WebSocket, state: Arc<AppState>, api_key:
                         }
                     }
                     TungMsg::Binary(b) => {
+                        pay_ws_usage(&state, &api_key, &mut usage, b.len(), 1);
                         if client_ws.send(Message::Binary(b)).await.is_err() {
                             break;
                         }

@@ -20,6 +20,19 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_GRPC_PUBLIC_URL", default_value = "https://grpc.holosol.xyz")]
     pub grpc_public_url: String,
 
+    /// Yellowstone gRPC plugin on our own validator. When set, every `geyser.Geyser` call is metered and
+    /// passed to it; when unset, the smaller built-in stream answers. Must be in HOLO_OWNED_UPSTREAMS.
+    #[arg(long, env = "HOLO_GRPC_UPSTREAM")]
+    pub grpc_upstream: Option<String>,
+
+    /// Servers we run ourselves, as `host:port` or URLs. Loopback ports must be listed too.
+    #[arg(long, env = "HOLO_OWNED_UPSTREAMS", value_delimiter = ',')]
+    pub owned_upstreams: Vec<String>,
+
+    /// Lanes that may only use HOLO_OWNED_UPSTREAMS: `solana`, `evm`
+    #[arg(long, env = "HOLO_OWNED_ONLY", value_delimiter = ',')]
+    pub owned_only: Vec<String>,
+
     /// Optional explicit region label (e.g. "eu-frankfurt", "eu-stockholm"); inferred from node_id if unset
     #[arg(long, env = "HOLO_NODE_REGION")]
     pub node_region: Option<String>,

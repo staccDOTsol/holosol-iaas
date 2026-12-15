@@ -47,6 +47,36 @@ pub fn compute_stream_byte_credits(ingress_bytes: u64, egress_bytes: u64) -> u64
     total.div_ceil(STREAM_BYTES_PER_CREDIT)
 }
 
+pub const STREAM_MESSAGES_PER_CREDIT: u64 = 100;
+
+/// Running usage of one stream. Every transport charges through this, so the price is the same on all.
+#[derive(Debug, Default)]
+pub struct StreamUsage {
+    bytes: u64,
+    messages: u64,
+    paid: u64,
+}
+
+impl StreamUsage {
+    /// Usage whose opening price already covers the first 64 KiB, as for a single call.
+    pub fn with_first_block_paid() -> Self {
+        Self { paid: 1, ..Self::default() }
+    }
+
+    /// Adds bytes (either direction) and received messages, and returns the credits now due.
+    /// Unpaid credits stay due until [`Self::mark_paid`].
+    pub fn add(&mut self, bytes: u64, messages: u64) -> u64 {
+        self.bytes += bytes;
+        self.messages += messages;
+        (compute_stream_byte_credits(self.bytes, 0) + self.messages / STREAM_MESSAGES_PER_CREDIT)
+            .saturating_sub(self.paid)
+    }
+
+    pub fn mark_paid(&mut self, credits: u64) {
+        self.paid += credits;
+    }
+}
+
 /// Live USD per GB (16,000 credits/GB at 16 cr/MB): `$0.80/GB` at cold-start `$0.00005/cr`,
 /// scaling smoothly down to `$0.08/GB` at floor `$0.000005/cr`.
 pub fn compute_stream_usd_per_gb(live_usd_per_credit: f64) -> f64 {
@@ -737,6 +767,19 @@ mod tests {
         let e5k = compute_fee_per_call_with_units("eth_getLogs", false, Some(5_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
         let e25k = compute_fee_per_call_with_units("eth_getLogs", false, Some(25_000), DEFAULT_CEILING_USD_PER_CREDIT, &m, &c, &cfg);
         assert_eq!((e5k.effective_credits, e25k.effective_credits), (3, 15));
+    }
+
+    #[test]
+    fn stream_usage_charges_started_blocks_once_and_keeps_debts() {
+        let mut u = StreamUsage::default();
+        assert_eq!(u.add(1, 0), 1, "a started block is due at once");
+        assert_eq!(u.add(0, 0), 1, "and stays due until paid");
+        u.mark_paid(1);
+        assert_eq!(u.add(65_535, 99), 0);
+        assert_eq!(u.add(1, 1), 2, "next block and the hundredth message");
+        let mut call = StreamUsage::with_first_block_paid();
+        assert_eq!(call.add(65_536, 1), 0);
+        assert_eq!(call.add(1, 0), 1);
     }
 
     #[test]
