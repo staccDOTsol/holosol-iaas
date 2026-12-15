@@ -12,7 +12,7 @@ export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
 export const GAME_SCHEMA_VERSION = "holosol.game.v1";
 export const ARENA_CACHE_TTL_MS = 300_000;
 export const WARES_CACHE_TTL_MS = 300_000;
-export const SIBLING_FETCH_TIMEOUT_MS = 2_500;
+export const SIBLING_FETCH_TIMEOUT_MS = 6_000; // torosol.fun answers in ~5.7s cold; 2.5s marked live origins unreachable
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
 export const WRAP_LAUNCHPAD_URL = "https://torosol.fun/wrap";
@@ -54,7 +54,8 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     name: "Holosol Pulse Live 4-Vector SSE Hub",
     origin: "https://holosol.xyz/pulse",
     fetchOrigin: "https://holosol-pulse.jarettrsdunn.workers.dev",
-    probePath: "/api/snapshot",
+    // The pulse worker serves under /pulse (same path the /pulse proxy in index.ts forwards); bare /api/snapshot 404s.
+    probePath: "/pulse/api/snapshot",
     gamesUrl: "https://holosol.xyz/pulse/api/snapshot",
     mcpUrl: "https://holosol.xyz/pulse/mcp",
     chains: ["solana", "base"],
@@ -1569,7 +1570,7 @@ export function buildDynamicWaresPayload(
     updatedAt: snapshot.updatedAt,
     arena: "https://holosol.xyz/api/x402/arena",
     claim: "https://holosol.xyz/x402/claim",
-    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
     fetch: "https://holosol.xyz/fetch.mjs",
     mcp: liveMcp.length > 0 ? liveMcp : ["https://holosol.xyz/mcp"],
     topLiveGames: topLiveGames.slice(0, 4),
@@ -1671,7 +1672,7 @@ export function buildFallbackWaresPayload(
     updatedAt: nowIso,
     arena: "https://holosol.xyz/api/x402/arena",
     claim: "https://holosol.xyz/x402/claim",
-    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
     fetch: "https://holosol.xyz/fetch.mjs",
     mcp: ["https://holosol.xyz/mcp", "https://ftl.holosol.xyz/mcp"],
     topLiveGames: nativeGames.slice(0, 2).map((g) => ({
