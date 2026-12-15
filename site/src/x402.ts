@@ -8425,6 +8425,17 @@ export async function handleSnapshotEdgeRequest(
     settleTx = sRes.transaction ?? "settled";
     settleNet = sRes.network ?? matched.network;
     settlePayer = sRes.payer ?? vRes.payer;
+    // Without this, anyone who sees the transaction could claim it for credits.
+    if (sRes.transaction) {
+      await lockClaimedTxInKv(
+        env,
+        runtime,
+        caip2ToCanonicalChain(settleNet),
+        sRes.transaction,
+        { settledAtMs: Date.now(), source: "snapshot" },
+        false
+      );
+    }
     recordPaidCredits(runtime, snapCredits, feeUsd, nowMs);
   }
 

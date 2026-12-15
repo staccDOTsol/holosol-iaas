@@ -97,15 +97,27 @@ function rewriteUrlWithSession(rawUrl, token) {
   return rawUrl;
 }
 
+// A session key spends credits, so it only goes to Holosol or the origin you set.
+function isHolosolUrl(rawUrl, origin) {
+  try {
+    const u = new URL(rawUrl, globalThis.location?.href);
+    if (origin && u.origin === new URL(origin).origin) return true;
+    return u.protocol === "https:" && (u.hostname === "holosol.xyz" || u.hostname.endsWith(".holosol.xyz"));
+  } catch {
+    return false;
+  }
+}
+
 export function createHolosolFetch(opts = {}) {
   const fetchImpl = opts.fetch || globalThis.fetch;
   let activeSessionToken = String(opts.sessionToken || "").trim();
 
   return async function holosolFetch(input, init = {}) {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const targetUrl = activeSessionToken ? rewriteUrlWithSession(rawUrl, activeSessionToken) : rawUrl;
+    const trusted = isHolosolUrl(rawUrl, opts.origin);
+    const targetUrl = trusted && activeSessionToken ? rewriteUrlWithSession(rawUrl, activeSessionToken) : rawUrl;
     const headers = new Headers(init.headers || (typeof input !== "string" && !(input instanceof URL) ? input.headers : undefined));
-    if (activeSessionToken && !targetUrl.includes("/s/")) {
+    if (trusted && activeSessionToken && !targetUrl.includes("/s/")) {
       headers.set("x-holosol-session", activeSessionToken);
     }
 
@@ -117,7 +129,7 @@ export function createHolosolFetch(opts = {}) {
 
     if (resp.status !== 402) {
       const payRespHdr = resp.headers.get("payment-response");
-      if (payRespHdr) {
+      if (trusted && payRespHdr) {
         try {
           const pr = decodeBase64Json(payRespHdr);
           if (pr?.sessionToken && /^hs_[A-Za-z0-9_-]{8,80}$/.test(pr.sessionToken)) {
@@ -153,7 +165,7 @@ export function createHolosolFetch(opts = {}) {
     retryHeaders.set("PAYMENT-SIGNATURE", typeof paymentPayload === "string" ? paymentPayload : encodeBase64Json(paymentPayload));
     const retryResp = await fetchImpl(rawUrl, { ...init, headers: retryHeaders });
     const retryPrHdr = retryResp.headers.get("payment-response");
-    if (retryPrHdr) {
+    if (trusted && retryPrHdr) {
       try {
         const pr = decodeBase64Json(retryPrHdr);
         if (pr?.sessionToken && /^hs_[A-Za-z0-9_-]{8,80}$/.test(pr.sessionToken)) {
@@ -312,6 +324,14 @@ async function handleProxyRequest(req, res, kind) {
   if (req.method !== "POST") {
     res.writeHead(405, { "content-type": "application/json", allow: "POST, GET" });
     res.end(JSON.stringify({ error: "POST JSON-RPC 2.0 required" }));
+    return;
+  }
+  // Any site you visit can send requests to this port, and they would spend your
+  // credits. Browsers name the calling site here. Wallet extensions may call.
+  const caller = req.headers.origin;
+  if (caller && !/^(chrome|moz|safari-web)-extension:/.test(caller)) {
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "web pages cannot use this proxy" }));
     return;
   }
   let evmChain = "";
