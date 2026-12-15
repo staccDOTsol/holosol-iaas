@@ -1860,7 +1860,7 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
   const out: Record<string, { c1: string; c2: string; c3: string }> = {
     solana: {
       c1: `curl -s https://holosol.xyz/rpc -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}'`,
-      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node\n// or ESM: import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
+      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module\n// or ESM: import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
       c3: `WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz · MCP: https://holosol.xyz/mcp\nRail: Solana USDC/SOL (PayAI/Kobaru/Ultravioleta/Dexter) · Claim: https://holosol.xyz/x402/claim`,
     },
   };
@@ -1883,7 +1883,7 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
     const url = `https://holosol.xyz/evm/${slug}`;
     out[slug] = {
       c1: `curl -s ${url} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}'`,
-      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node\n// point viem/ethers at http://127.0.0.1:8545/${slug} or import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
+      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module\n// point viem/ethers at http://127.0.0.1:8545/${slug} or import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
       c3: `Chain: ${name} (${caip} · eth_chainId ${hexId} FREE)\nAccepts #1 (affinity): ${rail} · Auto-chunked eth_getLogs 500k blks (50x vs 10k)`,
     };
   }
@@ -2547,7 +2547,7 @@ curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/jso
     <div class="setup-card">
       <div class="setup-top">
         <span id="s2-title">2. Zero-Install Proxy · ESM Fetch</span>
-        <button id="s2-btn" class="copy-mini" type="button" data-copy="curl -fsSL https://holosol.xyz/proxy.mjs | node">Copy</button>
+        <button id="s2-btn" class="copy-mini" type="button" data-copy="curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module">Copy</button>
       </div>
       <pre id="s2-code" class="setup-code">curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
 // Solana :8899 + 13 EVMs :8545/:chain · or curl -fsSL https://holosol.xyz/fetch.mjs -o holosol-fetch.mjs</pre>
