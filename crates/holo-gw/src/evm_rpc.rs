@@ -43,6 +43,8 @@ struct EvmRoutedResult {
     body: Bytes,
     plane_label: &'static str,
     cache_hit: bool,
+    /// Time spent waiting for a provider's rate limit, which the caller is not charged for
+    non_billable_us: u64,
 }
 
 /// Multi-chain EVM JSON-RPC 2.0 entrypoint (`POST /evm/{chain}`) with identical x402 v2 auth,
@@ -300,8 +302,12 @@ pub async fn handle_evm_rpc_post(
     let elapsed_us = t0.elapsed().as_micros() as u64;
     let resp_bytes = routed.body.len();
 
-    let actual_cost =
-        dynamic_execution_credits(admission_floor, elapsed_us, request_bytes + resp_bytes, routed.cache_hit);
+    let actual_cost = dynamic_execution_credits(
+        admission_floor,
+        elapsed_us.saturating_sub(routed.non_billable_us),
+        request_bytes + resp_bytes,
+        routed.cache_hit,
+    );
 
     // Step 5: Reconcile actual execution cost vs pre-reserved admission floor
     let mut credits_remaining = 0u64;
@@ -590,10 +596,10 @@ const EVM_BATCH_SIZES: [usize; 4] = [50, 25, 10, 3];
 const EVM_BATCH_CONCURRENCY: usize = 4;
 /// Calls of one batch in flight when they travel one by one.
 const EVM_SINGLE_CONCURRENCY: usize = 16;
-/// How long a rate limited provider is left alone.
-const EVM_BATCH_REST: Duration = Duration::from_secs(3);
+/// How long a rate limited provider is left alone. The public ones refill about 20 calls a second.
+const EVM_BATCH_REST: Duration = Duration::from_secs(2);
 /// Time allowed for the one-by-one retries of a batch, so callers get an answer before they time out.
-const EVM_SINGLE_BUDGET: Duration = Duration::from_secs(8);
+const EVM_SINGLE_BUDGET: Duration = Duration::from_secs(6);
 
 /// Answers a batch in the caller's order and with the caller's ids. Reads of the latest state travel as
 /// real JSON-RPC batches: sent one by one, a large batch trips every public provider's rate limit.
@@ -613,7 +619,7 @@ async fn dispatch_evm_batch(
         .map(|&i| dispatch_evm_single(state, chain, upstream_url, &reqs[i]))
         .collect();
     let all_plain_absent = plain.is_empty();
-    let (singles, reads) = tokio::join!(
+    let (singles, (reads, waited)) = tokio::join!(
         stream::iter(singles).buffered(EVM_SINGLE_CONCURRENCY).collect::<Vec<_>>(),
         dispatch_latest_state_reads(state, chain, upstream_url, reqs, plain)
     );
@@ -632,6 +638,7 @@ async fn dispatch_evm_batch(
         body: Bytes::from(serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec())),
         plane_label: if all_cached { "evm-cache" } else { "evm-batch" },
         cache_hit: all_cached,
+        non_billable_us: waited.as_micros() as u64,
     }
 }
 
@@ -656,25 +663,41 @@ fn is_latest_state_read(req: &JsonRpcRequest) -> bool {
     }
 }
 
-/// Reads `ids` in batches, provider after provider, then one by one whatever none of them answered.
+/// Reads `ids` in batches, provider after provider and once more after a rate limit has had time to
+/// refill, then one by one whatever none of them answered.
 async fn dispatch_latest_state_reads(
     state: &Arc<AppState>,
     chain: &str,
     upstream_url: Option<&str>,
     reqs: &[JsonRpcRequest],
     mut ids: Vec<usize>,
-) -> Vec<(usize, Value)> {
+) -> (Vec<(usize, Value)>, Duration) {
     let mut answers = Vec::with_capacity(ids.len());
+    let mut waited = Duration::ZERO;
     // A caller's dedicated node is never swapped for a shared provider.
     let shared = upstream_url == state.evm_upstreams.get(chain).map(String::as_str);
     let peers = state.evm_batch_peers.get(chain).filter(|_| shared);
-    for url in upstream_url.into_iter().chain(peers.into_iter().flatten().map(String::as_str)) {
-        if ids.is_empty() {
-            break;
+    let providers: Vec<&str> = upstream_url
+        .into_iter()
+        .chain(peers.into_iter().flatten().map(String::as_str))
+        .collect();
+    for retry in [false, true] {
+        if retry && !ids.is_empty() {
+            let resting = |url: &&str| state.evm_batch_limits.get(*url)?.rest_until;
+            let Some(rested) = providers.iter().filter_map(resting).min() else {
+                break;
+            };
+            waited = rested.saturating_duration_since(Instant::now());
+            tokio::time::sleep(waited).await;
         }
-        let found = read_in_batches(state, url, reqs, &ids).await;
-        ids.retain(|i| !found.iter().any(|(j, _)| j == i));
-        answers.extend(found);
+        for url in &providers {
+            if ids.is_empty() {
+                break;
+            }
+            let found = read_in_batches(state, url, reqs, &ids).await;
+            ids.retain(|i| !found.iter().any(|(j, _)| j == i));
+            answers.extend(found);
+        }
     }
 
     let deadline = tokio::time::Instant::now() + EVM_SINGLE_BUDGET;
@@ -698,7 +721,7 @@ async fn dispatch_latest_state_reads(
         .collect()
         .await;
     answers.extend(retried);
-    answers
+    (answers, waited)
 }
 
 /// Sends `ids` to one provider in batches it accepts and returns the calls it answered.
@@ -798,6 +821,10 @@ async fn post_evm_batch(
     if reply.busy {
         state.evm_batch_limits.entry(url.to_string()).or_default().rest_until =
             Some(Instant::now() + EVM_BATCH_REST);
+    } else if let Some(mut limit) = state.evm_batch_limits.get_mut(url)
+        && limit.rest_until.is_some_and(|t| t <= Instant::now())
+    {
+        limit.rest_until = None;
     }
     reply
 }
@@ -875,6 +902,7 @@ async fn dispatch_evm_single(
                         body: Bytes::from(patched),
                         plane_label: "evm-cache",
                         cache_hit: true,
+                        non_billable_us: 0,
                     };
                 }
             }
@@ -929,6 +957,7 @@ async fn execute_evm_routed(
                     "evm-e8-hedged"
                 },
                 cache_hit: false,
+                non_billable_us: 0,
             };
         }
     }
@@ -945,6 +974,7 @@ async fn execute_evm_routed(
             ),
             plane_label: classify_evm_method(&req.method).label(),
             cache_hit: false,
+            non_billable_us: 0,
         };
     };
 
@@ -963,6 +993,7 @@ async fn execute_evm_routed(
                 body: arch_body,
                 plane_label: "evm-e8-archive",
                 cache_hit: false,
+                non_billable_us: 0,
             };
         }
     }
@@ -971,6 +1002,7 @@ async fn execute_evm_routed(
         body: primary_body,
         plane_label: plane.label(),
         cache_hit: false,
+        non_billable_us: 0,
     }
 }
 
@@ -1879,6 +1911,31 @@ mod tests {
         assert_eq!(batches(&busy_seen), [40], "a rate limited provider is left to rest");
         assert_eq!(batches(&spare_seen), [40, 40]);
         assert!(singles(&busy_seen).is_empty());
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn evm_batch_waits_for_a_rate_limit_to_refill() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let (url, seen) = spawn_batch_upstream(|calls| {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                let error = json!({ "code": -32005, "message": "Rate limit exceeded" });
+                let all = calls.iter().map(|c| json!({ "jsonrpc": "2.0", "id": c["id"], "error": error }));
+                return (StatusCode::TOO_MANY_REQUESTS, all.collect());
+            }
+            (StatusCode::OK, calls.iter().map(echo).collect())
+        })
+        .await;
+        let (app, state) = build_test_app(&format!("ethereum={url}"));
+        let (key, _) = state.credit_wallet("wallet_batch_refill", 10_000);
+        let calls: Vec<Value> = (0..40).map(|i| balance(json!(i), &format!("0x{i}"))).collect();
+        let (headers, out) = send_batch(&app, &key, &calls).await;
+        assert!(calls.iter().zip(&out).all(|(c, o)| o["id"] == c["id"] && o["result"] == echo(c)["result"]));
+        let charged: u64 =
+            headers.get("x-holosol-actual-credits").unwrap().to_str().unwrap().parse().unwrap();
+        assert!(charged < 40 + 80, "the two second wait is not billed, got {charged}");
+        assert_eq!(batches(&seen), [40, 40]);
+        assert!(singles(&seen).is_empty(), "a rate limit is waited out, not met with more calls");
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 
