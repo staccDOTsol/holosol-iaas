@@ -229,6 +229,15 @@ pub struct PeerSyncPayload {
     pub dedicated_nodes: Vec<DedicatedNodeRecord>,
 }
 
+/// Batch behaviour learned from one EVM provider.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvmBatchLimit {
+    /// How many of the batch sizes, largest first, it has refused
+    pub refused: usize,
+    /// Rate limited until then
+    pub rest_until: Option<Instant>,
+}
+
 pub struct AppState {
     pub cfg: GwConfig,
     pub http: Client,
@@ -268,6 +277,10 @@ pub struct AppState {
     pub indexer_queue: tokio::sync::Semaphore,
     /// Configured multi-chain EVM upstreams (`chain -> rpc_url`)
     pub evm_upstreams: BTreeMap<String, String>,
+    /// More providers per chain for batched EVM reads
+    pub evm_batch_peers: BTreeMap<String, Vec<String>>,
+    /// What each EVM provider has shown it accepts, keyed by URL
+    pub evm_batch_limits: DashMap<String, EvmBatchLimit>,
     /// EVM chain slugs owned locally by this shard's `holo-evm-archive`
     pub evm_local_chains: HashSet<String>,
     /// Cached latest JSON snapshot from local `holo-evm-archive` `/stats`
@@ -374,6 +387,7 @@ impl AppState {
             .time_to_live(Duration::from_secs(65))
             .build();
         let evm_upstreams = cfg.parsed_evm_upstreams();
+        let evm_batch_peers = cfg.parsed_evm_batch_peers();
         let evm_local_chains: HashSet<String> = cfg
             .evm_local_chains
             .iter()
@@ -417,6 +431,8 @@ impl AppState {
             inflight_scans: DashMap::new(),
             indexer_queue: tokio::sync::Semaphore::new(2),
             evm_upstreams,
+            evm_batch_peers,
+            evm_batch_limits: DashMap::new(),
             evm_local_chains,
             evm_archive_stats: Mutex::new(None),
             evm_response_cache,
