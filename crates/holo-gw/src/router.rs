@@ -1,4 +1,7 @@
-use crate::state::{AppState, CachedRpcBody};
+use crate::{
+    config::redact_rpc_url,
+    state::{AppState, CachedRpcBody},
+};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use holo_common::rpc::{
@@ -11,6 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::warn;
+
+/// How long a scan may queue for a rate-limited upstream: one full 10 s window, and less than the 12 s
+/// after which common clients give up.
+const INDEXER_MAX_WAIT: Duration = Duration::from_secs(11);
 
 #[derive(Debug, Clone, Default)]
 pub struct RoutedResult {
@@ -208,6 +215,7 @@ async fn dispatch_indexer_singleflight(
     };
 
     if let Some(mut rx) = existing_rx {
+        let joined = Instant::now();
         if let Ok(shared_body) = rx.recv().await {
             if !is_upstream_error_response(&shared_body) {
                 state.metrics.total_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -234,6 +242,7 @@ async fn dispatch_indexer_singleflight(
                 plane_label: "plane2-coalesced",
                 leaf_origin: "singleflight",
                 cache_hit: false,
+                non_billable_us: joined.elapsed().as_micros() as u64,
                 ..Default::default()
             };
         }
@@ -264,7 +273,8 @@ async fn dispatch_indexer_singleflight(
         key: cache_key.clone(),
     };
 
-    let res = execute_indexer_with_failover(state, req, is_paid_caller).await;
+    let res =
+        execute_indexer_with_failover(state, req, is_paid_caller, stale_fallback.is_none()).await;
     let final_res = if is_cacheable_success(&res.body) {
         let now_ins = Instant::now();
         state
@@ -302,6 +312,7 @@ async fn execute_indexer_with_failover(
     state: &Arc<AppState>,
     req: &JsonRpcRequest,
     is_paid_caller: bool,
+    may_wait: bool,
 ) -> RoutedResult {
     state
         .metrics
@@ -309,21 +320,9 @@ async fn execute_indexer_with_failover(
         .fetch_add(1, Ordering::Relaxed);
 
     let chain = state.cfg.indexer_failover_chain();
-    let now = Instant::now();
-    let mut ready: Vec<(usize, String)> = Vec::new();
-    let mut cooled: Vec<(usize, String, Instant)> = Vec::new();
-
-    for (idx, u) in chain.into_iter().enumerate() {
-        if let Some(until) = state.indexer_cooldowns.get(&u)
-            && now < *until
-        {
-            cooled.push((idx, u, *until));
-            continue;
-        }
-        ready.push((idx, u));
-    }
-
-    let mut last_body = Bytes::from(
+    let started = Instant::now();
+    let deadline = started + INDEXER_MAX_WAIT;
+    let unavailable = Bytes::from(
         serde_json::to_vec(&jsonrpc_error(
             req.id.clone(),
             -32603,
@@ -331,60 +330,76 @@ async fn execute_indexer_with_failover(
         ))
         .unwrap(),
     );
+    let mut last_body = unavailable.clone();
+    // Callers do not pay for the time spent queueing.
+    let mut queued_us = 0u64;
+    let answer = |idx: usize, body: Bytes, paid_probe: bool, queued_us: u64| RoutedResult {
+        body,
+        plane_label: if idx == 0 { "plane2-indexer" } else { "plane2-fallback" },
+        leaf_origin: match (paid_probe, idx) {
+            (true, _) => "paid-priority-indexer",
+            (false, 0) => "upstream-indexer",
+            _ => "indexer-fallback",
+        },
+        cache_hit: false,
+        non_billable_us: queued_us,
+        ..Default::default()
+    };
+    let mut waited = false;
 
-    // 1. Try all non-cooled-down GPA upstreams in priority order
-    for (idx, url) in ready {
-        let (body, cooldown) = post_json_rpc_detailed(state, &url, req).await;
-        if let Some(cd) = cooldown {
-            state
-                .indexer_cooldowns
-                .insert(url.clone(), Instant::now() + cd);
-        }
-        if !is_upstream_error_response(&body) {
-            return RoutedResult {
-                body,
-                plane_label: if idx == 0 {
-                    "plane2-indexer"
-                } else {
-                    "plane2-fallback"
-                },
-                leaf_origin: if idx == 0 {
-                    "upstream-indexer"
-                } else {
-                    "indexer-fallback"
-                },
-                cache_hit: false,
-                ..Default::default()
+    loop {
+        // 1. Try every upstream that is not cooling down, in priority order
+        {
+            let _turn = if waited {
+                match tokio::time::timeout_at(deadline.into(), state.indexer_queue.acquire()).await {
+                    Ok(Ok(permit)) => {
+                        queued_us = started.elapsed().as_micros() as u64;
+                        Some(permit)
+                    }
+                    _ => {
+                        last_body = unavailable;
+                        break;
+                    }
+                }
+            } else {
+                None
             };
-        }
-        last_body = body;
-    }
-
-    // 2. Paying x402 callers get priority probe on shortest-cooldown upstream if all were cooled
-    if is_paid_caller && !cooled.is_empty() {
-        cooled.sort_by_key(|(_, _, until)| *until);
-        if let Some((idx, url, _)) = cooled.into_iter().next() {
-            let (body, cooldown) = post_json_rpc_detailed(state, &url, req).await;
-            if let Some(cd) = cooldown {
-                state
-                    .indexer_cooldowns
-                    .insert(url.clone(), Instant::now() + cd);
-            } else if !is_upstream_error_response(&body) {
-                state.indexer_cooldowns.remove(&url);
-                return RoutedResult {
-                    body,
-                    plane_label: if idx == 0 {
-                        "plane2-indexer"
-                    } else {
-                        "plane2-fallback"
-                    },
-                    leaf_origin: "paid-priority-indexer",
-                    cache_hit: false,
-                    ..Default::default()
-                };
+            for (idx, url) in chain.iter().enumerate() {
+                if cooling_until(state, url, &req.method).is_some() {
+                    continue;
+                }
+                let (body, cooldown) = post_json_rpc_detailed(state, url, req).await;
+                note_cooldown(state, url, &req.method, cooldown);
+                if !is_upstream_error_response(&body) {
+                    return answer(idx, body, false, queued_us);
+                }
+                last_body = body;
             }
-            last_body = body;
         }
+
+        let next_up = chain
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, url)| Some((cooling_until(state, url, &req.method)?, idx, url)))
+            .min_by_key(|(until, _, _)| *until);
+        let Some((until, idx, url)) = next_up else { break };
+
+        // 2. Paying x402 callers get one priority probe on the upstream that is back soonest
+        if is_paid_caller && !waited {
+            let (body, cooldown) = post_json_rpc_detailed(state, url, req).await;
+            note_cooldown(state, url, &req.method, cooldown);
+            if !is_upstream_error_response(&body) {
+                return answer(idx, body, true, queued_us);
+            }
+        }
+
+        // 3. Otherwise wait for it, unless there is an older answer to serve
+        if !may_wait || until >= deadline {
+            last_body = unavailable;
+            break;
+        }
+        tokio::time::sleep_until(until.into()).await;
+        waited = true;
     }
 
     RoutedResult {
@@ -392,6 +407,7 @@ async fn execute_indexer_with_failover(
         plane_label: "plane2-indexer",
         leaf_origin: "upstream-indexer",
         cache_hit: false,
+        non_billable_us: started.elapsed().as_micros() as u64,
         ..Default::default()
     }
 }
@@ -410,7 +426,7 @@ async fn execute_on_plane(
             dispatch_sendtx_fanout(state, req, api_key).await
         }
         TargetPlane::Indexer => {
-            execute_indexer_with_failover(state, req, api_key.is_some()).await
+            execute_indexer_with_failover(state, req, api_key.is_some(), true).await
         }
         TargetPlane::Archive => {
             state
@@ -485,12 +501,7 @@ async fn execute_on_plane(
                     .total_plane3_archive
                     .fetch_add(1, Ordering::Relaxed);
                 // Respect indexer cooldown on archive fallback if same URL
-                let cooled = state
-                    .indexer_cooldowns
-                    .get(fallback_url)
-                    .map(|u| Instant::now() < *u)
-                    .unwrap_or(false);
-                let target_fb = if cooled {
+                let target_fb = if cooling_until(state, fallback_url, &req.method).is_some() {
                     state
                         .cfg
                         .indexer_fallback_urls
@@ -501,11 +512,7 @@ async fn execute_on_plane(
                     fallback_url
                 };
                 let (arch_body, cd) = post_json_rpc_detailed(state, target_fb, req).await;
-                if let Some(d) = cd {
-                    state
-                        .indexer_cooldowns
-                        .insert(target_fb.to_string(), Instant::now() + d);
-                }
+                note_cooldown(state, target_fb, &req.method, cd);
                 if !is_upstream_error_response(&arch_body) {
                     return RoutedResult {
                         body: arch_body,
@@ -591,6 +598,62 @@ fn is_upstream_error_response(body: &[u8]) -> bool {
     false
 }
 
+/// How long to leave an upstream alone, and whether that covers all its methods.
+pub(crate) struct Cooldown {
+    wait: Duration,
+    whole_provider: bool,
+}
+
+impl Cooldown {
+    /// The upstream could not be reached.
+    pub(crate) fn outage() -> Self {
+        Self { wait: Duration::from_secs(5), whole_provider: true }
+    }
+}
+
+/// Reads a cooldown from an upstream's answer. Rate limits are per method; running out of credits or
+/// failing is not.
+pub(crate) fn cooldown_for(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Option<Cooldown> {
+    let header = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+    let (secs, whole_provider) = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let head = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
+        if head.contains("max usage") {
+            (60, true)
+        } else {
+            (header("retry-after").unwrap_or(10).clamp(1, 60), false)
+        }
+    } else if status.is_server_error() {
+        (5, true)
+    } else if header("x-ratelimit-method-remaining") == Some(0) {
+        // That was the last call in this window. Asking again early only extends the block.
+        (10, false)
+    } else {
+        return None;
+    };
+    Some(Cooldown { wait: Duration::from_secs(secs), whole_provider })
+}
+
+pub(crate) fn note_cooldown(state: &AppState, url: &str, method: &str, cooldown: Option<Cooldown>) {
+    if let Some(cd) = cooldown {
+        let key = if cd.whole_provider { url.to_string() } else { format!("{url}#{method}") };
+        state.indexer_cooldowns.insert(key, Instant::now() + cd.wait);
+    }
+}
+
+/// When `url` can take `method` again, or `None` if it can now.
+pub(crate) fn cooling_until(state: &AppState, url: &str, method: &str) -> Option<Instant> {
+    let now = Instant::now();
+    [url.to_string(), format!("{url}#{method}")]
+        .iter()
+        .filter_map(|key| state.indexer_cooldowns.get(key).map(|until| *until))
+        .filter(|until| now < *until)
+        .max()
+}
+
 async fn post_json_rpc(state: &Arc<AppState>, url: &str, req: &JsonRpcRequest) -> Bytes {
     post_json_rpc_detailed(state, url, req).await.0
 }
@@ -599,111 +662,64 @@ async fn post_json_rpc_detailed(
     state: &Arc<AppState>,
     url: &str,
     req: &JsonRpcRequest,
-) -> (Bytes, Option<Duration>) {
+) -> (Bytes, Option<Cooldown>) {
     let (body, cooldown, _) = post_json_rpc_full(state, url, req).await;
     (body, cooldown)
 }
 
-/// Returns the body, a cooldown if the upstream asked for one, and its `x-holosol-history` header.
+/// Returns the body, a cooldown if the upstream needs one, and its `x-holosol-history` header.
 async fn post_json_rpc_full(
     state: &Arc<AppState>,
     url: &str,
     req: &JsonRpcRequest,
-) -> (Bytes, Option<Duration>, Option<String>) {
-    let mut history = None;
-    let (body, cooldown) = match state.http.post(url).json(req).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            history = resp
-                .headers()
-                .get("x-holosol-history")
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                let err_txt = resp.text().await.unwrap_or_default();
-                let is_quota = err_txt.to_ascii_lowercase().contains("max usage");
-                let cooldown = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    Some(Duration::from_secs(if is_quota { 60 } else { 10 }))
-                } else {
-                    Some(Duration::from_secs(5))
-                };
-                warn!(
-                    url = %url,
-                    status = %status,
-                    method = %req.method,
-                    cooldown_s = cooldown.map(|d| d.as_secs()).unwrap_or(0),
-                    "upstream RPC returned 429/5xx; triggering failover"
-                );
-                return (
-                    Bytes::from(
-                        serde_json::to_vec(&jsonrpc_error(
-                            req.id.clone(),
-                            -32603,
-                            "upstream RPC rate-limited or unavailable",
-                        ))
-                        .unwrap(),
-                    ),
-                    cooldown,
-                    None,
-                );
-            }
-            match resp.bytes().await {
-                Ok(b) if !b.is_empty() => {
-                    // Also detect JSON-RPC -32029 rate-limit returned inside HTTP 200
-                    let cd = if let Ok(v) = serde_json::from_slice::<Value>(&b)
-                        && v.get("error")
-                            .and_then(|e| e.get("code"))
-                            .and_then(|c| c.as_i64())
-                            == Some(-32029)
-                    {
-                        Some(Duration::from_secs(10))
-                    } else {
-                        None
-                    };
-                    (b, cd)
-                }
-                Ok(_) => (
-                    Bytes::from(
-                        serde_json::to_vec(&jsonrpc_error(
-                            req.id.clone(),
-                            -32603,
-                            "empty upstream body",
-                        ))
-                        .unwrap(),
-                    ),
-                    None,
-                ),
-                Err(e) => {
-                    warn!(url = %url, error = %e, "upstream body read failed");
-                    (
-                        Bytes::from(
-                            serde_json::to_vec(&jsonrpc_error(
-                                req.id.clone(),
-                                -32603,
-                                "upstream RPC read error",
-                            ))
-                            .unwrap(),
-                        ),
-                        None,
-                    )
-                }
-            }
-        }
+) -> (Bytes, Option<Cooldown>, Option<String>) {
+    let error = |message: &str| {
+        Bytes::from(serde_json::to_vec(&jsonrpc_error(req.id.clone(), -32603, message)).unwrap())
+    };
+    let resp = match state.http.post(url).json(req).send().await {
+        Ok(resp) => resp,
         Err(e) => {
-            warn!(url = %url, error = %e, "upstream RPC connect failed");
-            (
-                Bytes::from(
-                    serde_json::to_vec(&jsonrpc_error(
-                        req.id.clone(),
-                        -32603,
-                        "upstream RPC unreachable",
-                    ))
-                    .unwrap(),
-                ),
-                Some(Duration::from_secs(5)),
-            )
+            warn!(url = %redact_rpc_url(url), error = %e.without_url(), "upstream RPC connect failed");
+            return (error("upstream RPC unreachable"), Some(Cooldown::outage()), None);
         }
     };
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(url = %redact_rpc_url(url), error = %e.without_url(), "upstream body read failed");
+            return (error("upstream RPC read error"), None, None);
+        }
+    };
+    let cooldown = cooldown_for(status, &headers, &body);
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        warn!(
+            url = %redact_rpc_url(url),
+            status = %status,
+            method = %req.method,
+            cooldown_s = cooldown.as_ref().map(|c| c.wait.as_secs()).unwrap_or(0),
+            "upstream RPC returned 429/5xx; triggering failover"
+        );
+        return (error("upstream RPC rate-limited or unavailable"), cooldown, None);
+    }
+    if body.is_empty() {
+        return (error("empty upstream body"), cooldown, None);
+    }
+    // Some upstreams report a rate limit as JSON-RPC -32029 inside HTTP 200
+    let refused = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.pointer("/error/code")?.as_i64())
+        == Some(-32029);
+    let cooldown = if refused {
+        Some(Cooldown { wait: Duration::from_secs(10), whole_provider: false })
+    } else {
+        cooldown
+    };
+    let history = headers
+        .get("x-holosol-history")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
     (body, cooldown, history)
 }
 
@@ -887,6 +903,71 @@ mod tests {
         let v: Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(v["id"], json!(99));
         assert_eq!(v["result"][0]["pubkey"], "StaleOk");
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    /// An upstream that allows `limit` calls per window, then refuses until `Retry-After` has passed.
+    async fn spawn_limited_upstream(limit: usize, calls: Arc<std::sync::Mutex<Vec<Instant>>>) -> String {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<JsonRpcRequest>| {
+                let calls = calls.clone();
+                async move {
+                    let mut seen = calls.lock().unwrap();
+                    let now = Instant::now();
+                    let used = seen.iter().filter(|t| now - **t < Duration::from_secs(1)).count();
+                    seen.push(now);
+                    if used >= limit {
+                        let body = serde_json::json!({"jsonrpc": "2.0", "id": req.id, "error": {"code": 429, "message": "Too many requests"}});
+                        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], Json(body)).into_response();
+                    }
+                    let body = serde_json::json!({"jsonrpc": "2.0", "id": req.id, "result": {"context": {"slot": 1}, "value": []}});
+                    Json(body).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn scans_queue_through_a_rate_limit_instead_of_failing() {
+        use clap::Parser;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut cfg = crate::config::GwConfig::parse_from(["holo-gw"]);
+        cfg.indexer_url = spawn_limited_upstream(3, calls.clone()).await;
+        cfg.indexer_fallback_urls = vec![];
+        cfg.state_path = format!("/tmp/holo-gw-queue-{}.json", uuid::Uuid::new_v4().simple());
+        let state = AppState::new(cfg);
+        let scan = |owner: usize| {
+            let state = state.clone();
+            async move {
+                let req = JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: serde_json::json!(owner),
+                    method: "getTokenAccountsByOwner".into(),
+                    params: serde_json::json!([format!("owner{owner}"), {"programId": "p"}]),
+                };
+                dispatch_rpc_payload(&state, &JsonRpcPayload::Single(req), None).await
+            }
+        };
+        let results = join_all((0..8).map(scan)).await;
+        for res in &results {
+            let v: Value = serde_json::from_slice(&res.body).unwrap();
+            assert!(v.get("result").is_some(), "{v}");
+        }
+        assert!(results.iter().any(|r| r.non_billable_us >= 900_000), "queueing is not billed");
+
+        // The limit is per method, so another method is not held up by it.
+        let limited = Cooldown { wait: Duration::from_secs(5), whole_provider: false };
+        note_cooldown(&state, &state.cfg.indexer_url, "getTokenAccountsByOwner", Some(limited));
+        assert!(cooling_until(&state, &state.cfg.indexer_url, "getTokenAccountsByOwner").is_some());
+        assert!(cooling_until(&state, &state.cfg.indexer_url, "getProgramAccounts").is_none());
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 }

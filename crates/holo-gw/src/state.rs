@@ -256,16 +256,16 @@ pub struct AppState {
     pub archival_providers: Vec<ArchivalProvider>,
     /// Answers from archival providers. Old history does not change, so repeat polls stay off the providers.
     pub archival_cache: Cache<String, CachedRpcBody>,
-    /// Providers to leave alone for a while after a 429 or an outage (`url` or `url#method` -> until)
-    pub archival_cooldowns: DashMap<String, Instant>,
     /// Caps archival calls in flight, so a burst of misses cannot flood a provider
     pub archival_permits: tokio::sync::Semaphore,
     /// Short-TTL + stale-while-revalidate cache for safe read-only JSON-RPC responses
     pub response_cache: Cache<String, CachedRpcBody>,
-    /// Per-URL Plane 2 indexer 429 cooldowns (`url -> cooldown_until`)
+    /// Upstreams to leave alone for a while (`url`, or `url#method` for a per-method rate limit)
     pub indexer_cooldowns: DashMap<String, Instant>,
     /// In-flight singleflight coalescer for identical Plane 2 scan queries (`cache_key -> broadcast`)
     pub inflight_scans: DashMap<String, tokio::sync::broadcast::Sender<bytes::Bytes>>,
+    /// Lets scans that waited out a rate limit through a few at a time, so they do not trip it again
+    pub indexer_queue: tokio::sync::Semaphore,
     /// Configured multi-chain EVM upstreams (`chain -> rpc_url`)
     pub evm_upstreams: BTreeMap<String, String>,
     /// EVM chain slugs owned locally by this shard's `holo-evm-archive`
@@ -411,11 +411,11 @@ impl AppState {
                 .max_capacity(64 * 1024 * 1024)
                 .time_to_live(Duration::from_secs(600))
                 .build(),
-            archival_cooldowns: DashMap::new(),
             archival_permits: tokio::sync::Semaphore::new(16),
             response_cache,
             indexer_cooldowns: DashMap::new(),
             inflight_scans: DashMap::new(),
+            indexer_queue: tokio::sync::Semaphore::new(2),
             evm_upstreams,
             evm_local_chains,
             evm_archive_stats: Mutex::new(None),

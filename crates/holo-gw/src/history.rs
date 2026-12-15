@@ -6,7 +6,7 @@
 
 use crate::{
     config::redact_rpc_url,
-    router::{RoutedResult, patch_jsonrpc_id},
+    router::{Cooldown, RoutedResult, cooldown_for, cooling_until, note_cooldown, patch_jsonrpc_id},
     state::{AppState, ArchivalProvider, ArchivalTier, CachedRpcBody},
 };
 use bytes::Bytes;
@@ -159,16 +159,9 @@ async fn post_archival(
         return (true, patch_jsonrpc_id(&hit.body, &req.id));
     }
 
-    let method_key = format!("{url}#{}", req.method);
-    let cooling = |key: &str| state.archival_cooldowns.get(key).is_some_and(|until| Instant::now() < *until);
-    if cooling(url) || cooling(&method_key) {
+    if cooling_until(state, url, &req.method).is_some() {
         return archival_error(req, "archival provider cooling down");
     }
-    let cool = |key: &str, secs: u64| {
-        state
-            .archival_cooldowns
-            .insert(key.to_string(), Instant::now() + Duration::from_secs(secs));
-    };
 
     let deadline = Instant::now() + timeout;
     let Ok(Ok(_permit)) = tokio::time::timeout(timeout, state.archival_permits.acquire()).await else {
@@ -177,33 +170,28 @@ async fn post_archival(
     let remaining = deadline.saturating_duration_since(Instant::now());
 
     let sent = state.http.post(url).timeout(remaining).json(req).send().await;
-    let (status, read) = match sent {
-        Ok(resp) => (resp.status(), resp.bytes().await),
+    let (status, headers, read) = match sent {
+        Ok(resp) => (resp.status(), resp.headers().clone(), resp.bytes().await),
         Err(e) => {
             warn!(endpoint = %redact_rpc_url(url), error = %e.without_url(), "archival call failed");
-            cool(&method_key, 5);
+            note_cooldown(state, url, &req.method, Some(Cooldown::outage()));
             return archival_error(req, "archival provider unavailable");
         }
     };
     let body = match read {
-        Ok(b) if !b.is_empty() => b,
-        Ok(_) => return archival_error(req, "empty archival answer"),
+        Ok(b) => b,
         Err(e) => {
             warn!(endpoint = %redact_rpc_url(url), error = %e.without_url(), "archival read failed");
             return archival_error(req, "archival read failed");
         }
     };
+    note_cooldown(state, url, &req.method, cooldown_for(status, &headers, &body));
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        let out_of_credits = String::from_utf8_lossy(&body[..body.len().min(512)])
-            .to_ascii_lowercase()
-            .contains("max usage");
-        warn!(endpoint = %redact_rpc_url(url), status = %status, method = %req.method, out_of_credits, "archival provider refused");
-        if out_of_credits {
-            cool(url, 60);
-        } else {
-            cool(&method_key, if status.is_server_error() { 5 } else { 10 });
-        }
+        warn!(endpoint = %redact_rpc_url(url), status = %status, method = %req.method, "archival provider refused");
         return archival_error(req, "archival provider unavailable");
+    }
+    if body.is_empty() {
+        return archival_error(req, "empty archival answer");
     }
     if status.is_success() && let Some(ttl) = archival_cache_ttl(&req.method, &body) {
         let until = Instant::now() + ttl;
