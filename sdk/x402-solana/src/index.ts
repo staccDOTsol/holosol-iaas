@@ -446,7 +446,7 @@ export async function deployDedicatedCherryNode(
   return res.json();
 }
 
-export const HOLOSOL_DEFAULT_TREASURY = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv";
+export const HOLOSOL_DEFAULT_TREASURY = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth";
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 
 /**

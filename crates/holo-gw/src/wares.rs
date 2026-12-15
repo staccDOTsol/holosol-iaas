@@ -115,7 +115,7 @@ pub fn default_wares_body() -> Value {
             "chi1SnapshotReady": true,
             "chi1Genesis": "https://chi1.holosol.xyz/genesis.tar.bz2",
             "chi1Snapshot": "https://chi1.holosol.xyz/snapshot.tar.bz2",
-            "treasuryAta": "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"
+            "treasuryAta": "BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ"
         },
         "activeGames": [
             {

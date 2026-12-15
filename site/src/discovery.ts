@@ -525,7 +525,7 @@ ${buildSharedBalanceMarkdown()}
 ## Zero-SDK Plain URL (Unmodified web3.js / viem / ethers / solana-cli / cast / MetaMask)
 1. **5 Free Read Calls / 10m (Opt-In)**: Call https://holosol.xyz/rpc or https://holosol.xyz/evm/{chain} with header \`X-Holosol-Trial: 1\` and getSlot, getBlockHeight, getLatestBlockhash, getBalance, getAccountInfo, eth_blockNumber, eth_gasPrice, eth_getBalance, or eth_call -> instant HTTP 200 (X-Holosol-Trial-Remaining: 4..0), then HTTP 402 on call #6. Bare unpaid POSTs deterministically return fast HTTP 402 + PAYMENT-REQUIRED.
 2. **Claim Universal Plain URL (All 14 Chains: Native Gas OR USDC / USDbC / USDC.e / USDT / USDG / toroSOL / NOFLOWERS)**:
-   - Solana Treasury: EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv (SOL | USDC ATA GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK | USDT ATA 8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn | USDG ATA Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC | toroSOL Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt)
+   - Solana Treasury: 331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth (SOL | USDC ATA BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ | USDT ATA 8b9z6sBryaZBSiSV8zrXkKoWdvhYMcksaZemjTXdkaz3 | USDG ATA 2LjX6kHhQ6ohhrxLioZqN94jXCS1TeVTRPXseZj3QcRk | toroSOL Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt)
    - 13-Chain EVM Treasury: 0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1 (native ETH/POL/AVAX/BNB/MON/SEI/OKB/HYPE/ELS or USDC/USDbC/USDC.e/USDT/USDG/NOFLOWERS)
    - POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"<sig>"} (or {"chain":"base","txHash":"0x..."})
    - Returns universal drop-in URLs: https://holosol.xyz/s/<token> (Solana) & https://holosol.xyz/s/<token>/evm/<chain> (all 13 EVM chains). Zero x402 SDK needed.

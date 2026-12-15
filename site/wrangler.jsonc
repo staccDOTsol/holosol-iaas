@@ -41,7 +41,10 @@
     "BARE_METAL_RPC_ORIGIN": "https://rpc.holosol.xyz",
     "NOFLOWERS_CA": "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b",
     "ELYSIUM_RPC": "https://rpc.montramarkets.xyz",
-    "TREASURY_SOL": "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
+    "TREASURY_SOL": "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth",
+    "TREASURY_SOL_PREVIOUS": "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
+    // Unix time of the release that switched wallets. Set it just before that release.
+    "TREASURY_SOL_SINCE": "0",
     "TREASURY_EVM": "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
     "STRIPE_PROFILE_ID": "profile_61VvncYWLaGrajRu3A6VvncX1ESQqwZXWbNCPSBBgSWm",
     "REPO_AGAVE": "https://github.com/staccDOTsol/agave",

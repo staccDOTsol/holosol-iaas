@@ -19,7 +19,7 @@ Unmodified `@solana/web3.js`, `@solana/kit`, `viem`, `ethers`, `solana-cli`, `ca
 1. **5 Free First-Contact Read Calls / 10m**: Call `POST https://holosol.xyz/rpc` (Solana) or `POST https://holosol.xyz/evm/{chain}` (`ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche`, `bnb`, `monad`, `sei`, `xlayer`, `hyperevm`, `elysium`, `robinhood`) with lightweight read methods (`getSlot`, `getBlockHeight`, `getLatestBlockhash`, `getBalance`, `getAccountInfo`, `eth_blockNumber`, `eth_gasPrice`, `eth_getBalance`, `eth_call`) -> instant HTTP `200` (`X-Holosol-Trial-Remaining: 4..0`), transitioning cleanly to HTTP `402` on call #6.
 2. **Mint a Universal Plain Session URL on Any of 14 Chains**:
    - Send native gas (`SOL`, `ETH`, `POL`, `AVAX`, `BNB`, `MON`, `SEI`, `OKB`, `HYPE`, `ELS`) OR verified `USDC`, `USDT`, `USDG`, or `NOFLOWERS` (Elysium) to:
-     - **Solana**: `EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv` (`USDC` ATA `GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK`, `USDT` ATA `8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn`, `USDG` Token-2022 ATA `Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC`)
+     - **Solana**: `331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth` (`USDC` ATA `BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ`, `USDT` ATA `8b9z6sBryaZBSiSV8zrXkKoWdvhYMcksaZemjTXdkaz3`, `USDG` Token-2022 ATA `2LjX6kHhQ6ohhrxLioZqN94jXCS1TeVTRPXseZj3QcRk`)
      - **All 13 EVM Chains**: `0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1`
    - Claim your universal plain URL (works on BOTH Solana and all 13 EVM chains):
      ```bash
@@ -98,7 +98,7 @@ Cold-boot an Agave or Firedancer mainnet validator with free `genesis.tar.bz2`, 
 ./scripts/holosol-fastboot.sh --mode genesis --ledger-dir /mnt/ledger
 
 # 3. Fund once via solana CLI or any wallet (SOL/USDC/USDT/USDG), then claim & fastboot
-TX=$(solana transfer EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv 0.001 --allow-unfunded-recipient --output json | jq -r .signature)
+TX=$(solana transfer 331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth 0.001 --allow-unfunded-recipient --output json | jq -r .signature)
 ./scripts/holosol-fastboot.sh --tx-sig "$TX" --ledger-dir /mnt/ledger --snapshots-dir /mnt/snapshots
 ```
 

@@ -366,7 +366,7 @@ TREASURY_USDC_ATA="$(printf '%s' "$CLAIM_INFO_JSON" | json_get solanaAssets.USDC
 CREDITS_PER_USD="$(printf '%s' "$CLAIM_INFO_JSON" | json_get creditsPerUsd)"
 USD_PER_CREDIT="$(printf '%s' "$CLAIM_INFO_JSON" | json_get liveUsdPerCredit)"
 if [ -z "$TREASURY_SOL" ]; then
-  TREASURY_SOL="${PAY_TO_SOL:-EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv}"
+  TREASURY_SOL="${PAY_TO_SOL:-331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth}"
 fi
 
 # Check whether edge gateway already serves /genesis.tar.bz2 and /snapshot.tar.bz2

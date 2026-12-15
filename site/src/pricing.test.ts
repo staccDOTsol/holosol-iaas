@@ -107,7 +107,7 @@ const TEST_ENV: GatewayEnv = {
   RPC_ORIGIN: "https://holosol.xyz",
   NOFLOWERS_CA: "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b",
   ELYSIUM_RPC: "https://rpc.montramarkets.xyz",
-  TREASURY_SOL: "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
+  TREASURY_SOL: "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth",
   REPO_AGAVE: "https://github.com/staccDOTsol/agave",
   REPO_IAAS: "https://github.com/staccDOTsol/holosol-iaas",
 };
@@ -1710,7 +1710,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
                   preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "100000" } }],
                   postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1100000" } }],
                 },
-                transaction: { message: { accountKeys: ["ExternalSolPayer111111111111111111111111111", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+                transaction: { message: { accountKeys: ["ExternalSolPayer111111111111111111111111111", "BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ"] } },
               },
             };
           }
@@ -1727,7 +1727,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
                   preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "0" } }],
                   postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH", uiTokenAmount: { amount: "500000" } }],
                 },
-                transaction: { message: { accountKeys: ["ExternalSolPayer222222222222222222222222222", "Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC"] } },
+                transaction: { message: { accountKeys: ["ExternalSolPayer222222222222222222222222222", "2LjX6kHhQ6ohhrxLioZqN94jXCS1TeVTRPXseZj3QcRk"] } },
               },
             };
           }
@@ -1744,7 +1744,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
                   preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
                   postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "1000000" } }],
                 },
-                transaction: { message: { accountKeys: ["OldPayer", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+                transaction: { message: { accountKeys: ["OldPayer", "BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ"] } },
               },
             };
           }
@@ -1761,7 +1761,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
                   preTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "0" } }],
                   postTokenBalances: [{ accountIndex: 1, owner: TEST_ENV.TREASURY_SOL, mint: USDC_MAINNET_MINT, uiTokenAmount: { amount: "10" } }], // $0.00001 < 1 cr ($0.00005)
                 },
-                transaction: { message: { accountKeys: ["DustPayer", "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK"] } },
+                transaction: { message: { accountKeys: ["DustPayer", "BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ"] } },
               },
             };
           }
@@ -2212,8 +2212,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       const rWk = await worker.fetch(new Request("https://holosol.xyz/.well-known/x402.json"), TEST_ENV);
       const jWk = (await rWk.json()) as { zeroSdkPlainUrl: { claimEndpoint: string; solanaUsdtAta: string; solanaUsdgAta: string } };
       expect(jWk.zeroSdkPlainUrl.claimEndpoint).toBe("https://holosol.xyz/x402/claim");
-      expect(jWk.zeroSdkPlainUrl.solanaUsdtAta).toBe("8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn");
-      expect(jWk.zeroSdkPlainUrl.solanaUsdgAta).toBe("Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC");
+      expect(jWk.zeroSdkPlainUrl.solanaUsdtAta).toBe("8b9z6sBryaZBSiSV8zrXkKoWdvhYMcksaZemjTXdkaz3");
+      expect(jWk.zeroSdkPlainUrl.solanaUsdgAta).toBe("2LjX6kHhQ6ohhrxLioZqN94jXCS1TeVTRPXseZj3QcRk");
 
       const rMcpGet = await worker.fetch(new Request("https://holosol.xyz/mcp"), TEST_ENV);
       expect(rMcpGet.status).toBe(200);
@@ -3385,7 +3385,7 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
       ["x402:a:0:network", SOLANA_MAINNET_CAIP2],
       ["x402:a:0:asset", USDC_MAINNET_MINT],
       ["x402:a:0:amount", "100"],
-      ["x402:a:0:payTo", "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"],
+      ["x402:a:0:payTo", "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth"],
       ["x402:a:0:timeout", "60"],
     ];
     const metaChunks: Uint8Array[] = [
@@ -6444,8 +6444,8 @@ describe("#392/#395/#396/#397 Zero-SDK 14-chain /x402/claim, /s/:token, 5-call t
               transaction: {
                 message: {
                   accountKeys: [
-                    { pubkey: "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth", signer: true, writable: true },
-                    { pubkey: "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv", signer: false, writable: true },
+                    { pubkey: "ExternalSolPayer111111111111111111111111111", signer: true, writable: true },
+                    { pubkey: "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth", signer: false, writable: true },
                   ],
                   instructions: [],
                 },

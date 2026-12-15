@@ -55,7 +55,7 @@ test("proxy.mjs refuses calls made by web pages", async () => {
 }, 20_000);
 
 test("a snapshot payment cannot be claimed again for credits", async () => {
-  const TREASURY = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv", SIG = "5".repeat(88), SOLANA = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+  const TREASURY = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth", SIG = "5".repeat(88), SOLANA = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
   const data = new Map<string, string>();
   const kv = { get: async (k: string) => data.get(k) ?? null, put: async (k: string, v: string) => { data.set(k, v); }, delete: async (k: string) => { data.delete(k); } };
   const env = { RPC_ORIGIN: "https://holosol.xyz", REPO_AGAVE: "", REPO_IAAS: "", NOFLOWERS_CA: "0x1", ELYSIUM_RPC: "https://ely.test", TREASURY_SOL: TREASURY,

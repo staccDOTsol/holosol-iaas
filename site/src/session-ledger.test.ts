@@ -10,7 +10,7 @@ import {
 } from "./x402";
 
 const KEY = "hs_ledger_fixture_0001";
-const TREASURY = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv";
+const TREASURY = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth";
 const SIG = "5".repeat(88);
 const SECRET = "ab".repeat(32);
 const realFetch = globalThis.fetch, realNow = Date.now;
@@ -1044,7 +1044,7 @@ const mcpCall = async (env: GatewayEnv, sig: string) => {
   const payment = btoa(atob(direct).replace(SIG, sig.repeat(88)));
   const r = await worker.fetch(new Request("https://holosol.xyz/mcp", {
     method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "payment-signature": payment },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "holosol_rpc_call", arguments: { chain: "solana", method: "getBalance", params: ["EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv"] } } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "holosol_rpc_call", arguments: { chain: "solana", method: "getBalance", params: ["331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth"] } } }),
   }), env as unknown as Parameters<typeof worker.fetch>[1]);
   const out = ((await r.json()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } }).result;
   const receipt = r.headers.get("payment-response");

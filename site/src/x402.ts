@@ -254,14 +254,46 @@ export interface GatewayEnv extends FacilitatorEnv {
   RELAY_API_KEY?: string;
   STRIPE_SECRET_KEY?: string;
   MPP_SECRET_KEY?: string;
+  TREASURY_SOL_PREVIOUS?: string;
+  /** Unix time from which TREASURY_SOL takes payments. */
+  TREASURY_SOL_SINCE?: string;
   STRIPE_PROFILE_ID?: string;
   HOLOSOL_TELEMETRY_KV?: TelemetryKvLike;
   FUNNEL_DO?: DurableObjectNamespaceLike;
 }
 
-export const TREASURY_USDC_ATA = "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK";
-export const TREASURY_USDT_ATA = "8VM3gbvNYd9LydmCcdtZwMgPuyLSzRzdeaEavK7SHfYn";
-export const TREASURY_USDG_ATA = "Dibtg6GPVibCrDdX3FEs5gBVQksziGeaVTuSNus4TZLC";
+export const TREASURY_USDC_ATA = "BgfAes9oQmYS6sa2LefzNwdkAA1mwTq9iDZxVDhaxKDZ";
+export const TREASURY_USDT_ATA = "8b9z6sBryaZBSiSV8zrXkKoWdvhYMcksaZemjTXdkaz3";
+export const TREASURY_USDG_ATA = "2LjX6kHhQ6ohhrxLioZqN94jXCS1TeVTRPXseZj3QcRk";
+/**
+ * The treasury is also a wallet in everyday use, so money can reach it that nobody paid for calls.
+ * Only these transfers buy credit:
+ * - to the current treasury, made after it became the treasury
+ * - to the previous one, made up to a day after the switch, for anyone who saved the old address
+ */
+const PREVIOUS_TREASURY_GRACE_SECS = 86_400;
+type TreasuryEnv = Pick<GatewayEnv, "TREASURY_SOL" | "TREASURY_SOL_PREVIOUS" | "TREASURY_SOL_SINCE">;
+export function acceptedSolTreasuries(env: TreasuryEnv, blockTime: number | null | undefined): string[] {
+  const since = Number(env.TREASURY_SOL_SINCE) || 0;
+  const previous = env.TREASURY_SOL_PREVIOUS?.trim();
+  if (since <= 0) return previous ? [] : [env.TREASURY_SOL];
+  if (typeof blockTime !== "number" || !Number.isFinite(blockTime)) return [];
+  const out: string[] = [];
+  if (blockTime >= since) out.push(env.TREASURY_SOL);
+  if (previous && blockTime < since + PREVIOUS_TREASURY_GRACE_SECS) out.push(previous);
+  return out;
+}
+/** A transfer the treasury's own wallet signed is the owner moving money, not a customer paying. */
+export function signedByTreasury(
+  env: TreasuryEnv,
+  keys: Array<string | { pubkey?: string; signer?: boolean }> | undefined
+): boolean {
+  const own = [env.TREASURY_SOL, env.TREASURY_SOL_PREVIOUS?.trim()].filter(Boolean);
+  return (keys ?? []).some((k, i) =>
+    typeof k === "string" ? i === 0 && own.includes(k) : (i === 0 || k.signer === true) && own.includes(k.pubkey ?? ""));
+}
+const OWN_TRANSFER = "This transfer was sent by the treasury's own wallet, so it does not buy credit. Pay from another wallet.";
+
 export const USDT_SOLANA_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 export const USDG_SOLANA_MINT = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH";
 
@@ -1984,7 +2016,7 @@ export async function persistTelemetryToKv(
   }
 }
 
-const TREASURY_LKG_KV_KEY = "treasury:onchain:lkg:v1";
+const TREASURY_LKG_KV_KEY = "treasury:onchain:lkg:v2";
 
 async function loadTreasuryLkgFromKv(env: GatewayEnv): Promise<TreasuryOnchainSnapshot | null> {
   if (!env.HOLOSOL_TELEMETRY_KV) return null;
@@ -2020,7 +2052,7 @@ async function loadTreasuryLkgFromKv(env: GatewayEnv): Promise<TreasuryOnchainSn
 
 /**
  * Ground-truth on-chain treasury settlement probe (60s TTL cache, resolved value ONLY):
- * queries Eimgziy's live mainnet USDC ATA (`GpbdS3gc...`) balance and confirmed tx count,
+ * queries the treasury's live mainnet USDC account balance and confirmed tx count,
  * persisting last-known-good (LKG) snapshot in KV so transient RPC blips NEVER flash $0.0000 / 0 TX.
  */
 export async function probeTreasuryOnchainSettlements(
@@ -2902,7 +2934,7 @@ export async function claimSession(
             preTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
             postTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
           };
-          transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
+          transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string; signer?: boolean }> } };
         } | null;
       };
       let txData: SolanaTxReply | null = null as SolanaTxReply | null;
@@ -2965,6 +2997,10 @@ export async function claimSession(
         };
       }
 
+      if (signedByTreasury(env, txData.result.transaction?.message?.accountKeys)) {
+        return { ok: false, status: 400, error: OWN_TRANSFER, code: "OWN_TRANSFER" };
+      }
+      const treasuries = acceptedSolTreasuries(env, blockTime);
       const staticKeys = (txData.result.transaction?.message?.accountKeys ?? []).map((k) =>
         typeof k === "string" ? k : String(k.pubkey ?? "")
       );
@@ -2986,8 +3022,9 @@ export async function claimSession(
       for (const st of solStables) {
         const matchBal = (b: { accountIndex?: number; owner?: string; mint?: string }) =>
           b.mint === st.mint &&
-          (b.owner === env.TREASURY_SOL ||
-            (typeof b.accountIndex === "number" && allKeys[b.accountIndex] === st.ata));
+          (b.owner
+            ? treasuries.includes(b.owner)
+            : treasuries.includes(env.TREASURY_SOL) && typeof b.accountIndex === "number" && allKeys[b.accountIndex] === st.ata);
         const pre = (meta.preTokenBalances ?? [])
           .filter(matchBal)
           .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
@@ -3005,7 +3042,7 @@ export async function claimSession(
 
       // Also accept toroSOL (Token-2022, 9 dec; post - pre handles 5% T22 transfer fee accurately)
       const matchToroSol = (b: { owner?: string; mint?: string }) =>
-        b.mint === TOROSOL_MINT && b.owner === env.TREASURY_SOL;
+        b.mint === TOROSOL_MINT && treasuries.includes(b.owner ?? "");
       const preToro = (meta.preTokenBalances ?? [])
         .filter(matchToroSol)
         .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
@@ -3020,9 +3057,10 @@ export async function claimSession(
         matchedParts.push("toroSOL");
       }
 
-      const treasuryIdx = allKeys.indexOf(env.TREASURY_SOL);
-      const deltaLamports =
-        treasuryIdx >= 0 ? (meta.postBalances?.[treasuryIdx] ?? 0) - (meta.preBalances?.[treasuryIdx] ?? 0) : 0;
+      const deltaLamports = treasuries.reduce((sum, owner) => {
+        const i = allKeys.indexOf(owner);
+        return i < 0 ? sum : sum + (meta.postBalances?.[i] ?? 0) - (meta.preBalances?.[i] ?? 0);
+      }, 0);
       if (deltaLamports > 0) {
         const solUsd = await getNativeSpotUsdPrice("SOL", nowMs);
         usdCredited += (deltaLamports / 1e9) * solUsd;
@@ -5228,7 +5266,7 @@ async function mintNativeSession(
     : RECORDS_DOWN;
 }
 
-async function verifyAndSettlePayment(
+export async function verifyAndSettlePayment(
   env: GatewayEnv,
   runtime: EdgeRuntime,
   pricing: DynamicPricingSnapshot,
@@ -5373,7 +5411,7 @@ async function verifyAndSettlePayment(
     if (solCandidates.length === 0) {
       return UNCONFIRMED;
     }
-    if (payTo && payTo !== env.TREASURY_SOL) {
+    if (payTo && payTo !== env.TREASURY_SOL && payTo !== env.TREASURY_SOL_PREVIOUS?.trim()) {
       return { ok: false, error: "payTo mismatch" };
     }
     type SolanaTxReply = {
@@ -5387,7 +5425,7 @@ async function verifyAndSettlePayment(
           preTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
           postTokenBalances?: Array<{ accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { amount?: string } }>;
         };
-        transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
+        transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string; signer?: boolean }> } };
       };
     };
     let txData: SolanaTxReply | null = null as SolanaTxReply | null;
@@ -5423,6 +5461,13 @@ async function verifyAndSettlePayment(
     if (meta.err !== null) {
       return { ok: false, error: "Solana transaction not confirmed or failed" };
     }
+    if (signedByTreasury(env, txData.result?.transaction?.message?.accountKeys)) {
+      return { ok: false, error: OWN_TRANSFER };
+    }
+    const treasuries = acceptedSolTreasuries(env, txData.result?.blockTime).filter((t) => !payTo || t === payTo);
+    if (treasuries.length === 0) {
+      return { ok: false, error: "This transfer does not count as a payment: it went to the wrong wallet or was made before that wallet took payments." };
+    }
     const keys = (txData.result?.transaction?.message?.accountKeys ?? []).map((k) =>
       typeof k === "string" ? k : String(k.pubkey ?? "")
     );
@@ -5439,10 +5484,10 @@ async function verifyAndSettlePayment(
 
     if (asset === USDC_MAINNET_MINT) {
       const pre = (meta.preTokenBalances ?? [])
-        .filter((b) => b.owner === env.TREASURY_SOL && b.mint === USDC_MAINNET_MINT)
+        .filter((b) => treasuries.includes(b.owner ?? "") && b.mint === USDC_MAINNET_MINT)
         .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
       const post = (meta.postTokenBalances ?? [])
-        .filter((b) => b.owner === env.TREASURY_SOL && b.mint === USDC_MAINNET_MINT)
+        .filter((b) => treasuries.includes(b.owner ?? "") && b.mint === USDC_MAINNET_MINT)
         .reduce((acc, b) => acc + BigInt(b.uiTokenAmount?.amount ?? "0"), 0n);
       const deltaMicro = post - pre;
       if (deltaMicro < BigInt(quote.usdcMicroAmount)) {
@@ -5452,9 +5497,9 @@ async function verifyAndSettlePayment(
       creditsMinted = Math.max(quote.totalCredits, Math.floor(Number(deltaMicro) / pricing.microUsdcPerCredit));
       usdSettled = Number(deltaMicro) / 1_000_000;
     } else if (asset === NATIVE_SOL_ASSET) {
-      const idx = keys.indexOf(env.TREASURY_SOL);
-      if (idx < 0) return { ok: false, error: "treasury not found in transaction accounts" };
-      const deltaLamports = (meta.postBalances?.[idx] ?? 0) - (meta.preBalances?.[idx] ?? 0);
+      const paid = treasuries.map((t) => keys.indexOf(t)).filter((i) => i >= 0);
+      if (paid.length === 0) return { ok: false, error: "treasury not found in transaction accounts" };
+      const deltaLamports = paid.reduce((sum, i) => sum + (meta.postBalances?.[i] ?? 0) - (meta.preBalances?.[i] ?? 0), 0);
       if (deltaLamports < quote.solLamportsAmount) {
         return { ok: false, error: "SOL transfer delta below required live price" };
       }

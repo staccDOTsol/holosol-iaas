@@ -26,7 +26,7 @@ for (const [name, svc] of Object.entries(services)) describe("signed " + name, (
       return new Response("{}", { status: 503 });
     }) as typeof fetch;
     const env = {
-      RPC_ORIGIN: "https://holosol.xyz", TREASURY_SOL: "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv",
+      RPC_ORIGIN: "https://holosol.xyz", TREASURY_SOL: "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth",
       TREASURY_EVM: "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1", FACILITATOR_URLS: FAC,
     } as unknown as GatewayEnv;
     const rt = createEdgeRuntime(Date.now(), env);

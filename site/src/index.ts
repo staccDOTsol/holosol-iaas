@@ -1370,9 +1370,9 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
 
   const staccReqs = runtime.metrics.stacc.reqs + upstreamStaccReqs;
   const staccChallenges402 = runtime.metrics.stacc.challenges402;
-  // Ground-truth on-chain floor from Eimgziy USDC ATA (GpbdS3gc...) + KV persistence so deploys/colo switches NEVER show 0
-  const staccPaidCalls = Math.max(runtime.metrics.stacc.paidCalls, treasuryOnchain.confirmedTxCount);
-  const staccPaidUsd = Math.max(runtime.metrics.stacc.settledUsd, treasuryOnchain.usdcUsdBalance);
+  // Only recorded payments count. The treasury wallet also holds money that is not Holosol's revenue.
+  const staccPaidCalls = runtime.metrics.stacc.paidCalls;
+  const staccPaidUsd = runtime.metrics.stacc.settledUsd;
 
   let staccDeltaRps = 0;
   if (prevSample) {

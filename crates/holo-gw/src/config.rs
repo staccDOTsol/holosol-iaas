@@ -85,11 +85,11 @@ pub struct GwConfig {
     pub usdc_mint: String,
 
     /// Solana USDC ATA receiving x402 payments
-    #[arg(long, env = "HOLO_PAY_TO_USDC", default_value = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv")]
+    #[arg(long, env = "HOLO_PAY_TO_USDC", default_value = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth")]
     pub pay_to_usdc: String,
 
     /// Solana native SOL pubkey receiving x402 SOL payments
-    #[arg(long, env = "HOLO_PAY_TO_SOL", default_value = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv")]
+    #[arg(long, env = "HOLO_PAY_TO_SOL", default_value = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth")]
     pub pay_to_sol: String,
 
     /// Solana on-chain holo-escrow program ID for batch-settlement vouchers
