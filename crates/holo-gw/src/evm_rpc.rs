@@ -662,8 +662,9 @@ fn is_latest_state_read(req: &JsonRpcRequest) -> bool {
     }
 }
 
-/// Reads `ids` in batches, provider after provider and once more after a rate limit has had time to
-/// refill, then one by one whatever none of them answered.
+/// Reads `ids` in batches, provider after provider, then one by one whatever none of them answered. When
+/// a rate limit was the cause, what the single calls miss gets another batch once it has refilled.
+/// Also returns the time that limit cost.
 async fn dispatch_latest_state_reads(
     state: &Arc<AppState>,
     chain: &str,
@@ -672,7 +673,7 @@ async fn dispatch_latest_state_reads(
     mut ids: Vec<usize>,
 ) -> (Vec<(usize, Value)>, Duration) {
     let mut answers = Vec::with_capacity(ids.len());
-    let mut waited = Duration::ZERO;
+    let mut limited = Duration::ZERO;
     // A caller's dedicated node is never swapped for a shared provider, and the chains of the other
     // Holosol node are left to it.
     let shared = state.evm_local_chains.contains(chain)
@@ -684,29 +685,52 @@ async fn dispatch_latest_state_reads(
         .collect();
     // Those that take the larger batches first.
     providers.sort_by_key(|url| state.evm_batch_limits.get(*url).map_or(0, |l| l.refused));
-    for retry in [false, true] {
-        if retry && !ids.is_empty() {
-            let resting = |url: &&str| state.evm_batch_limits.get(*url)?.rest_until;
-            let Some(rested) = providers.iter().filter_map(resting).min() else {
-                break;
-            };
-            waited = rested.saturating_duration_since(Instant::now());
-            tokio::time::sleep(waited).await;
-        }
-        for url in &providers {
-            if ids.is_empty() {
-                break;
-            }
+    let mut keep = |ids: &mut Vec<usize>, found: Vec<(usize, Value)>| {
+        ids.retain(|i| !found.iter().any(|(j, _)| j == i));
+        answers.extend(found);
+    };
+
+    for url in &providers {
+        if !ids.is_empty() {
             let found = read_in_batches(state, url, reqs, &ids).await;
-            ids.retain(|i| !found.iter().any(|(j, _)| j == i));
-            answers.extend(found);
+            keep(&mut ids, found);
         }
     }
+    let resting = |url: &&str| state.evm_batch_limits.get(*url).is_some_and(|l| l.is_resting());
+    if !ids.is_empty() && providers.iter().any(resting) {
+        let start = Instant::now();
+        let mut found = read_one_by_one(state, chain, upstream_url, reqs, &ids, EVM_BATCH_REST).await;
+        found.retain(|(_, answer)| !is_unanswered(answer));
+        keep(&mut ids, found);
+        if !ids.is_empty() {
+            tokio::time::sleep_until((start + EVM_BATCH_REST).into()).await;
+        }
+        limited = start.elapsed();
+        for url in &providers {
+            if !ids.is_empty() {
+                let found = read_in_batches(state, url, reqs, &ids).await;
+                keep(&mut ids, found);
+            }
+        }
+    }
+    let found = read_one_by_one(state, chain, upstream_url, reqs, &ids, EVM_SINGLE_BUDGET).await;
+    keep(&mut ids, found);
+    (answers, limited)
+}
 
-    let deadline = tokio::time::Instant::now() + EVM_SINGLE_BUDGET;
-    let retries: Vec<_> = ids
-        .into_iter()
-        .map(|i| async move {
+/// Sends `ids` as single calls within `budget`. Those that run out of time get an error.
+async fn read_one_by_one(
+    state: &Arc<AppState>,
+    chain: &str,
+    upstream_url: Option<&str>,
+    reqs: &[JsonRpcRequest],
+    ids: &[usize],
+    budget: Duration,
+) -> Vec<(usize, Value)> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let calls: Vec<_> = ids
+        .iter()
+        .map(|&i| async move {
             let call = dispatch_evm_single(state, chain, upstream_url, &reqs[i]);
             let answer = match tokio::time::timeout_at(deadline, call).await {
                 Ok(r) => parse_evm_body(&r.body),
@@ -719,12 +743,7 @@ async fn dispatch_latest_state_reads(
             (i, answer)
         })
         .collect();
-    let retried: Vec<_> = stream::iter(retries)
-        .buffer_unordered(EVM_SINGLE_CONCURRENCY)
-        .collect()
-        .await;
-    answers.extend(retried);
-    (answers, waited)
+    stream::iter(calls).buffer_unordered(EVM_SINGLE_CONCURRENCY).collect().await
 }
 
 /// Sends `ids` to one provider in batches it accepts and returns the calls it answered.
@@ -773,7 +792,7 @@ async fn read_in_batches(
 /// The batch size to use with a provider, or `None` while it rests or when it refuses batches.
 fn evm_batch_size(state: &AppState, url: &str) -> Option<usize> {
     let limit = state.evm_batch_limits.get(url).map(|l| *l).unwrap_or_default();
-    if limit.rest_until.is_some_and(|t| Instant::now() < t) {
+    if limit.is_resting() {
         return None;
     }
     EVM_BATCH_SIZES.get(limit.refused).copied()
@@ -822,14 +841,40 @@ async fn post_evm_batch(
     let mut reply = read_evm_batch_reply(&body, ids.len(), fleet);
     reply.busy |= limited && reply.answers.is_empty() && !reply.refused;
     if reply.busy {
-        state.evm_batch_limits.entry(url.to_string()).or_default().rest_until =
-            Some(Instant::now() + EVM_BATCH_REST);
-    } else if let Some(mut limit) = state.evm_batch_limits.get_mut(url)
-        && limit.rest_until.is_some_and(|t| t <= Instant::now())
+        state.evm_batch_limits.entry(url.to_string()).or_default().rest(EVM_BATCH_REST);
+    } else if !reply.answers.is_empty()
+        && let Some(mut limit) = state.evm_batch_limits.get_mut(url)
+        && !limit.is_resting()
     {
-        limit.rest_until = None;
+        limit.rests = 0;
     }
     reply
+}
+
+/// Code and lower-case message of a JSON-RPC error, unless it is a revert, which is an answer.
+fn provider_error(answer: &Value) -> Option<(i64, String)> {
+    let err = answer.get("error").filter(|e| !e.is_null())?;
+    let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+    let msg = err.get("message").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    (code != 3 && !msg.contains("revert")).then_some((code, msg))
+}
+
+fn is_batch_refusal(answer: &Value) -> bool {
+    provider_error(answer).is_some_and(|(_, msg)| msg.contains("batch"))
+}
+
+fn is_rate_limited(answer: &Value) -> bool {
+    provider_error(answer).is_some_and(|(code, msg)| {
+        matches!(code, 429 | -32005 | -32007 | -32016)
+            || ["rate limit", "request limit", "too many requests", "capacity", "overloaded"]
+                .iter()
+                .any(|s| msg.contains(s))
+    })
+}
+
+/// The provider never ran the call, so another one may still answer it.
+fn is_unanswered(answer: &Value) -> bool {
+    is_rate_limited(answer) || provider_error(answer).is_some_and(|(code, _)| code == -32603)
 }
 
 /// Sorts a provider's reply into answers, a refusal of the batch itself and a rate limit. A failed call is
@@ -845,26 +890,15 @@ fn read_evm_batch_reply(body: &[u8], len: usize, fleet: bool) -> EvmBatchReply {
     let mut batch_error = false;
     let mut seen = vec![false; len];
     for item in items {
-        if let Some(err) = item.get("error").filter(|e| !fleet && !e.is_null()) {
-            let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-            let msg = err.get("message").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-            let reverted = code == 3 || msg.contains("revert");
-            if !reverted && msg.contains("batch") {
-                batch_error = true;
-                continue;
-            }
-            let busy = matches!(code, 429 | -32005 | -32007 | -32016)
-                || ["rate limit", "request limit", "too many requests", "capacity", "overloaded"]
-                    .iter()
-                    .any(|s| msg.contains(s));
-            if !reverted && busy {
-                reply.busy = true;
-                continue;
-            }
-            if !reverted && code == -32603 {
-                continue;
-            }
-        } else if item.get("result").is_none() && item.get("error").is_none() {
+        if !fleet && is_batch_refusal(&item) {
+            batch_error = true;
+            continue;
+        }
+        if !fleet && is_unanswered(&item) {
+            reply.busy |= is_rate_limited(&item);
+            continue;
+        }
+        if item.get("result").is_none() && item.get("error").is_none() {
             continue;
         }
         let slot = item.get("id").and_then(Value::as_u64).map(|n| n as usize);
@@ -1699,6 +1733,13 @@ mod tests {
     async fn spawn_batch_upstream(
         reply: fn(&[Value]) -> (StatusCode, Value),
     ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        spawn_upstream(reply, echo).await
+    }
+
+    async fn spawn_upstream(
+        reply: fn(&[Value]) -> (StatusCode, Value),
+        single: fn(&Value) -> Value,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
         let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
         let log = seen.clone();
         let app = Router::new().route(
@@ -1711,7 +1752,7 @@ mod tests {
                             let (status, v) = reply(calls);
                             (status, Json(v))
                         }
-                        None => (StatusCode::OK, Json(echo(&body))),
+                        None => (StatusCode::OK, Json(single(&body))),
                     }
                 }
             }),
@@ -1923,27 +1964,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evm_batch_waits_for_a_rate_limit_to_refill() {
+    async fn evm_batch_returns_once_a_rate_limit_has_refilled() {
+        fn limited(call: &Value) -> Value {
+            let error = json!({ "code": -32005, "message": "Rate limit exceeded" });
+            json!({ "jsonrpc": "2.0", "id": call["id"], "error": error })
+        }
         static CALLS: AtomicU64 = AtomicU64::new(0);
-        let (url, seen) = spawn_batch_upstream(|calls| {
-            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
-                let error = json!({ "code": -32005, "message": "Rate limit exceeded" });
-                let all = calls.iter().map(|c| json!({ "jsonrpc": "2.0", "id": c["id"], "error": error }));
-                return (StatusCode::TOO_MANY_REQUESTS, all.collect());
-            }
-            (StatusCode::OK, calls.iter().map(echo).collect())
-        })
+        // The first batch is refused. Of the single calls only the first ten addresses get through.
+        let (url, seen) = spawn_upstream(
+            |calls| match CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => (StatusCode::TOO_MANY_REQUESTS, calls.iter().map(limited).collect()),
+                _ => (StatusCode::OK, calls.iter().map(echo).collect()),
+            },
+            |call| if call["params"][0].as_str().unwrap().len() == 3 { echo(call) } else { limited(call) },
+        )
         .await;
         let (app, state) = build_test_app(&format!("ethereum={url}"));
         let (key, _) = state.credit_wallet("wallet_batch_refill", 10_000);
         let calls: Vec<Value> = (0..40).map(|i| balance(json!(i), &format!("0x{i}"))).collect();
         let (headers, out) = send_batch(&app, &key, &calls).await;
         assert!(calls.iter().zip(&out).all(|(c, o)| o["id"] == c["id"] && o["result"] == echo(c)["result"]));
+        assert_eq!(batches(&seen), [40, 30], "only what the single calls missed is batched again");
+        assert_eq!(singles(&seen).len(), 40);
         let charged: u64 =
             headers.get("x-holosol-actual-credits").unwrap().to_str().unwrap().parse().unwrap();
-        assert!(charged < 40 + 80, "the two second wait is not billed, got {charged}");
-        assert_eq!(batches(&seen), [40, 40]);
-        assert!(singles(&seen).is_empty(), "a rate limit is waited out, not met with more calls");
+        assert!(charged < 40 + 80, "the time lost to the limit is not billed, got {charged}");
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 
