@@ -8,14 +8,16 @@ mod grpc_server;
 mod http_rpc;
 mod router;
 mod session_charge;
+mod snapshots;
 mod state;
 mod stream_http;
 mod stream_hub;
 mod sweeper;
+mod wares;
 mod ws_rpc;
 
 use axum::{
-    Router,
+    Router, middleware,
     routing::{get, post},
 };
 use clap::Parser;
@@ -46,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
     state.clone().spawn_peer_sync_loop();
     state.stream_hub.clone().spawn_background_loops(state.clone());
     sweeper::spawn_voucher_sweeper(state.clone());
+    wares::spawn_wares_loop(state.clone());
 
     // Spawn Yellowstone Dragon's Mouth HTTP/2 gRPC server on HOLO_GRPC_BIND
     if !grpc_bind.trim().is_empty() && !grpc_bind.eq_ignore_ascii_case("disabled") {
@@ -59,9 +62,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let app = Router::new()
-        // Unified Solana RPC HTTP (POST /) & WebSocket (GET / + GET /ws) on one single domain!
-        .route("/", post(http_rpc::handle_rpc_post).get(ws_rpc::handle_ws_upgrade))
-        .route("/ws", get(ws_rpc::handle_ws_upgrade))
+        // Unified Solana RPC HTTP (POST /), WebSocket (GET / Upgrade), & Plain GET/HEAD Discovery on one domain!
+        .route(
+            "/",
+            post(http_rpc::handle_rpc_post)
+                .get(ws_rpc::handle_ws_upgrade)
+                .head(ws_rpc::handle_ws_upgrade),
+        )
+        .route(
+            "/ws",
+            get(ws_rpc::handle_ws_upgrade).head(ws_rpc::handle_ws_upgrade),
+        )
         // Multi-chain EVM JSON-RPC 2.0 over x402 v2 (`elysium`, `base`, `ethereum`, `hyperevm`, `arbitrum`, ...)
         .route("/evm/{chain}", post(evm_rpc::handle_evm_rpc_post))
         .route("/evm/{chain}/health", get(evm_rpc::handle_evm_health))
@@ -81,7 +92,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/.well-known/x402.json", get(http_rpc::handle_pricing))
         .route("/x402/pricing", get(http_rpc::handle_pricing))
         .route("/x402/session", post(http_rpc::handle_session_topup))
-        // Trusted first-party per-call session billing (disabled unless HOLOSOL_APP_CHARGE_TOKEN is set)
         .route("/x402/session/charge", post(session_charge::handle_session_charge))
         .route("/x402/ws-ticket", post(http_rpc::handle_ws_ticket))
         .route("/x402/grpc-auth", post(grpc_auth::handle_grpc_ext_authz).get(grpc_auth::handle_grpc_ext_authz))
@@ -89,6 +99,31 @@ async fn main() -> anyhow::Result<()> {
         .route("/x402/nodes/{node_id}", get(cherry::get_node))
         .route("/x402/nodes/{node_id}/bind", post(cherry::bind_node_ready))
         .route("/x402/vouchers", get(http_rpc::handle_list_vouchers))
+        // Solana mainnet genesis & x402-monetized compact snapshot streaming (:8899 & HTTPS)
+        .route(
+            "/genesis.tar.bz2",
+            get(snapshots::handle_genesis).head(snapshots::handle_genesis),
+        )
+        .route(
+            "/snapshot.tar.bz2",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/snapshot.tar.zst",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/incremental-snapshot.tar.bz2",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/incremental-snapshot.tar.zst",
+            get(snapshots::handle_snapshot_alias).head(snapshots::handle_snapshot_alias),
+        )
+        .route(
+            "/snapshots/{filename}",
+            get(snapshots::handle_snapshot_named).head(snapshots::handle_snapshot_named),
+        )
         // Health, telemetry, internal peer CRDT sync, and admin API key bootstrap
         .route("/health", get(http_rpc::handle_health))
         .route("/metrics", get(http_rpc::handle_metrics))
@@ -97,7 +132,12 @@ async fn main() -> anyhow::Result<()> {
             get(http_rpc::handle_internal_sync_get).post(http_rpc::handle_internal_sync_post),
         )
         .route("/admin/keys", post(http_rpc::handle_admin_mint_key))
+        .fallback(snapshots::handle_root_snapshot_fallback)
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            wares::wares_headers_middleware,
+        ))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

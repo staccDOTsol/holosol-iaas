@@ -9,18 +9,19 @@ use crate::{
     facilitator::{
         build_node_deploy_payment_required, outcome_to_payment_response, verify_and_settle,
     },
+    http_rpc::{RpcQuery, extract_api_key, extract_payment_header},
     state::{AppState, DedicatedNodeRecord},
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use holo_common::{
     evm::SUPPORTED_DEDICATED_CHAINS,
     x402::{
-        HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE, PaymentPayload,
+        HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, PaymentPayload,
         decode_header_json, encode_header_json,
     },
 };
@@ -108,10 +109,17 @@ pub async fn deploy_node(
     let (owner_wallet, api_key) = if is_admin {
         let (k, _) = state.credit_wallet("admin", 1_000_000);
         ("admin".to_string(), k)
-    } else if let Some(sig_hdr) = headers
-        .get(HEADER_PAYMENT_SIGNATURE)
-        .and_then(|v| v.to_str().ok())
-    {
+    } else if let Some(sig_res) = extract_payment_header(&headers) {
+        let sig_hdr = match sig_res {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid PAYMENT-SIGNATURE: {e}") })),
+                )
+                    .into_response();
+            }
+        };
         let payload: PaymentPayload = match decode_header_json(sig_hdr) {
             Ok(p) => p,
             Err(e) => {
@@ -143,7 +151,7 @@ pub async fn deploy_node(
                 let pr = build_node_deploy_payment_required(&state, &chain, &req.region, &req.plan);
                 let mut resp = (
                     StatusCode::PAYMENT_REQUIRED,
-                    Json(json!({ "error": e, "paymentRequired": pr })),
+                    Json(json!({ "error": e, "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "nodes") })),
                 )
                     .into_response();
                 if let Ok(enc) = encode_header_json(&pr)
@@ -158,7 +166,7 @@ pub async fn deploy_node(
         let pr = build_node_deploy_payment_required(&state, &chain, &req.region, &req.plan);
         let mut resp = (
             StatusCode::PAYMENT_REQUIRED,
-            Json(json!({ "error": "PAYMENT-SIGNATURE header required", "paymentRequired": pr })),
+            Json(json!({ "error": "PAYMENT-SIGNATURE header required", "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "nodes") })),
         )
             .into_response();
         if let Ok(enc) = encode_header_json(&pr)
@@ -169,22 +177,52 @@ pub async fn deploy_node(
         return resp;
     };
 
+    let prefix = req.hostname_prefix.as_deref().unwrap_or("holosol");
+    if !is_valid_hostname_prefix(prefix) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid hostnamePrefix (must be 1..=24 lowercase [a-z0-9-])" })),
+        )
+            .into_response();
+    }
+    if !is_valid_slug(&req.region) || !is_valid_slug(&req.plan) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid region or plan slug" })),
+        )
+            .into_response();
+    }
+    if let Some(ref wg) = req.wireguard_client_pubkey
+        && !is_valid_wg_pubkey(wg)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid wireguardClientPubkey (must be 44-char base64 WireGuard public key)" })),
+        )
+            .into_response();
+    }
+
     let node_id = format!("holo-ded-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let hostname = format!(
-        "{}-{}",
-        req.hostname_prefix.as_deref().unwrap_or("holosol"),
-        &node_id[9..]
-    );
+    let hostname = format!("{prefix}-{}", &node_id[9..]);
     let now = chrono::Utc::now().timestamp();
     let expires = now + 30 * 86_400;
 
-    let cloud_init = render_dedicated_cloud_init(
+    let cloud_init_secret = render_dedicated_cloud_init(
         &chain,
         &hostname,
         &state.cfg.vlan_snapshot_url,
         &state.cfg.public_url,
         &node_id,
         &state.cfg.admin_secret,
+        req.wireguard_client_pubkey.as_deref(),
+    );
+    let cloud_init_preview = render_dedicated_cloud_init(
+        &chain,
+        &hostname,
+        &state.cfg.vlan_snapshot_url,
+        &state.cfg.public_url,
+        &node_id,
+        "<REDACTED_ADMIN_SECRET>",
         req.wireguard_client_pubkey.as_deref(),
     );
 
@@ -200,7 +238,7 @@ pub async fn deploy_node(
                 &chain,
                 &hostname,
                 &req,
-                &cloud_init,
+                &cloud_init_secret,
             )
             .await
             {
@@ -212,7 +250,7 @@ pub async fn deploy_node(
                     warn!(node_id = %node_id, error = %e, "Cherry API call failed");
                     return (
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({ "error": format!("Cherry provisioning failed: {e}") })),
+                        Json(json!({ "error": "Cherry provisioning failed" })),
                     )
                         .into_response();
                 }
@@ -265,7 +303,7 @@ pub async fn deploy_node(
             node: record,
             api_key,
             provisioning_mode: prov_mode,
-            cloud_init_preview: cloud_init,
+            cloud_init_preview,
         }),
     )
         .into_response();
@@ -277,17 +315,63 @@ pub async fn deploy_node(
     resp
 }
 
+fn is_valid_hostname_prefix(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 24
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+fn is_valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_wg_pubkey(s: &str) -> bool {
+    s.len() == 44
+        && s.ends_with('=')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
 pub async fn get_node(
     State(state): State<Arc<AppState>>,
     Path(node_id): Path<String>,
+    Query(query): Query<RpcQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    let is_admin = headers
+        .get("x-admin-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s == state.cfg.admin_secret)
+        .unwrap_or(false);
+    let caller_key = extract_api_key(&headers, &query);
     match state.dedicated_nodes.get(&node_id) {
-        Some(rec) => (StatusCode::OK, Json(rec.value().clone())).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("node {node_id} not found") })),
-        )
-            .into_response(),
+        Some(rec) => {
+            if !is_admin && caller_key.as_deref() != Some(rec.owner_api_key.as_str()) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "unauthorized" })),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, Json(rec.value().clone())).into_response()
+        }
+        None => {
+            if !is_admin && caller_key.is_none() {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "unauthorized" })),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "node not found" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -575,6 +659,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+
+    #[tokio::test]
+    async fn cherry_security_redacts_admin_secret_validates_inputs_and_gates_get_node() {
+        use axum::routing::get;
+        let state = test_state();
+        let app = Router::new()
+            .route("/x402/nodes", post(deploy_node))
+            .route("/x402/nodes/{node_id}", get(get_node))
+            .with_state(state.clone());
+
+        // 1. Shell-injection hostnamePrefix rejected with 400
+        let bad_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/x402/nodes")
+                    .header("content-type", "application/json")
+                    .header("x-admin-secret", "test-admin")
+                    .body(axum::body::Body::from(r#"{"hostnamePrefix":"foo;rm -rf /"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Shell-injection wireguardClientPubkey rejected with 400
+        let bad_wg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/x402/nodes")
+                    .header("content-type", "application/json")
+                    .header("x-admin-secret", "test-admin")
+                    .body(axum::body::Body::from(r#"{"wireguardClientPubkey":"abc;id"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_wg.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid deploy redacts admin_secret in cloudInitPreview
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/x402/nodes")
+                    .header("content-type", "application/json")
+                    .header("x-admin-secret", "test-admin")
+                    .body(axum::body::Body::from(r#"{"hostnamePrefix":"leaf-us"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        let preview = val["cloudInitPreview"].as_str().unwrap();
+        assert!(!preview.contains("test-admin"), "admin_secret leaked in preview!");
+        assert!(preview.contains("<REDACTED_ADMIN_SECRET>"));
+
+        let node_id = val["node"]["nodeId"].as_str().unwrap();
+        let owner_key = val["apiKey"].as_str().unwrap();
+
+        // 4. Unauthenticated GET /x402/nodes/{node_id} returns 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/x402/nodes/{node_id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Wrong API key returns 401
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/x402/nodes/{node_id}"))
+                    .header("x-api-key", "hk_wrong")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Owner API key returns 200
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/x402/nodes/{node_id}"))
+                    .header("x-api-key", owner_key)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }
 }

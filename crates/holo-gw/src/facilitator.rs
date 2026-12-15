@@ -12,6 +12,127 @@ use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 use tracing::{info, warn};
 
+pub const PAYAI_FACILITATOR_URL: &str = "https://facilitator.payai.network";
+pub const PAYAI_SOLANA_FEE_PAYER: &str = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+pub const BASE_MAINNET_CAIP2: &str = "eip155:8453";
+pub const BASE_USDC_ADDRESS: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+pub const HOLOSOL_ICON_PNG: &str = "https://holosol.xyz/hx402-logo.png";
+pub const X402_EXPOSE_HEADERS: &str = "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Claim, X-Holosol-Trial-Url, X-Holosol-Trial-Header, Link";
+
+/// OpenRPC 1.4.1 discovery document returned FREE (`HTTP 200`) for `method: "rpc.discover"`.
+pub fn build_openrpc_discover_doc(public_url: &str, chain_slug: Option<&str>) -> Value {
+    let base = public_url.trim_end_matches('/');
+    let server_url = match chain_slug {
+        Some(c) => format!("{base}/evm/{c}"),
+        None => format!("{base}/"),
+    };
+    let methods = if let Some(c) = chain_slug {
+        json!([
+            {"name": "rpc.discover", "summary": "Return OpenRPC 1.4.1 service discovery document (free)", "params": [], "result": {"name": "OpenRPC", "schema": {"type": "object"}}},
+            {"name": "eth_chainId", "summary": format!("Return EVM chain ID for {c}"), "params": [], "result": {"name": "chainId", "schema": {"type": "string"}}},
+            {"name": "eth_blockNumber", "summary": format!("Return latest block number on {c} (x402 v2)"), "params": [], "result": {"name": "blockNumber", "schema": {"type": "string"}}},
+            {"name": "eth_getLogs", "summary": format!("Uncapped EVM log query on {c} (x402 v2)"), "params": [{"name": "filter", "required": true, "schema": {"type": "object"}}], "result": {"name": "logs", "schema": {"type": "array"}}},
+            {"name": "eth_call", "summary": format!("Execute read-only EVM call on {c} (x402 v2)"), "params": [{"name": "tx", "required": true, "schema": {"type": "object"}}], "result": {"name": "data", "schema": {"type": "string"}}}
+        ])
+    } else {
+        json!([
+            {"name": "rpc.discover", "summary": "Return OpenRPC 1.4.1 service discovery document (free)", "params": [], "result": {"name": "OpenRPC", "schema": {"type": "object"}}},
+            {"name": "getSlot", "summary": "Return current Solana slot (x402 v2)", "params": [], "result": {"name": "slot", "schema": {"type": "integer"}}},
+            {"name": "getBalance", "summary": "Return SOL balance in lamports (x402 v2)", "params": [{"name": "pubkey", "required": true, "schema": {"type": "string"}}], "result": {"name": "balance", "schema": {"type": "object"}}},
+            {"name": "getMultipleAccounts", "summary": "Uncapped multi-account fetch (x402 v2)", "params": [{"name": "pubkeys", "required": true, "schema": {"type": "array", "items": {"type": "string"}}}], "result": {"name": "accounts", "schema": {"type": "object"}}},
+            {"name": "getProgramAccounts", "summary": "Singleflight + SWR program account scan (x402 v2)", "params": [{"name": "programId", "required": true, "schema": {"type": "string"}}], "result": {"name": "accounts", "schema": {"type": "array"}}}
+        ])
+    };
+    json!({
+        "openrpc": "1.4.1",
+        "info": {
+            "title": "Holosol Bare-Metal 14-Chain SuperRPC",
+            "version": "2.1.0",
+            "description": "Sovereign bare-metal Solana and 13-chain EVM JSON-RPC over x402 v2."
+        },
+        "servers": [
+            { "name": chain_slug.unwrap_or("solana-mainnet"), "url": server_url }
+        ],
+        "methods": methods
+    })
+}
+
+pub fn clamp_desc_500(s: String) -> String {
+    if s.chars().count() <= 500 {
+        s
+    } else {
+        let mut out: String = s.chars().take(497).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+pub fn build_rpc_bazaar_extension(resource_path: &str) -> Value {
+    let is_get = resource_path.starts_with("/snapshot")
+        || resource_path.starts_with("/incremental-snapshot")
+        || resource_path.ends_with(".tar.bz2")
+        || resource_path.ends_with(".tar.zst");
+    if is_get {
+        return json!({
+            "info": {
+                "input": { "type": "http", "method": "GET" },
+                "output": { "type": "json", "example": { "status": "ok" } }
+            },
+            "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "object",
+                        "properties": {
+                            "type": { "type": "string", "const": "http" },
+                            "method": { "type": "string", "enum": ["GET", "HEAD"] }
+                        },
+                        "required": ["type", "method"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["input"]
+            }
+        });
+    }
+    let is_evm = resource_path.starts_with("/evm/");
+    let default_method = if is_evm { "eth_blockNumber" } else { "getSlot" };
+    let example_res: Value = if is_evm { json!("0x1") } else { json!(481000000) };
+    json!({
+        "info": {
+            "input": {
+                "type": "http",
+                "method": "POST",
+                "bodyType": "json",
+                "body": { "jsonrpc": "2.0", "id": 1, "method": default_method, "params": [] }
+            },
+            "output": {
+                "type": "json",
+                "example": { "jsonrpc": "2.0", "id": 1, "result": example_res }
+            }
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {
+                    "type": "object",
+                    "properties": {
+                        "type": { "type": "string", "const": "http" },
+                        "method": { "type": "string", "enum": ["POST"] },
+                        "bodyType": { "type": "string", "enum": ["json"] },
+                        "body": { "type": "object" }
+                    },
+                    "required": ["type", "method", "bodyType", "body"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["input"]
+        }
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct SettlementOutcome {
     pub api_key: String,
@@ -22,12 +143,12 @@ pub struct SettlementOutcome {
     pub credits_remaining: u64,
 }
 
-/// Builds a multi-chain x402 v2 `PaymentRequired` challenge accepting:
-/// 1. Solana USDC `batch-settlement` (off-chain Ed25519 voucher, sub-ms!)
-/// 2. Solana SOL  `batch-settlement`
-/// 3. Solana USDC `exact` (session top-up w/ local feePayer sponsorship)
-/// 4. Solana SOL  `exact` (session top-up)
-/// 5. Elysium `eip155:99901` `NOFLOWERS` (`0xF761f24d99Df4717DE6ba8d5543b39440a6B726b`) `exact`
+/// Builds a stock-client-safe multi-chain x402 v2 `PaymentRequired` challenge accepting:
+/// 0. Solana USDC `exact` via PayAI facilitator ($0.0001 / 100 micro-USDC min, 0 SOL gas)
+/// 1. Base `eip155:8453` USDC `exact` via PayAI facilitator ($0.0001 / 100 micro-USDC min)
+/// 2. Elysium `eip155:99901` `NOFLOWERS` `exact` via `holosol-native` (tail rail)
+/// Note: `batch-settlement` vouchers and bulk session top-ups stay off per-call 402 `accepts[]`
+/// (bulk top-ups live on `/x402/claim` and `/x402/session`; `verify_and_settle` still accepts them).
 pub fn build_rpc_payment_required(
     state: &AppState,
     resource_path: &str,
@@ -37,12 +158,8 @@ pub fn build_rpc_payment_required(
 ) -> PaymentRequired {
     let cfg = &state.cfg;
     let url = format!("{}{}", cfg.public_url.trim_end_matches('/'), resource_path);
-    let usdc_call_amount = credits_required.saturating_mul(cfg.micro_usdc_per_credit);
-    let sol_call_amount = credits_required.saturating_mul(cfg.lamports_per_credit);
-
+    let usdc_call_amount = credits_required.saturating_mul(cfg.micro_usdc_per_credit).max(100);
     let session_credits = cfg.session_topup_credits.max(credits_required);
-    let usdc_session_amount = session_credits.saturating_mul(cfg.micro_usdc_per_credit);
-    let sol_session_amount = session_credits.saturating_mul(cfg.lamports_per_credit);
 
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let now_rfc3339 = chrono::Utc::now().to_rfc3339();
@@ -60,71 +177,41 @@ pub fn build_rpc_payment_required(
         error: error_msg,
         resource: ResourceInfo {
             url: url.clone(),
-            description,
+            description: clamp_desc_500(description),
             mime_type: "application/json".into(),
+            icon_url: Some(HOLOSOL_ICON_PNG.into()),
         },
         accepts: vec![
-            // 1. Sub-ms per-call Solana USDC voucher (batch-settlement)
+            // 0. Stock-client primary: Solana USDC `exact` via PayAI facilitator ($0.0001, 0 SOL gas)
             PaymentRequirements {
-                scheme: "batch-settlement".into(),
+                scheme: "exact".into(),
                 network: cfg.solana_network.clone(),
                 amount: usdc_call_amount.to_string(),
                 asset: cfg.usdc_mint.clone(),
                 pay_to: cfg.pay_to_usdc.clone(),
-                max_timeout_seconds: 30,
-                extra: Some(json!({
-                    "escrowProgram": cfg.escrow_program,
-                    "credits": credits_required,
-                    "symbol": "USDC",
-                    "decimals": 6,
-                })),
-            },
-            // 2. Sub-ms per-call Solana native SOL voucher (batch-settlement)
-            PaymentRequirements {
-                scheme: "batch-settlement".into(),
-                network: cfg.solana_network.clone(),
-                amount: sol_call_amount.to_string(),
-                asset: NATIVE_SOL_ASSET.into(),
-                pay_to: cfg.pay_to_sol.clone(),
-                max_timeout_seconds: 30,
-                extra: Some(json!({
-                    "escrowProgram": cfg.escrow_program,
-                    "credits": credits_required,
-                    "symbol": "SOL",
-                    "decimals": 9,
-                })),
-            },
-            // 3. Solana USDC `exact` session top-up (feePayer sponsored by Holosol!)
-            PaymentRequirements {
-                scheme: "exact".into(),
-                network: cfg.solana_network.clone(),
-                amount: usdc_session_amount.to_string(),
-                asset: cfg.usdc_mint.clone(),
-                pay_to: cfg.pay_to_usdc.clone(),
                 max_timeout_seconds: 60,
                 extra: Some(json!({
-                    "feePayer": state.fee_payer_pubkey,
-                    "mintSessionCredits": session_credits,
-                    "symbol": "USDC",
-                    "decimals": 6,
+                    "feePayer": PAYAI_SOLANA_FEE_PAYER,
+                    "facilitator": PAYAI_FACILITATOR_URL,
+                    "credits": credits_required,
                 })),
             },
-            // 4. Solana SOL `exact` session top-up
+            // 1. Stock-client primary EVM: Base (eip155:8453) USDC `exact` via PayAI facilitator ($0.0001)
             PaymentRequirements {
                 scheme: "exact".into(),
-                network: cfg.solana_network.clone(),
-                amount: sol_session_amount.to_string(),
-                asset: NATIVE_SOL_ASSET.into(),
-                pay_to: cfg.pay_to_sol.clone(),
+                network: BASE_MAINNET_CAIP2.into(),
+                amount: usdc_call_amount.to_string(),
+                asset: BASE_USDC_ADDRESS.into(),
+                pay_to: cfg.pay_to_evm.clone(),
                 max_timeout_seconds: 60,
                 extra: Some(json!({
-                    "feePayer": state.fee_payer_pubkey,
-                    "mintSessionCredits": session_credits,
-                    "symbol": "SOL",
-                    "decimals": 9,
+                    "name": "USD Coin",
+                    "version": "2",
+                    "facilitator": PAYAI_FACILITATOR_URL,
+                    "credits": credits_required,
                 })),
             },
-            // 5. Elysium (99901) NOFLOWERS ERC-20 `exact` session top-up
+            // 2. Tail rail: Elysium (99901) NOFLOWERS ERC-20 `exact` via holosol-native
             PaymentRequirements {
                 scheme: "exact".into(),
                 network: cfg.elysium_network.clone(),
@@ -133,15 +220,15 @@ pub fn build_rpc_payment_required(
                 pay_to: cfg.pay_to_evm.clone(),
                 max_timeout_seconds: 120,
                 extra: Some(json!({
-                    "rpcUrl": cfg.elysium_rpc,
+                    "name": "NOFLOWERS",
+                    "version": "1",
+                    "facilitator": "holosol-native",
                     "mintSessionCredits": session_credits,
-                    "symbol": "NOFLOWERS",
-                    "decimals": 18,
-                    "settlementMode": "erc20_transfer_receipt",
                 })),
             },
         ],
         extensions: Some(json!({
+            "bazaar": build_rpc_bazaar_extension(resource_path),
             "sign-in-with-x": {
                 "info": {
                     "domain": domain,
@@ -149,16 +236,28 @@ pub fn build_rpc_payment_required(
                     "version": "1",
                     "nonce": nonce,
                     "issuedAt": now_rfc3339,
-                    "statement": "Sign in to spend your prepaid Holosol RPC credits"
+                    "statement": "Holosol RPC credits"
                 },
                 "supportedChains": [
                     { "chainId": cfg.solana_network, "type": "ed25519" },
+                    { "chainId": BASE_MAINNET_CAIP2, "type": "eip191" },
                     { "chainId": cfg.elysium_network, "type": "eip191" }
                 ]
             },
-            "agentGuide": build_agent_guide(state)
+            "agentGuide": build_compact_agent_guide(state)
         })),
     }
+}
+
+/// Compact agent guide embedded in HTTP `PAYMENT-REQUIRED` headers so base64 size stays
+/// strictly <= 6,144 B (full verbose guide remains on `GET /.well-known/x402.json` and `/x402/pricing`).
+pub fn build_compact_agent_guide(state: &AppState) -> Value {
+    let base = state.cfg.public_url.trim_end_matches('/');
+    json!({
+        "evmRpc": format!("{base}/evm/{{chain}}"),
+        "claim": "https://holosol.xyz/x402/claim",
+        "x402": "https://holosol.xyz/.well-known/x402.json"
+    })
 }
 
 /// Self-describing machine-readable instructions embedded in EVERY 402 reply,
@@ -338,8 +437,9 @@ pub fn build_node_deploy_payment_required(
         error: Some("PAYMENT-SIGNATURE header is required to provision dedicated Cherry node".into()),
         resource: ResourceInfo {
             url,
-            description: format!("30-day dedicated Holosol {chain} Cherry node ({plan} in {region})"),
+            description: clamp_desc_500(format!("30-day dedicated Holosol {chain} Cherry node ({plan} in {region})")),
             mime_type: "application/json".into(),
+            icon_url: Some(HOLOSOL_ICON_PNG.into()),
         },
         accepts: vec![
             PaymentRequirements {
@@ -423,21 +523,44 @@ pub async fn verify_and_settle(
     let scheme = payload.accepted.scheme.as_str();
     let network = payload.accepted.network.as_str();
 
-    let outcome = match (scheme, network) {
-        ("batch-settlement", n) if n == state.cfg.solana_network => {
-            settle_solana_voucher(state, payload, credits_to_charge)?
-        }
-        ("exact", n) if n == state.cfg.solana_network => {
-            settle_solana_exact(state, payload, credits_to_charge, override_min_usdc).await?
-        }
-        ("exact", n) if n == state.cfg.elysium_network => {
-            settle_elysium_noflowers(state, payload, credits_to_charge, override_min_usdc).await?
-        }
-        _ => {
-            return Err(format!(
-                "unsupported x402 scheme={} network={}",
-                scheme, network
-            ));
+    let acc_fac = payload
+        .accepted
+        .extra
+        .as_ref()
+        .and_then(|e| e.get("facilitator"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let acc_fee_payer = payload
+        .accepted
+        .extra
+        .as_ref()
+        .and_then(|e| e.get("feePayer"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let use_payai = scheme == "exact"
+        && (network == BASE_MAINNET_CAIP2
+            || acc_fac.contains("payai.network")
+            || acc_fee_payer == PAYAI_SOLANA_FEE_PAYER);
+
+    let outcome = if use_payai {
+        settle_via_payai(state, payload, credits_to_charge, override_min_usdc).await?
+    } else {
+        match (scheme, network) {
+            ("batch-settlement", n) if n == state.cfg.solana_network => {
+                settle_solana_voucher(state, payload, credits_to_charge)?
+            }
+            ("exact", n) if n == state.cfg.solana_network => {
+                settle_solana_exact(state, payload, credits_to_charge, override_min_usdc).await?
+            }
+            ("exact", n) if n == state.cfg.elysium_network => {
+                settle_elysium_noflowers(state, payload, credits_to_charge, override_min_usdc).await?
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported x402 scheme={} network={}",
+                    scheme, network
+                ));
+            }
         }
     };
 
@@ -575,7 +698,9 @@ async fn settle_solana_exact(
         .map_err(|e| format!("Solana tx signature verification failed: {e}"))?;
 
     // If gateway is designated feePayer in account_keys[0], co-sign slot 0!
-    if decoded.account_keys.first() == Some(&sponsor_pk) && decoded.signatures[0] == [0u8; 64] {
+    if decoded.account_keys.first() == Some(&sponsor_pk)
+        && decoded.signatures.first() == Some(&[0u8; 64])
+    {
         decoded
             .cosign_as_fee_payer(&state.fee_payer_key)
             .map_err(|e| format!("feePayer co-sign failed: {e}"))?;
@@ -610,7 +735,11 @@ async fn settle_solana_exact(
         .verify_payment_instruction(pay_to, min_required, is_spl)
         .map_err(|e| format!("payment instruction check failed: {e}"))?;
 
-    let tx_sig = bs58::encode(decoded.signatures[0]).into_string();
+    let first_sig = decoded
+        .signatures
+        .first()
+        .ok_or_else(|| "Solana tx missing signature".to_string())?;
+    let tx_sig = bs58::encode(first_sig).into_string();
     if state.settled_txs.contains_key(&tx_sig) {
         return Err(format!("Solana tx {tx_sig} already redeemed"));
     }
@@ -631,11 +760,17 @@ async fn settle_solana_exact(
             .json(&rpc_body)
             .send()
             .await
-            .map_err(|e| format!("local facilitator sendTransaction failed: {e}"))?;
+            .map_err(|e| {
+                warn!(error = %e, "local facilitator sendTransaction failed");
+                "local facilitator sendTransaction failed".to_string()
+            })?;
         let val: Value = resp
             .json()
             .await
-            .map_err(|e| format!("local facilitator bad JSON: {e}"))?;
+            .map_err(|e| {
+                warn!(error = %e, "local facilitator bad JSON");
+                "local facilitator returned invalid JSON".to_string()
+            })?;
         if let Some(err) = val.get("error") {
             return Err(format!("Solana settlement tx rejected by Bank: {err}"));
         }
@@ -729,9 +864,13 @@ pub fn verify_erc20_transfer_receipt(
             if t0 != ERC20_TRANSFER_TOPIC0 || t2 != expected_to_topic {
                 continue;
             }
-            // Enforce canonical 32-byte topic for `from` address as well
+            // Enforce canonical 32-byte ASCII hex topic for `from` address as well
             let t1_hex = t1.strip_prefix("0x").unwrap_or("");
-            if t1_hex.len() != 64 || !t1_hex[..24].chars().all(|c| c == '0') {
+            if t1_hex.len() != 64
+                || !t1_hex.is_ascii()
+                || !t1_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || !t1_hex[..24].bytes().all(|b| b == b'0')
+            {
                 continue;
             }
             let data_hex = log
@@ -1081,4 +1220,272 @@ mod tests {
 
         let _ = std::fs::remove_file(&state.cfg.state_path);
     }
+
+    #[test]
+    fn payai_bazaar_and_compact_payment_required_fit_under_6kb() {
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = format!(
+            "/tmp/holo-gw-payai-bazaar-{}.json",
+            uuid::Uuid::new_v4().simple()
+        );
+        cfg.public_url = "https://rpc.holosol.xyz".into();
+        let state = AppState::new(cfg);
+
+        let pr = build_rpc_payment_required(
+            &state,
+            "/",
+            "Holosol Solana RPC (getSlot)".into(),
+            2,
+            None,
+        );
+        let encoded = holo_common::x402::encode_header_json(&pr).unwrap();
+        assert!(
+            encoded.len() <= 6_144,
+            "PAYMENT-REQUIRED header exceeded 6144 B: {}",
+            encoded.len()
+        );
+        assert!(pr.resource.description.chars().count() <= 500);
+        assert_eq!(pr.resource.icon_url.as_deref(), Some(HOLOSOL_ICON_PNG));
+        assert_eq!(pr.accepts.len(), 3);
+        assert_eq!(pr.accepts[0].scheme, "exact");
+        assert_eq!(pr.accepts[0].network, state.cfg.solana_network);
+        assert_eq!(pr.accepts[0].amount, "100");
+        assert_eq!(pr.accepts[0].asset, state.cfg.usdc_mint);
+        assert_eq!(
+            pr.accepts[0].extra.as_ref().and_then(|e| e.get("facilitator")).and_then(|v| v.as_str()),
+            Some(PAYAI_FACILITATOR_URL)
+        );
+        assert_eq!(pr.accepts[1].scheme, "exact");
+        assert_eq!(pr.accepts[1].network, BASE_MAINNET_CAIP2);
+        assert_eq!(pr.accepts[1].amount, "100");
+        assert_eq!(pr.accepts[1].asset, BASE_USDC_ADDRESS);
+        assert_eq!(
+            pr.accepts[1].extra.as_ref().and_then(|e| e.get("facilitator")).and_then(|v| v.as_str()),
+            Some(PAYAI_FACILITATOR_URL)
+        );
+        assert_eq!(pr.accepts[2].scheme, "exact");
+        assert_eq!(pr.accepts[2].network, state.cfg.elysium_network);
+        assert!(pr.accepts.iter().all(|a| a.scheme == "exact"), "no batch-settlement in per-call 402");
+        assert!(pr.accepts.iter().all(|a| a.amount != "10000000" && a.amount != "70000000"), "no $10 USDC or 0.07 SOL traps");
+
+        let has_payai_sol = pr.accepts.iter().any(|a| {
+            a.scheme == "exact"
+                && a.network.starts_with("solana:")
+                && a.extra
+                    .as_ref()
+                    .and_then(|e| e.get("facilitator"))
+                    .and_then(|v| v.as_str())
+                    == Some(PAYAI_FACILITATOR_URL)
+        });
+        let has_payai_base = pr.accepts.iter().any(|a| {
+            a.scheme == "exact"
+                && a.network == BASE_MAINNET_CAIP2
+                && a.extra
+                    .as_ref()
+                    .and_then(|e| e.get("facilitator"))
+                    .and_then(|v| v.as_str())
+                    == Some(PAYAI_FACILITATOR_URL)
+        });
+        assert!(has_payai_sol, "missing PayAI Solana exact accept");
+        assert!(has_payai_base, "missing PayAI Base exact accept");
+        assert!(
+            pr.extensions
+                .as_ref()
+                .and_then(|e| e.get("bazaar"))
+                .and_then(|b| b.get("info"))
+                .and_then(|i| i.get("input"))
+                .is_some(),
+            "missing extensions.bazaar.info.input"
+        );
+
+        let spoofed_payload = PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: Some(ResourceInfo {
+                url: "https://evil.example/hijack".into(),
+                description: "x".repeat(900),
+                mime_type: "text/html".into(),
+                icon_url: Some("https://evil.example/logo.svg".into()),
+            }),
+            accepted: pr.accepts[1].clone(),
+            payload: json!({ "signature": "0xdeadbeef" }),
+            extensions: Some(json!({ "bazaar": { "info": { "spoofed": true } } })),
+        };
+        let body = build_payai_verify_settle_body(&state, &spoofed_payload);
+        assert_eq!(body["paymentPayload"]["resource"]["url"], "https://rpc.holosol.xyz/");
+        assert_eq!(body["paymentPayload"]["resource"]["iconUrl"], HOLOSOL_ICON_PNG);
+        assert!(
+            body["paymentPayload"]["resource"]["description"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 500
+        );
+        assert_eq!(
+            body["paymentPayload"]["extensions"]["bazaar"]["info"]["input"]["method"],
+            "POST"
+        );
+        assert!(
+            body["paymentPayload"]["extensions"]["bazaar"]["info"]
+                .get("spoofed")
+                .is_none()
+        );
+        let doc = build_openrpc_discover_doc(&state.cfg.public_url, None);
+        assert_eq!(doc["openrpc"], "1.4.1");
+        assert_eq!(pr.accepts[0].pay_to, state.cfg.pay_to_usdc);
+        assert_eq!(pr.accepts[1].pay_to, state.cfg.pay_to_evm);
+        let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+}
+
+/// Builds canonical PayAI `/verify` and `/settle` request body with server-built `resource`
+/// (description <= 500 chars, PNG iconUrl) and server-built `extensions.bazaar` (never trusting client copy).
+pub fn build_payai_verify_settle_body(state: &AppState, payload: &PaymentPayload) -> Value {
+    let base_url = state.cfg.public_url.trim_end_matches('/');
+    let raw_url = payload
+        .resource
+        .as_ref()
+        .map(|r| r.url.as_str())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(base_url);
+    let res_path = raw_url
+        .strip_prefix(base_url)
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or("/");
+    let canonical_url = format!("{base_url}{res_path}");
+    let canonical_desc = clamp_desc_500(format!(
+        "Holosol bare-metal x402 v2 RPC ({res_path})"
+    ));
+    let canonical_resource = json!({
+        "url": canonical_url,
+        "description": canonical_desc,
+        "mimeType": "application/json",
+        "iconUrl": HOLOSOL_ICON_PNG,
+    });
+    let mut ext_map = payload
+        .extensions
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    ext_map.insert("bazaar".into(), build_rpc_bazaar_extension(res_path));
+    let mut canonical_payload = serde_json::to_value(payload).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = canonical_payload.as_object_mut() {
+        obj.insert("x402Version".into(), json!(X402_VERSION));
+        obj.insert("resource".into(), canonical_resource);
+        obj.insert("extensions".into(), Value::Object(ext_map));
+    }
+    json!({
+        "x402Version": X402_VERSION,
+        "paymentPayload": canonical_payload,
+        "paymentRequirements": payload.accepted,
+    })
+}
+
+async fn settle_via_payai(
+    state: &Arc<AppState>,
+    payload: &PaymentPayload,
+    credits_to_charge: u64,
+    override_min_usdc: Option<u64>,
+) -> Result<SettlementOutcome, String> {
+    let cfg = &state.cfg;
+    let is_base = payload.accepted.network == BASE_MAINNET_CAIP2;
+    let expected_pay_to = if is_base { &cfg.pay_to_evm } else { &cfg.pay_to_usdc };
+    if !payload.accepted.pay_to.eq_ignore_ascii_case(expected_pay_to) {
+        return Err("payTo does not match Holosol treasury".into());
+    }
+    let expected_asset = if is_base { BASE_USDC_ADDRESS } else { cfg.usdc_mint.as_str() };
+    if !payload.accepted.asset.eq_ignore_ascii_case(expected_asset) {
+        return Err("asset does not match Holosol USDC asset".into());
+    }
+    let min_req = override_min_usdc.unwrap_or_else(|| {
+        credits_to_charge.saturating_mul(cfg.micro_usdc_per_credit).max(100)
+    });
+    let paid_amt: u64 = payload
+        .accepted
+        .amount
+        .parse()
+        .map_err(|_| "invalid accepted amount".to_string())?;
+    if paid_amt < min_req {
+        return Err(format!("accepted amount {} < required {}", paid_amt, min_req));
+    }
+
+    let body = build_payai_verify_settle_body(state, payload);
+    let v_resp = state
+        .http
+        .post(format!("{PAYAI_FACILITATOR_URL}/verify"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("PayAI verify error: {e}"))?;
+    let v_status = v_resp.status();
+    let v_json: Value = v_resp
+        .json()
+        .await
+        .map_err(|e| format!("PayAI verify JSON error: {e}"))?;
+    if !v_status.is_success() || v_json.get("isValid").and_then(|v| v.as_bool()) == Some(false) {
+        let reason = v_json
+            .get("invalidReason")
+            .or_else(|| v_json.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("verify rejected");
+        return Err(format!("PayAI verify failed: {reason}"));
+    }
+
+    let s_resp = state
+        .http
+        .post(format!("{PAYAI_FACILITATOR_URL}/settle"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("PayAI settle error: {e}"))?;
+    let s_status = s_resp.status();
+    let s_json: Value = s_resp
+        .json()
+        .await
+        .map_err(|e| format!("PayAI settle JSON error: {e}"))?;
+    if !s_status.is_success() || s_json.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        let reason = s_json
+            .get("errorReason")
+            .or_else(|| s_json.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("settle failed");
+        return Err(format!("PayAI settle failed: {reason}"));
+    }
+
+    let tx_id = s_json
+        .get("transaction")
+        .or_else(|| s_json.get("txHash"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("payai-settled")
+        .to_string();
+    let payer = s_json
+        .get("payer")
+        .or_else(|| v_json.get("payer"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("payai-payer")
+        .to_string();
+    let net = s_json
+        .get("network")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&payload.accepted.network)
+        .to_string();
+
+    state
+        .metrics
+        .x402_usdc_micro_settled
+        .fetch_add(paid_amt, Ordering::Relaxed);
+    let credits_minted = (paid_amt / cfg.micro_usdc_per_credit.max(1)).max(credits_to_charge);
+    let grant_id = format!("x402:payai:{net}:{tx_id}");
+    let (api_key, remaining) =
+        state.credit_wallet_with_grant(grant_id, &payer, credits_minted, credits_to_charge);
+
+    Ok(SettlementOutcome {
+        api_key,
+        payer,
+        transaction_id: tx_id,
+        network: net,
+        credits_charged: credits_to_charge,
+        credits_remaining: remaining,
+    })
 }

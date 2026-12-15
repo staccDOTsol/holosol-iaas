@@ -15,7 +15,8 @@ use axum::{
 };
 use holo_common::{
     rpc::{
-        JsonRpcPayload, admission_floor_credits, dynamic_execution_credits, jsonrpc_error,
+        JsonRpcPayload, MAX_JSONRPC_BATCH, ZERO_SDK_CLAIM_URL, admission_floor_credits,
+        dynamic_execution_credits, format_zero_sdk_unlock_message, jsonrpc_error,
         payment_required_jsonrpc_body, pricing_menu_json,
     },
     x402::{
@@ -75,6 +76,47 @@ pub fn extract_api_key(headers: &HeaderMap, query: &RpcQuery) -> Option<String> 
     None
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Constant-time check for internal fleet token bypass (routes straight through local-Agave-first router).
+pub fn is_fleet_authorized(state: &AppState, headers: &HeaderMap, query: &RpcQuery) -> bool {
+    let Some(ref expected) = state.cfg.fleet_token else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let exp_bytes = expected.as_bytes();
+    if let Some(hdr) = headers
+        .get("x-holosol-fleet-token")
+        .and_then(|v| v.to_str().ok())
+        && ct_eq(hdr.trim().as_bytes(), exp_bytes)
+    {
+        return true;
+    }
+    if let Some(k) = extract_api_key(headers, query)
+        && ct_eq(k.as_bytes(), exp_bytes)
+    {
+        return true;
+    }
+    if let Some(tok) = headers.get("x-token").and_then(|v| v.to_str().ok())
+        && ct_eq(tok.trim().as_bytes(), exp_bytes)
+    {
+        return true;
+    }
+    false
+}
+
 /// Main Solana JSON-RPC 2.0 HTTP entrypoint (`POST /`) with x402 v2 + dynamic per-call cost metering.
 pub async fn handle_rpc_post(
     State(state): State<Arc<AppState>>,
@@ -86,6 +128,17 @@ pub async fn handle_rpc_post(
         .metrics
         .total_http_requests
         .fetch_add(1, Ordering::Relaxed);
+
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return build_402_response(
+            &state,
+            Value::Null,
+            1,
+            0,
+            "rpc",
+            Some("PAYMENT-SIGNATURE header or Zero-SDK /x402/claim session required".into()),
+        );
+    }
 
     let payload = match JsonRpcPayload::parse(&body) {
         Ok(p) => p,
@@ -105,9 +158,55 @@ pub async fn handle_rpc_post(
         )
             .into_response();
     }
+    if payload.requests().len() > MAX_JSONRPC_BATCH {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32600,
+                format!("JSON-RPC batch exceeds limit of {MAX_JSONRPC_BATCH}"),
+            )),
+        )
+            .into_response();
+    }
+
+    // OpenRPC 1.4.1 discovery (`method: "rpc.discover"`) is always FREE (HTTP 200)
+    if payload.requests().len() == 1 && payload.requests()[0].method == "rpc.discover" {
+        let req_id = payload.requests()[0].id.clone();
+        let doc = crate::facilitator::build_openrpc_discover_doc(&state.cfg.public_url, None);
+        return (
+            StatusCode::OK,
+            Json(json!({ "jsonrpc": "2.0", "id": req_id, "result": doc })),
+        )
+            .into_response();
+    }
 
     let admission_floor = admission_floor_credits(&payload);
     let methods_summary = payload.summary_methods();
+
+    // Fast path: internal fleet token bypasses x402 billing while using local-Agave-first Plane 1..4 routing
+    if is_fleet_authorized(&state, &headers, &query) {
+        let t0 = Instant::now();
+        let routed = dispatch_rpc_payload(&state, &payload, None).await;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let mut resp = Response::new(axum::body::Body::from(routed.body));
+        *resp.status_mut() = StatusCode::OK;
+        let hdrs = resp.headers_mut();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        hdrs.insert("x-holosol-caller", HeaderValue::from_static("stacc-fleet"));
+        hdrs.insert(
+            "x-holosol-plane",
+            HeaderValue::from_static(routed.plane_label),
+        );
+        hdrs.insert(
+            "x-holosol-leaf",
+            HeaderValue::from_static(routed.leaf_origin),
+        );
+        if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
+            hdrs.insert("x-holosol-exec-us", v);
+        }
+        return resp;
+    }
 
     // Step 1: Identify caller via API key, Bearer token, or `SIGN-IN-WITH-X`
     let mut active_key = extract_api_key(&headers, &query);
@@ -121,52 +220,20 @@ pub async fn handle_rpc_post(
     }
 
     // Step 1b: Zero-extra-popup `sendTransaction` Tip Piggyback!
-    // If this is a `sendTransaction` whose wire tx ALREADY includes a SOL/USDC transfer
-    // to Holosol's treasury, auto-credit 80% to the signer's wallet + 20% to `app:<name>`!
+    // Never credit before on-chain acceptance: hold as `pending_tip` to admit ONLY a pure
+    // `sendTransaction` call, and mint credits ONLY after upstream accepts without RPC error.
     let app_bucket = query.app_bucket_key();
     let mut tip_credits_minted: u64 = 0;
     let mut tip_user_session: Option<String> = None;
-
-    if let Some((payer, total_credits, tx_sig)) =
-        detect_sendtx_piggyback_tip(&state, &payload)
+    let pending_tip = if payload.requests().len() == 1
+        && payload.requests()[0].method == "sendTransaction"
     {
-        if !state.settled_txs.contains_key(&tx_sig) && total_credits >= admission_floor {
-            state
-                .settled_txs
-                .insert(tx_sig.clone(), chrono::Utc::now().timestamp());
-            let app_share = if app_bucket.is_some() {
-                total_credits / 5 // 20% kickback to dApp's anonymous read pool!
-            } else {
-                0
-            };
-            let user_share = total_credits.saturating_sub(app_share);
-            state
-                .metrics
-                .tip_credits_minted
-                .fetch_add(total_credits, Ordering::Relaxed);
-            let (user_key, _) = state.credit_wallet_with_grant(
-                format!("tip:user:{tx_sig}"),
-                &payer,
-                user_share,
-                0,
-            );
-            if let Some(ref app_k) = app_bucket
-                && app_share > 0
-            {
-                let _ = state.credit_wallet_with_grant(
-                    format!("tip:app:{tx_sig}"),
-                    app_k,
-                    app_share,
-                    0,
-                );
-            }
-            tip_credits_minted = total_credits;
-            tip_user_session = Some(user_key.clone());
-            if active_key.is_none() {
-                active_key = Some(user_key);
-            }
-        }
-    }
+        detect_sendtx_piggyback_tip(&state, &payload).filter(|(_, total_credits, tx_sig)| {
+            !state.settled_txs.contains_key(tx_sig) && *total_credits >= admission_floor
+        })
+    } else {
+        None
+    };
 
     // If visitor has no personal key yet, allow fallback to dApp's `?app=<name>` kickback pool!
     if active_key.is_none()
@@ -177,14 +244,24 @@ pub async fn handle_rpc_post(
         active_key = Some(app_wallet_key);
     }
 
-    // Step 2: Check whether caller attached `PAYMENT-SIGNATURE` (voucher / exact Solana / exact NOFLOWERS)
+    // Step 2: Check whether caller attached `PAYMENT-SIGNATURE` or `X-PAYMENT`
     let mut settlement_resp: Option<PaymentResponse> = None;
     let mut paid_via_x402 = false;
 
-    if let Some(sig_hdr) = headers
-        .get(HEADER_PAYMENT_SIGNATURE)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(sig_res) = extract_payment_header(&headers) {
+        let sig_hdr = match sig_res {
+            Ok(s) => s,
+            Err(e) => {
+                return build_402_response(
+                    &state,
+                    payload.first_id(),
+                    admission_floor,
+                    0,
+                    &methods_summary,
+                    Some(format!("invalid PAYMENT-SIGNATURE: {e}")),
+                );
+            }
+        };
         let pay_payload: PaymentPayload = match decode_header_json(sig_hdr) {
             Ok(p) => p,
             Err(e) => {
@@ -220,8 +297,10 @@ pub async fn handle_rpc_post(
     }
 
     // Step 3: If not paid directly via `PAYMENT-SIGNATURE`, reserve admission floor from prepaid session balance
+    // (or defer to `pending_tip` settlement post-broadcast when a valid piggyback tip is attached).
     let mut pre_reserved = admission_floor;
-    if !paid_via_x402 {
+    let admitted_via_pending_tip = !paid_via_x402 && active_key.is_none() && pending_tip.is_some();
+    if !paid_via_x402 && !admitted_via_pending_tip {
         let Some(ref k) = active_key else {
             return build_402_response(
                 &state,
@@ -229,7 +308,7 @@ pub async fn handle_rpc_post(
                 admission_floor,
                 0,
                 &methods_summary,
-                Some("PAYMENT-SIGNATURE header or funded API key required".into()),
+                Some("Payment Required (x402 v2): PAYMENT-SIGNATURE header or Zero-SDK /x402/claim session required".into()),
             );
         };
         match state.try_debit(k, admission_floor) {
@@ -247,6 +326,8 @@ pub async fn handle_rpc_post(
                 );
             }
         }
+    } else if admitted_via_pending_tip {
+        pre_reserved = 0;
     } else {
         pre_reserved = admission_floor;
     }
@@ -256,6 +337,46 @@ pub async fn handle_rpc_post(
     let routed = dispatch_rpc_payload(&state, &payload, active_key.as_deref()).await;
     let elapsed_us = t0.elapsed().as_micros() as u64;
     let resp_bytes = routed.body.len();
+
+    // Credit piggyback tip ONLY if upstream accepted the sendTransaction without JSON-RPC error!
+    if let Some((payer, total_credits, tx_sig)) = pending_tip {
+        let tx_accepted = serde_json::from_slice::<Value>(&routed.body)
+            .map(|v| v.get("error").is_none() && v.get("result").and_then(|r| r.as_str()).is_some())
+            .unwrap_or(false);
+        if tx_accepted && state.settled_txs.insert(tx_sig.clone(), chrono::Utc::now().timestamp()).is_none() {
+            let app_share = if app_bucket.is_some() {
+                total_credits / 5
+            } else {
+                0
+            };
+            let user_share = total_credits.saturating_sub(app_share);
+            state
+                .metrics
+                .tip_credits_minted
+                .fetch_add(total_credits, Ordering::Relaxed);
+            let (user_key, _) = state.credit_wallet_with_grant(
+                format!("tip:user:{tx_sig}"),
+                &payer,
+                user_share,
+                0,
+            );
+            if let Some(ref app_k) = app_bucket
+                && app_share > 0
+            {
+                let _ = state.credit_wallet_with_grant(
+                    format!("tip:app:{tx_sig}"),
+                    app_k,
+                    app_share,
+                    0,
+                );
+            }
+            tip_credits_minted = total_credits;
+            tip_user_session = Some(user_key.clone());
+            if active_key.is_none() {
+                active_key = Some(user_key);
+            }
+        }
+    }
 
     let actual_cost =
         dynamic_execution_credits(admission_floor, elapsed_us, resp_bytes, routed.cache_hit);
@@ -292,6 +413,10 @@ pub async fn handle_rpc_post(
     hdrs.insert(
         "x-holosol-plane",
         HeaderValue::from_static(routed.plane_label),
+    );
+    hdrs.insert(
+        "x-holosol-leaf",
+        HeaderValue::from_static(routed.leaf_origin),
     );
     if let Ok(v) = HeaderValue::from_str(&elapsed_us.to_string()) {
         hdrs.insert("x-holosol-exec-us", v);
@@ -332,20 +457,46 @@ pub fn build_402_response(
         .metrics
         .total_402_challenges
         .fetch_add(1, Ordering::Relaxed);
+    let unlock_msg = format_zero_sdk_unlock_message(
+        error_msg.as_deref(),
+        "solana",
+        &state.cfg.pay_to_sol,
+        &state.cfg.pay_to_evm,
+    );
     let pr = build_rpc_payment_required(
         state,
         "/",
         format!("Solana JSON-RPC ({methods_summary}, min {credits_required} cr; dynamically metered)"),
         credits_required,
-        error_msg,
+        Some(unlock_msg),
     );
-    let body = payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr);
+    let body = crate::wares::inject_wares_into_json(
+        payment_required_jsonrpc_body(rpc_id, credits_required, credits_remaining, &pr),
+        state,
+        "solana",
+    );
     let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response();
+    resp.headers_mut().insert(
+        "x-holosol-claim",
+        HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
+    );
+    resp.headers_mut().insert(
+        "x-holosol-trial-url",
+        HeaderValue::from_static("https://holosol.xyz/api/trial-key"),
+    );
+    resp.headers_mut().insert(
+        "x-holosol-trial-header",
+        HeaderValue::from_static("X-Holosol-Trial: 1"),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
         resp.headers_mut().insert(HEADER_PAYMENT_REQUIRED, hv);
     }
+    resp.headers_mut().insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(crate::facilitator::X402_EXPOSE_HEADERS),
+    );
     resp
 }
 
@@ -360,8 +511,8 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
         None,
     );
     let evm_endpoints: serde_json::Map<String, Value> = state
-        .evm_upstreams
-        .keys()
+        .supported_evm_chains()
+        .into_iter()
         .map(|chain| (chain.clone(), json!(format!("{base}/evm/{chain}"))))
         .collect();
     Json(json!({
@@ -373,9 +524,6 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
         "dedicatedNodeMicroUsdc": state.cfg.dedicated_node_micro_usdc,
         "feePayer": state.fee_payer_pubkey,
         "escrowProgram": state.cfg.escrow_program,
-        // x402 v2 discovery clients read top-level `resource` + `accepts`; `acceptedRails` stays as a legacy alias.
-        "resource": sample_pr.resource,
-        "accepts": sample_pr.accepts,
         "acceptedRails": sample_pr.accepts,
         "streaming": {
             "grpcEndpoint": state.cfg.grpc_public_url.trim_end_matches('/'),
@@ -386,6 +534,7 @@ pub async fn handle_pricing(State(state): State<Arc<AppState>>) -> Json<Value> {
             "sendTransaction": "Plane 4 SWQoS + Jito Block Engine parallel fanout"
         },
         "agentGuide": crate::facilitator::build_agent_guide(&state),
+        "wares": crate::wares::wares_for_context(&state, "solana"),
     }))
 }
 
@@ -405,7 +554,7 @@ pub async fn handle_session_topup(
             state.cfg.session_topup_credits,
             Some("PAYMENT-SIGNATURE header required".into()),
         );
-        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "solana") }))).into_response();
         if let Ok(enc) = encode_header_json(&pr)
             && let Ok(hv) = HeaderValue::from_str(&enc)
         {
@@ -437,6 +586,7 @@ pub async fn handle_session_topup(
                     "creditsRemaining": outcome.credits_remaining,
                     "transaction": outcome.transaction_id,
                     "network": outcome.network,
+                    "wares": crate::wares::wares_for_context(&state, "solana"),
                 })),
             )
                 .into_response();
@@ -447,7 +597,7 @@ pub async fn handle_session_topup(
             }
             resp
         }
-        Err(e) => (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::PAYMENT_REQUIRED, Json(json!({ "error": e, "wares": crate::wares::wares_for_context(&state, "solana") }))).into_response(),
     }
 }
 
@@ -476,7 +626,7 @@ pub async fn handle_ws_ticket(
             5,
             Some("Provide funded API key or PAYMENT-SIGNATURE".into()),
         );
-        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "solana") }))).into_response();
         if let Ok(enc) = encode_header_json(&pr)
             && let Ok(hv) = HeaderValue::from_str(&enc)
         {
@@ -494,7 +644,7 @@ pub async fn handle_ws_ticket(
             5,
             Some("insufficient credits for WS session".into()),
         );
-        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr }))).into_response();
+        let mut resp = (StatusCode::PAYMENT_REQUIRED, Json(json!({ "paymentRequired": pr, "wares": crate::wares::wares_for_context(&state, "solana") }))).into_response();
         if let Ok(enc) = encode_header_json(&pr)
             && let Ok(hv) = HeaderValue::from_str(&enc)
         {
@@ -533,6 +683,13 @@ pub async fn handle_ws_ticket(
         .into_response()
 }
 
+pub fn extract_payment_header(headers: &HeaderMap) -> Option<Result<&str, &'static str>> {
+    let raw = headers
+        .get(HEADER_PAYMENT_SIGNATURE)
+        .or_else(|| headers.get("x-payment"))?;
+    Some(raw.to_str().map_err(|_| "non-UTF-8 payment header"))
+}
+
 pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let leaves: Vec<Value> = state
         .leaf_health
@@ -540,21 +697,24 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         .map(|e| {
             json!({
                 "index": *e.key(),
-                "httpUrl": e.http_url,
                 "healthy": e.healthy,
                 "slot": e.slot,
                 "rttMs": e.last_rtt_ms,
             })
         })
         .collect();
-    let evm_chains: Vec<&String> = state.evm_upstreams.keys().collect();
+    let evm_chains = state.supported_evm_chains();
+    let mut evm_local_chains: Vec<String> = state.evm_local_chains.iter().cloned().collect();
+    evm_local_chains.sort();
     Json(json!({
         "status": "ok",
         "feePayer": state.fee_payer_pubkey,
         "leaves": leaves,
         "evmChains": evm_chains,
-        "indexerUrl": state.cfg.indexer_url,
-        "archiveUrl": state.cfg.archive_endpoint(),
+        "evmLocalChains": evm_local_chains,
+        "indexerConfigured": !state.cfg.indexer_url.trim().is_empty(),
+        "archiveConfigured": !state.cfg.archive_endpoint().trim().is_empty(),
+        "evmArchiveConfigured": state.cfg.evm_archive_url.is_some(),
         "tenants": state.tenants.len(),
         "dedicatedNodes": state.dedicated_nodes.len(),
         "openVoucherChannels": state.voucher_channels.len(),
@@ -602,6 +762,93 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         pending_voucher_micro_usdc = pending_voucher_micro_usdc.saturating_add(micro_equiv);
     }
 
+    let evm_requests = m.total_evm_requests.load(Ordering::Relaxed);
+    let evm_cache_hits = m.total_evm_cache_hits.load(Ordering::Relaxed);
+    let gw_evm_local_hits = m.total_evm_local_hits.load(Ordering::Relaxed);
+    let arch_stats = state.evm_archive_stats_snapshot();
+
+    let evm_chains_synced = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmChainsSynced"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_chains_owned = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmChainsOwned"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(state.evm_local_chains.len() as u64);
+    let evm_owned_chains = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmOwnedChains"))
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut v: Vec<String> = state.evm_local_chains.iter().cloned().collect();
+            v.sort();
+            json!(v)
+        });
+    let evm_e8_ratio = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmE8CompressionRatio"))
+        .and_then(|n| n.as_f64())
+        .unwrap_or(0.0);
+    let evm_archive_bytes = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmArchiveBytes"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_archive_raw_bytes = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmArchiveRawBytes"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_healed_bytes = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmHealedBytes"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_bytecodes_cached = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmBytecodesCached"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let evm_devp2p_peers = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("devp2pBondedPeers"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let evm_shard_id = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("shardId"))
+        .cloned()
+        .unwrap_or_else(|| json!(state.cfg.node_id));
+    let evm_chains_detail = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("chains"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let arch_local_hits = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmLocalHits"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let arch_cold_reads = arch_stats
+        .as_ref()
+        .and_then(|v| v.get("evmColdReads"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let combined_local_hits = gw_evm_local_hits.max(arch_local_hits);
+    let combined_total = combined_local_hits.saturating_add(arch_cold_reads);
+    let evm_local_hit_rate_pct = if combined_total > 0 {
+        let pct = ((combined_local_hits as f64 / combined_total as f64) * 100.0).min(100.0);
+        (pct * 10.0).round() / 10.0
+    } else if evm_requests > 0 {
+        let pct = ((gw_evm_local_hits as f64 / evm_requests as f64) * 100.0).min(100.0);
+        (pct * 10.0).round() / 10.0
+    } else {
+        100.0
+    };
+
     Json(json!({
         "httpRequests": http_reqs,
         "wsConnections": m.total_ws_connections.load(Ordering::Relaxed),
@@ -613,8 +860,21 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "plane2Indexer": m.total_plane2_indexer.load(Ordering::Relaxed),
         "plane3Archive": m.total_plane3_archive.load(Ordering::Relaxed),
         "plane4SendTx": m.total_plane4_sendtx.load(Ordering::Relaxed),
-        "evmRequests": m.total_evm_requests.load(Ordering::Relaxed),
-        "evmCacheHits": m.total_evm_cache_hits.load(Ordering::Relaxed),
+        "evmRequests": evm_requests,
+        "evmCacheHits": evm_cache_hits,
+        "evmLocalHits": gw_evm_local_hits,
+        "evmLocalHitRatePct": evm_local_hit_rate_pct,
+        "evmShardId": evm_shard_id,
+        "evmChainsOwned": evm_chains_owned,
+        "evmOwnedChains": evm_owned_chains,
+        "evmChainsSynced": evm_chains_synced,
+        "evmE8CompressionRatio": evm_e8_ratio,
+        "evmArchiveBytes": evm_archive_bytes,
+        "evmArchiveRawBytes": evm_archive_raw_bytes,
+        "evmHealedBytes": evm_healed_bytes,
+        "evmBytecodesCached": evm_bytecodes_cached,
+        "evmDevp2pBondedPeers": evm_devp2p_peers,
+        "evmChains": evm_chains_detail,
         "totalCreditsSpent": total_credits_spent,
         "totalCreditsRemaining": total_credits_remaining,
         "x402UsdcMicroSettled": m.x402_usdc_micro_settled.load(Ordering::Relaxed),
@@ -793,10 +1053,19 @@ mod tests {
         };
         voucher.sign(&sk).unwrap();
         let pr = build_rpc_payment_required(&state, "/", "test".into(), 2, None);
+        let voucher_req = holo_common::x402::PaymentRequirements {
+            scheme: "batch-settlement".into(),
+            network: state.cfg.solana_network.clone(),
+            amount: "10".into(),
+            asset: state.cfg.usdc_mint.clone(),
+            pay_to: state.cfg.pay_to_usdc.clone(),
+            max_timeout_seconds: 30,
+            extra: None,
+        };
         let voucher_pay = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
-            accepted: pr.accepts[0].clone(),
+            accepted: voucher_req,
             payload: serde_json::to_value(&voucher).unwrap(),
             extensions: None,
         };
@@ -808,7 +1077,7 @@ mod tests {
         let nf_pay = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
-            accepted: pr.accepts[4].clone(),
+            accepted: pr.accepts[2].clone(),
             payload: json!({
                 "txHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "payer": "0x000000000000000000000000000000000000cafe"
@@ -986,8 +1255,15 @@ mod tests {
         let payer_sk = SigningKey::from_bytes(&[42u8; 32]);
         let payer_pub = bs58::encode(payer_sk.verifying_key().as_bytes()).into_string();
         let tx_b64 = build_signed_sol_transfer_wire_tx(&payer_sk, &state_a.cfg.pay_to_sol, 7_000_000);
-        let pr = build_rpc_payment_required(&state_a, "/", "test".into(), 1, None);
-        let sol_exact_accepted = pr.accepts[3].clone();
+        let sol_exact_accepted = holo_common::x402::PaymentRequirements {
+            scheme: "exact".into(),
+            network: state_a.cfg.solana_network.clone(),
+            amount: "7000000".into(),
+            asset: holo_common::x402::NATIVE_SOL_ASSET.into(),
+            pay_to: state_a.cfg.pay_to_sol.clone(),
+            max_timeout_seconds: 60,
+            extra: None,
+        };
         let pay_payload = PaymentPayload {
             x402_version: X402_VERSION,
             resource: None,
@@ -1238,5 +1514,311 @@ mod tests {
 
         let _ = std::fs::remove_file(&snap_fra);
         let _ = std::fs::remove_file(&snap_eu);
+    }
+
+    #[tokio::test]
+    async fn security_411_batch_cap_health_redaction_and_x_payment_utf8() {
+        use axum::routing::post;
+        let snap_path = format!("/tmp/holo-gw-sec411-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.leaf_urls = vec!["http://127.0.0.1:28899?api-key=secret_should_never_show".into()];
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/", post(handle_rpc_post))
+            .route("/health", get(handle_health))
+            .with_state(state);
+
+        // 0. Empty POST / returns 402 with PAYMENT-REQUIRED <= 12,288 B
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::PAYMENT_REQUIRED);
+        let pr_hdr = empty_resp.headers().get(HEADER_PAYMENT_REQUIRED).unwrap();
+        assert!(
+            pr_hdr.len() <= 12_288,
+            "PAYMENT-REQUIRED header {} B exceeds 12,288 B cap",
+            pr_hdr.len()
+        );
+
+        // 1. /health must never expose internal URLs
+        let h_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(h_resp.status(), StatusCode::OK);
+        let h_bytes = axum::body::to_bytes(h_resp.into_body(), 1024 * 1024).await.unwrap();
+        let h_str = String::from_utf8_lossy(&h_bytes);
+        assert!(!h_str.contains("httpUrl"));
+        assert!(!h_str.contains("indexerUrl"));
+        assert!(!h_str.contains("archiveUrl"));
+        assert!(!h_str.contains("secret_should_never_show"));
+
+        // 2. Oversized batch (>500) returns 400
+        let items: Vec<Value> = (0..501)
+            .map(|i| json!({"jsonrpc":"2.0","id":i,"method":"getSlot"}))
+            .collect();
+        let b_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(serde_json::to_vec(&items).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. X-PAYMENT fallback & non-UTF-8 payment header rejected explicitly with 402
+        let x_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("x-payment", "not-valid-base64!!!")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(x_resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+        let non_utf8 = HeaderValue::from_bytes(&[0xff, 0xfe, 0xfd]).unwrap();
+        let u_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header(HEADER_PAYMENT_SIGNATURE, non_utf8)
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u_resp.status(), StatusCode::PAYMENT_REQUIRED);
+        let u_bytes = axum::body::to_bytes(u_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&u_bytes).contains("non-UTF-8"));
+
+        // 4. Non-ASCII 64-byte EVM topic in verify_erc20_transfer_receipt does not panic
+        let receipt = json!({
+            "status": "0x1",
+            "logs": [{
+                "address": "0xf761f24d99df4717de6ba8d5543b39440a6b726b",
+                "topics": [
+                    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                    format!("0x{}", "é".repeat(32)),
+                    "0x0000000000000000000000008a193833b5a78db53e70e3a4a4f9bbb5975f3fc1"
+                ],
+                "data": "0x100"
+            }]
+        });
+        assert!(
+            crate::facilitator::verify_erc20_transfer_receipt(
+                &receipt,
+                "0xF761f24d99Df4717DE6ba8d5543b39440a6B726b",
+                "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1",
+                1
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[tokio::test]
+    async fn fleet_auth_routes_reads_to_local_leaf_first_and_das_or_errors_to_indexer() {
+        use axum::routing::post;
+        use std::sync::atomic::AtomicU64;
+
+        let leaf_hits = Arc::new(AtomicU64::new(0));
+        let idx_hits = Arc::new(AtomicU64::new(0));
+
+        let lh = leaf_hits.clone();
+        let leaf_app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<holo_common::rpc::JsonRpcRequest>| {
+                let lh = lh.clone();
+                async move {
+                    lh.fetch_add(1, Ordering::SeqCst);
+                    if req.method == "getUnsupportedLocal" {
+                        Json(json!({"jsonrpc":"2.0","id":req.id,"error":{"code":-32601,"message":"method not found"}}))
+                    } else {
+                        Json(json!({"jsonrpc":"2.0","id":req.id,"result":481_050_000u64}))
+                    }
+                }
+            }),
+        );
+        let leaf_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leaf_url = format!("http://{}", leaf_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(leaf_l, leaf_app).await;
+        });
+
+        let ih = idx_hits.clone();
+        let idx_app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<holo_common::rpc::JsonRpcRequest>| {
+                let ih = ih.clone();
+                async move {
+                    ih.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"jsonrpc":"2.0","id":req.id,"result":{"source":"indexer","method":req.method}}))
+                }
+            }),
+        );
+        let idx_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idx_url = format!("http://{}", idx_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(idx_l, idx_app).await;
+        });
+
+        let snap_path = format!("/tmp/holo-gw-leaf-first-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.leaf_urls = vec![leaf_url];
+        cfg.indexer_url = idx_url;
+        cfg.fleet_token = Some("fleet-tok-123".into());
+        let state = AppState::new(cfg);
+        let app = Router::new()
+            .route("/", post(handle_rpc_post))
+            .with_state(state);
+
+        // 1. Standard getSlot hits local leaf first (0 indexer hits)
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-123")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get("x-holosol-caller").unwrap(), "stacc-fleet");
+        assert_eq!(r1.headers().get("x-holosol-plane").unwrap(), "plane1-leaf");
+        assert_eq!(leaf_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 0);
+
+        // 2. DAS getAsset routes directly to indexer without hitting local leaf
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-123")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"getAsset","params":{"id":"abc"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get("x-holosol-plane").unwrap(), "plane2-indexer");
+        assert_eq!(leaf_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Leaf -32601 error transparently falls back to indexer
+        let r3 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-123")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"getUnsupportedLocal"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get("x-holosol-plane").unwrap(), "plane1-fallback");
+        assert_eq!(leaf_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[tokio::test]
+    async fn upstream_429_and_503_automatically_fail_over_without_returning_429() {
+        use axum::routing::post;
+
+        let bad_leaf = Router::new().route(
+            "/",
+            post(|| async { (StatusCode::TOO_MANY_REQUESTS, "rate limited") }),
+        );
+        let bad_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_url = format!("http://{}", bad_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(bad_l, bad_leaf).await;
+        });
+
+        let good_leaf = Router::new().route(
+            "/",
+            post(|Json(req): Json<holo_common::rpc::JsonRpcRequest>| async move {
+                Json(json!({"jsonrpc":"2.0","id":req.id,"result":481_060_000u64}))
+            }),
+        );
+        let good_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_url = format!("http://{}", good_l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(good_l, good_leaf).await;
+        });
+
+        let snap_path = format!("/tmp/holo-gw-429-failover-{}.json", uuid::Uuid::new_v4().simple());
+        let mut cfg = GwConfig::parse_from(["holo-gw"]);
+        cfg.state_path = snap_path.clone();
+        cfg.leaf_urls = vec![bad_url, good_url];
+        cfg.fleet_token = Some("fleet-tok-429".into());
+        let state = AppState::new(cfg);
+        // Pin index 0 (bad_429_url) as primary healthy leaf so attempt 0 ALWAYS hits HTTP 429 first
+        if let Some(mut lh0) = state.leaf_health.get_mut(&0) {
+            lh0.healthy = true;
+            lh0.slot = 481_060_000;
+        }
+        if let Some(mut lh1) = state.leaf_health.get_mut(&1) {
+            lh1.healthy = false;
+        }
+        let app = Router::new()
+            .route("/", post(handle_rpc_post))
+            .with_state(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer fleet-tok-429")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":9,"method":"getSlot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-holosol-plane").unwrap(), "plane1-failover");
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["result"], 481_060_000u64);
+
+        let _ = std::fs::remove_file(&snap_path);
     }
 }

@@ -3,3 +3,4 @@
 pub mod e8_codec;
 pub mod exex_ingest;
 pub mod store;
+pub mod sync;

@@ -1,4 +1,4 @@
-use crate::{config::GwConfig, stream_hub::{RAM_RING_CAPACITY_SLOTS, StreamHub}};
+use crate::{config::GwConfig, stream_hub::StreamHub, wares::WaresCache};
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures_util::future::join_all;
@@ -94,6 +94,7 @@ pub struct WsTicket {
 pub struct CachedRpcBody {
     pub body: bytes::Bytes,
     pub expires_at: Instant,
+    pub stale_until: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +110,7 @@ pub struct GwMetrics {
     pub total_plane4_sendtx: AtomicU64,
     pub total_evm_requests: AtomicU64,
     pub total_evm_cache_hits: AtomicU64,
+    pub total_evm_local_hits: AtomicU64,
     pub total_credits_spent: AtomicU64,
     pub x402_usdc_micro_settled: AtomicU64,
     pub x402_sol_lamports_settled: AtomicU64,
@@ -199,14 +201,23 @@ pub struct AppState {
     /// Live health + slot lag of Plane 1 shared leaves
     pub leaf_health: DashMap<usize, LeafHealth>,
     pub rr_counter: AtomicUsize,
-    /// Short-TTL cache for safe read-only JSON-RPC responses
+    /// Short-TTL + stale-while-revalidate cache for safe read-only JSON-RPC responses
     pub response_cache: Cache<String, CachedRpcBody>,
+    /// Per-URL Plane 2 indexer 429 cooldowns (`url -> cooldown_until`)
+    pub indexer_cooldowns: DashMap<String, Instant>,
+    /// In-flight singleflight coalescer for identical Plane 2 scan queries (`cache_key -> broadcast`)
+    pub inflight_scans: DashMap<String, tokio::sync::broadcast::Sender<bytes::Bytes>>,
     /// Configured multi-chain EVM upstreams (`chain -> rpc_url`)
     pub evm_upstreams: BTreeMap<String, String>,
+    /// EVM chain slugs owned locally by this shard's `holo-evm-archive`
+    pub evm_local_chains: HashSet<String>,
+    /// Cached latest JSON snapshot from local `holo-evm-archive` `/stats`
+    pub evm_archive_stats: Mutex<Option<Value>>,
     /// Short-TTL & finalized-TTL cache for multi-chain EVM JSON-RPC responses
     pub evm_response_cache: Cache<String, CachedRpcBody>,
     pub metrics: GwMetrics,
     pub stream_hub: Arc<StreamHub>,
+    pub wares: Arc<WaresCache>,
 }
 
 fn default_zero_str() -> String {
@@ -291,19 +302,29 @@ impl AppState {
             .expect("reqwest client");
 
         let response_cache = Cache::builder()
-            .max_capacity(50_000)
+            .max_capacity(10_000)
             .time_to_live(Duration::from_secs(65))
             .build();
 
         let evm_response_cache = Cache::builder()
-            .max_capacity(50_000)
+            .max_capacity(10_000)
             .time_to_live(Duration::from_secs(65))
             .build();
         let evm_upstreams = cfg.parsed_evm_upstreams();
+        let evm_local_chains: HashSet<String> = cfg
+            .evm_local_chains
+            .iter()
+            .map(|s| holo_common::evm::normalize_evm_chain_slug(s))
+            .filter(|s| !s.is_empty())
+            .collect();
         let now_unix = chrono::Utc::now().timestamp();
         let metrics = GwMetrics::default();
         metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
-        let stream_hub = StreamHub::new(cfg.node_id.clone(), cfg.node_region_label(), RAM_RING_CAPACITY_SLOTS);
+        let stream_hub = StreamHub::new(
+            cfg.node_id.clone(),
+            cfg.node_region_label(),
+            cfg.stream_ring_slots.max(1),
+        );
 
         let state = Arc::new(Self {
             cfg: cfg.clone(),
@@ -321,10 +342,15 @@ impl AppState {
             leaf_health: DashMap::new(),
             rr_counter: AtomicUsize::new(0),
             response_cache,
+            indexer_cooldowns: DashMap::new(),
+            inflight_scans: DashMap::new(),
             evm_upstreams,
+            evm_local_chains,
+            evm_archive_stats: Mutex::new(None),
             evm_response_cache,
             metrics,
             stream_hub,
+            wares: Arc::new(WaresCache::new_default()),
         });
 
         // Initialize leaf health slots
@@ -1182,6 +1208,33 @@ impl AppState {
         candidates[idx].clone()
     }
 
+    /// Returns ordered leaf URLs (primary healthy leaf first, followed by remaining configured leaves)
+    /// so `router.rs` can immediately fail over on HTTP 429 / 5xx without dropping a single call.
+    pub fn leaf_http_failover_chain(&self, api_key: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.pick_leaf_http(api_key);
+        out.push(primary.clone());
+        let mut healthy_others: Vec<(usize, String)> = self
+            .leaf_health
+            .iter()
+            .filter(|e| e.healthy && e.http_url != primary)
+            .map(|e| (*e.key(), e.http_url.clone()))
+            .collect();
+        healthy_others.sort_by_key(|(idx, _)| *idx);
+        for (_, u) in healthy_others {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        for u in &self.cfg.leaf_urls {
+            let trimmed = u.trim().to_string();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
     pub fn pick_leaf_ws(&self, api_key: Option<&str>) -> String {
         if let Some(k) = api_key
             && let Some(rec) = self.tenants.get(k)
@@ -1306,13 +1359,57 @@ impl AppState {
         }
     }
 
+    /// Polls local `holo-evm-archive` `/stats` so `GET /metrics` exposes live E8 shard telemetry.
+    pub async fn probe_evm_archive_stats_once(&self) {
+        let Some(ref base) = self.cfg.evm_archive_url else {
+            return;
+        };
+        let url = format!("{}/stats", base.trim_end_matches('/'));
+        if let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+            && let Ok(mut guard) = self.evm_archive_stats.lock()
+        {
+            *guard = Some(val);
+        }
+    }
+
+    pub fn evm_archive_stats_snapshot(&self) -> Option<Value> {
+        self.evm_archive_stats
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns whether `chain` is supported either locally on this shard's `holo-evm-archive`
+    /// or via configured `HOLO_EVM_UPSTREAMS`.
+    pub fn supports_evm_chain(&self, chain: &str) -> bool {
+        self.evm_local_chains.contains(chain) || self.evm_upstreams.contains_key(chain)
+    }
+
+    pub fn supported_evm_chains(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = self.evm_upstreams.keys().cloned().collect();
+        for c in &self.evm_local_chains {
+            set.insert(c.clone());
+        }
+        set.into_iter().collect()
+    }
+
     /// Background task: probes every Plane 1 leaf every 2s for `getHealth` + `getSlot` & drains lagging nodes (> max_slot_lag).
-    /// Also periodically flushes metrics + tenant snapshot every 30s so counters survive restarts.
+    /// Also polls local `holo-evm-archive` stats every 4s and flushes metrics + tenant snapshot every 30s.
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
             let mut ticks: u64 = 0;
             loop {
                 self.probe_leaves_once().await;
+                if ticks.is_multiple_of(2) {
+                    self.probe_evm_archive_stats_once().await;
+                }
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(15) {
                     self.save_snapshot();

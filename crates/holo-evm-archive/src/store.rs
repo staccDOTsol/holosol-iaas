@@ -297,6 +297,10 @@ pub struct ArchiveStats {
     pub savings_vs_lz4_pct: f64,
     pub storage_savings_vs_lz4_pct: f64,
     pub healed_bytes_total: u64,
+    pub bytecodes_cached: usize,
+    pub bytecode_raw_bytes: u64,
+    pub bytecode_e8_bytes: u64,
+    pub evicted_volumes_total: u64,
     pub volumes: Vec<VolumeCompactionReport>,
 }
 
@@ -1080,10 +1084,16 @@ struct StoreInner {
     volumes: BTreeMap<u64, VolumeMeta>,
     /// `block_number -> volume_id` for blocks already sealed into volumes.
     block_to_volume: BTreeMap<u64, u64>,
+    /// `block_hash -> block_number` across both sealed volumes and pending WAL.
+    block_hash_to_number: HashMap<B256, u64>,
     /// `tx_hash -> block_number` across both sealed volumes and pending WAL.
     tx_to_block: HashMap<B256, u64>,
     /// `SlotKey -> list of sealed volumes touching this slot`.
     slot_to_volumes: HashMap<SlotKey, Vec<SlotVolumeRef>>,
+    /// Permanent E8-persisted contract bytecodes (`address -> bytecode`).
+    bytecodes: HashMap<Address, Vec<u8>>,
+    bytecode_raw_bytes: u64,
+    bytecode_e8_bytes: u64,
     next_volume_id: u64,
 }
 
@@ -1092,9 +1102,15 @@ pub struct HoloEvmArchive {
     data_dir: PathBuf,
     volumes_dir: PathBuf,
     wal_path: PathBuf,
+    bytecode_log_path: PathBuf,
     config: ArchiveConfig,
     inner: RwLock<StoreInner>,
+    latest_block_atomic: AtomicU64,
+    has_blocks_atomic: std::sync::atomic::AtomicBool,
     healed_bytes_total: AtomicU64,
+    max_disk_bytes: AtomicU64,
+    max_sealed_volumes: AtomicU64,
+    evicted_volumes_total: AtomicU64,
 }
 
 impl HoloEvmArchive {
@@ -1104,6 +1120,7 @@ impl HoloEvmArchive {
         let data_dir = data_dir.as_ref().to_path_buf();
         let volumes_dir = data_dir.join("volumes");
         let wal_path = data_dir.join("wal.e8log");
+        let bytecode_log_path = data_dir.join("bytecode.e8log");
         fs::create_dir_all(&volumes_dir)
             .with_context(|| format!("create archive dir {}", volumes_dir.display()))?;
 
@@ -1111,21 +1128,96 @@ impl HoloEvmArchive {
             data_dir,
             volumes_dir,
             wal_path,
+            bytecode_log_path,
             config,
             inner: RwLock::new(StoreInner {
                 pending_blocks: BTreeMap::new(),
                 pending_slot_history: HashMap::new(),
                 volumes: BTreeMap::new(),
                 block_to_volume: BTreeMap::new(),
+                block_hash_to_number: HashMap::new(),
                 tx_to_block: HashMap::new(),
                 slot_to_volumes: HashMap::new(),
+                bytecodes: HashMap::new(),
+                bytecode_raw_bytes: 0,
+                bytecode_e8_bytes: 0,
                 next_volume_id: 1,
             }),
+            latest_block_atomic: AtomicU64::new(0),
+            has_blocks_atomic: std::sync::atomic::AtomicBool::new(false),
             healed_bytes_total: AtomicU64::new(0),
+            max_disk_bytes: AtomicU64::new(0),
+            max_sealed_volumes: AtomicU64::new(0),
+            evicted_volumes_total: AtomicU64::new(0),
         };
 
         archive.reload_from_disk()?;
         Ok(archive)
+    }
+
+    /// Configures rolling E8-LZ4 disk/volume retention bounds (`0` = unlimited).
+    pub fn set_retention_limits(&self, max_disk_bytes: u64, max_sealed_volumes: usize) {
+        self.max_disk_bytes.store(max_disk_bytes, Ordering::Relaxed);
+        self.max_sealed_volumes
+            .store(max_sealed_volumes as u64, Ordering::Relaxed);
+    }
+
+    /// Returns total E8 bytes on disk across sealed volumes + persisted bytecode log.
+    pub fn total_archive_disk_bytes(&self) -> u64 {
+        let guard = self.inner.read().expect("store rwlock poisoned");
+        let vol_bytes: u64 = guard
+            .volumes
+            .values()
+            .map(|m| m.report.e8_archive_bytes)
+            .sum();
+        vol_bytes + guard.bytecode_e8_bytes
+    }
+
+    /// Permanently persists immutable contract bytecode in the E8-LZ4 + GF(256) bytecode log.
+    pub fn put_code(&self, address: Address, code: Vec<u8>) -> Result<bool> {
+        {
+            let guard = self.inner.read().expect("store rwlock poisoned");
+            if let Some(existing) = guard.bytecodes.get(&address)
+                && existing == &code
+            {
+                return Ok(false);
+            }
+        }
+        let mut raw = Vec::with_capacity(20 + code.len());
+        raw.extend_from_slice(&address);
+        raw.extend_from_slice(&code);
+        let e8_frame = e8_encode_block(&raw);
+
+        let mut hdr_raw = [0u8; WAL_HEADER_RAW_LEN];
+        hdr_raw[0..4].copy_from_slice(&WAL_FRAME_MAGIC);
+        hdr_raw[4..8].copy_from_slice(&(e8_frame.len() as u32).to_le_bytes());
+        let hdr_enc = encode_gf256_codewords(&hdr_raw);
+
+        let mut guard = self.inner.write().expect("store rwlock poisoned");
+        if let Some(existing) = guard.bytecodes.get(&address)
+            && existing == &code
+        {
+            return Ok(false);
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.bytecode_log_path)
+            .with_context(|| format!("open bytecode log {}", self.bytecode_log_path.display()))?;
+        f.write_all(&hdr_enc)?;
+        f.write_all(&e8_frame)?;
+        f.flush()?;
+
+        guard.bytecode_raw_bytes += raw.len() as u64;
+        guard.bytecode_e8_bytes += (hdr_enc.len() + e8_frame.len()) as u64;
+        guard.bytecodes.insert(address, code);
+        Ok(true)
+    }
+
+    /// Reads permanently cached contract bytecode in `<0.1 ms` from RAM.
+    pub fn get_code(&self, address: Address) -> Option<Vec<u8>> {
+        let guard = self.inner.read().expect("store rwlock poisoned");
+        guard.bytecodes.get(&address).cloned()
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1165,6 +1257,7 @@ impl HoloEvmArchive {
             wal.flush()?;
 
             let block_num = block.header.number;
+            guard.block_hash_to_number.insert(block.header.hash, block_num);
             for tx in &block.transactions {
                 guard.tx_to_block.insert(tx.hash, block_num);
             }
@@ -1182,6 +1275,9 @@ impl HoloEvmArchive {
                     .insert(block_num, d.new_value);
             }
             guard.pending_blocks.insert(block_num, block);
+            self.latest_block_atomic
+                .fetch_max(block_num, Ordering::Relaxed);
+            self.has_blocks_atomic.store(true, Ordering::Release);
 
             self.config.auto_compact_blocks > 0
                 && guard.pending_blocks.len() >= self.config.auto_compact_blocks
@@ -1312,7 +1408,82 @@ impl HoloEvmArchive {
         // Truncate WAL now that all blocks are safely synced in the sealed volume.
         let _ = File::create(&self.wal_path)?;
 
+        // Enforce rolling E8-LZ4 retention bounds if configured.
+        let max_bytes = self.max_disk_bytes.load(Ordering::Relaxed);
+        let max_vols = self.max_sealed_volumes.load(Ordering::Relaxed) as usize;
+        if max_bytes > 0 || max_vols > 0 {
+            self.evict_volumes_locked(&mut guard, max_bytes, max_vols);
+        }
+
         Ok(Some(report))
+    }
+
+    /// Evicts oldest sealed `.he8v` volume from disk + indices (used by disk headroom guard).
+    pub fn evict_oldest_volume(&self) -> Result<bool> {
+        let mut guard = self.inner.write().expect("store rwlock poisoned");
+        if guard.volumes.len() <= 1 {
+            return Ok(false);
+        }
+        let Some(&oldest_id) = guard.volumes.keys().next() else {
+            return Ok(false);
+        };
+        Ok(self.remove_volume_locked(&mut guard, oldest_id))
+    }
+
+    fn evict_volumes_locked(
+        &self,
+        guard: &mut StoreInner,
+        max_bytes: u64,
+        max_vols: usize,
+    ) {
+        while guard.volumes.len() > 1 {
+            let cur_bytes: u64 = guard
+                .volumes
+                .values()
+                .map(|m| m.report.e8_archive_bytes)
+                .sum::<u64>()
+                + guard.bytecode_e8_bytes;
+            let over_bytes = max_bytes > 0 && cur_bytes > max_bytes;
+            let over_vols = max_vols > 0 && guard.volumes.len() > max_vols;
+            if !over_bytes && !over_vols {
+                break;
+            }
+            let Some(&oldest_id) = guard.volumes.keys().next() else {
+                break;
+            };
+            if !self.remove_volume_locked(guard, oldest_id) {
+                break;
+            }
+        }
+    }
+
+    fn remove_volume_locked(&self, guard: &mut StoreInner, vol_id: u64) -> bool {
+        let Some(meta) = guard.volumes.remove(&vol_id) else {
+            return false;
+        };
+        let _ = fs::remove_file(&meta.path);
+        let start = meta.report.start_block;
+        let end = meta.report.end_block;
+        let removed_blocks: std::collections::HashSet<u64> = guard
+            .block_to_volume
+            .iter()
+            .filter_map(|(&b, &v)| if v == vol_id { Some(b) } else { None })
+            .collect();
+        for b in &removed_blocks {
+            guard.block_to_volume.remove(b);
+        }
+        guard
+            .block_hash_to_number
+            .retain(|_, b| !removed_blocks.contains(b) && !(*b >= start && *b <= end && !guard.pending_blocks.contains_key(b)));
+        guard
+            .tx_to_block
+            .retain(|_, b| !removed_blocks.contains(b));
+        guard.slot_to_volumes.retain(|_, refs| {
+            refs.retain(|r| r.volume_id != vol_id);
+            !refs.is_empty()
+        });
+        self.evicted_volumes_total.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Returns the archived block header + transactions at `block_number` (reading & self-healing
@@ -1345,6 +1516,152 @@ impl HoloEvmArchive {
         Ok(entries
             .into_iter()
             .find(|(hdr, _)| hdr.number == block_number))
+    }
+
+    /// Returns the archived block header + transactions by 32-byte block hash.
+    pub fn get_block_by_hash(&self, hash: B256) -> Result<Option<(BlockHeader, Vec<ArchivedTx>)>> {
+        let block_num = {
+            let guard = self.inner.read().expect("store rwlock poisoned");
+            guard.block_hash_to_number.get(&hash).copied()
+        };
+        match block_num {
+            Some(n) => self.get_block_by_number(n),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the archived transaction + enclosing block header by 32-byte tx hash.
+    pub fn get_transaction_by_hash(
+        &self,
+        tx_hash: B256,
+    ) -> Result<Option<(BlockHeader, ArchivedTx)>> {
+        let block_num = {
+            let guard = self.inner.read().expect("store rwlock poisoned");
+            guard.tx_to_block.get(&tx_hash).copied()
+        };
+        let Some(n) = block_num else {
+            return Ok(None);
+        };
+        let Some((hdr, txs)) = self.get_block_by_number(n)? else {
+            return Ok(None);
+        };
+        Ok(txs
+            .into_iter()
+            .find(|tx| tx.hash == tx_hash)
+            .map(|tx| (hdr, tx)))
+    }
+
+    /// Returns all archived transaction receipts for `block_number`, if present locally.
+    pub fn get_block_receipts(&self, block_number: u64) -> Result<Option<Vec<ArchivedReceipt>>> {
+        let vol_path = {
+            let guard = self.inner.read().expect("store rwlock poisoned");
+            if let Some(b) = guard.pending_blocks.get(&block_number) {
+                return Ok(Some(b.receipts.clone()));
+            }
+            let Some(&vol_id) = guard.block_to_volume.get(&block_number) else {
+                return Ok(None);
+            };
+            guard.volumes.get(&vol_id).map(|m| m.path.clone())
+        };
+        let Some(path) = vol_path else {
+            return Ok(None);
+        };
+        let (_, receipts_bytes, healed) =
+            self.read_volume_section(&path, VolumeSection::Receipts)?;
+        if healed > 0 {
+            self.healed_bytes_total
+                .fetch_add(healed as u64, Ordering::Relaxed);
+        }
+        let receipts = decode_receipts_section(&receipts_bytes)?;
+        Ok(Some(
+            receipts
+                .into_iter()
+                .filter(|r| r.block_number == block_number)
+                .collect(),
+        ))
+    }
+
+    /// Returns up to `count` headers ending at `newest_block` (ascending order) for local `eth_feeHistory`.
+    pub fn get_recent_headers(&self, count: usize, newest_block: u64) -> Result<Vec<BlockHeader>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let start = newest_block.saturating_sub((count as u64).saturating_sub(1));
+        let mut out = Vec::with_capacity(count);
+        for n in start..=newest_block {
+            if let Some((hdr, _)) = self.get_block_by_number(n)? {
+                out.push(hdr);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Scans archived receipts across `[from_block, to_block]` when fully covered locally.
+    /// Returns `Ok(None)` if any block in the range is not locally archived with receipts.
+    pub fn get_logs_in_range(
+        &self,
+        from_block: u64,
+        to_block: u64,
+        addresses: &[Address],
+        topics: &[Option<Vec<B256>>],
+    ) -> Result<Option<Vec<(u64, B256, B256, u64, ArchivedLog)>>> {
+        if from_block > to_block || to_block.saturating_sub(from_block) > 1024 {
+            return Ok(None);
+        }
+        // Verify full range coverage locally before scanning
+        {
+            let guard = self.inner.read().expect("store rwlock poisoned");
+            for b in from_block..=to_block {
+                let present = guard.pending_blocks.contains_key(&b)
+                    || guard.block_to_volume.contains_key(&b);
+                if !present {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut matched = Vec::new();
+        for b in from_block..=to_block {
+            let Some(receipts) = self.get_block_receipts(b)? else {
+                return Ok(None);
+            };
+            // If block had transactions but 0 receipts were ingested, treat as cold miss
+            if receipts.is_empty()
+                && let Some((_, txs)) = self.get_block_by_number(b)?
+                && !txs.is_empty()
+            {
+                return Ok(None);
+            }
+            for r in receipts {
+                for log in r.logs {
+                    if !addresses.is_empty() && !addresses.contains(&log.address) {
+                        continue;
+                    }
+                    let mut topic_ok = true;
+                    for (idx, filt) in topics.iter().enumerate() {
+                        if let Some(allowed) = filt {
+                            let Some(actual) = log.topics.get(idx) else {
+                                topic_ok = false;
+                                break;
+                            };
+                            if !allowed.contains(actual) {
+                                topic_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if topic_ok {
+                        matched.push((
+                            r.block_number,
+                            r.block_hash,
+                            r.transaction_hash,
+                            r.transaction_index,
+                            log,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Some(matched))
     }
 
     /// Returns the archived transaction receipt for `tx_hash` (reading & self-healing from disk).
@@ -1443,15 +1760,10 @@ impl HoloEvmArchive {
     }
 
     pub fn latest_block_number(&self) -> Option<u64> {
-        let guard = self.inner.read().expect("store rwlock poisoned");
-        let wal_max = guard.pending_blocks.keys().next_back().copied();
-        let vol_max = guard.block_to_volume.keys().next_back().copied();
-        match (wal_max, vol_max) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        if self.has_blocks_atomic.load(Ordering::Acquire) {
+            return Some(self.latest_block_atomic.load(Ordering::Relaxed));
         }
+        None
     }
 
     pub fn earliest_block_number(&self) -> Option<u64> {
@@ -1595,6 +1907,9 @@ impl HoloEvmArchive {
             (None, None) => None,
         };
 
+        let total_raw = total_raw + guard.bytecode_raw_bytes;
+        let total_e8 = total_e8 + guard.bytecode_e8_bytes;
+
         ArchiveStats {
             chain_id: self.config.chain_id,
             latest_block,
@@ -1617,6 +1932,10 @@ impl HoloEvmArchive {
             savings_vs_lz4_pct: savings_pct(total_lz4, total_e8),
             storage_savings_vs_lz4_pct: savings_pct(total_storage_lz4, total_storage_e8),
             healed_bytes_total: self.healed_bytes_total(),
+            bytecodes_cached: guard.bytecodes.len(),
+            bytecode_raw_bytes: guard.bytecode_raw_bytes,
+            bytecode_e8_bytes: guard.bytecode_e8_bytes,
+            evicted_volumes_total: self.evicted_volumes_total.load(Ordering::Relaxed),
             volumes,
         }
     }
@@ -1703,6 +2022,7 @@ impl HoloEvmArchive {
             let mut txs_count = 0usize;
             for (hdr, txs) in &blocks {
                 guard.block_to_volume.insert(hdr.number, vol_id);
+                guard.block_hash_to_number.insert(hdr.hash, hdr.number);
                 txs_count += txs.len();
                 for tx in txs {
                     guard.tx_to_block.insert(tx.hash, hdr.number);
@@ -1786,6 +2106,7 @@ impl HoloEvmArchive {
                 }
                 let block = decode_single_committed_block(&dec.data)?;
                 let bnum = block.header.number;
+                guard.block_hash_to_number.insert(block.header.hash, bnum);
                 for tx in &block.transactions {
                     guard.tx_to_block.insert(tx.hash, bnum);
                 }
@@ -1804,6 +2125,59 @@ impl HoloEvmArchive {
                 }
                 guard.pending_blocks.insert(bnum, block);
             }
+        }
+
+        // 3. Replay permanent E8-protected contract bytecode log (`bytecode.e8log`) if present.
+        if self.bytecode_log_path.exists() {
+            let log_bytes = fs::read(&self.bytecode_log_path)?;
+            let mut offset = 0usize;
+            while offset + WAL_HEADER_ENCODED_LEN <= log_bytes.len() {
+                let Ok((hdr_raw, hdr_healed)) =
+                    decode_gf256_codewords(&log_bytes[offset..offset + WAL_HEADER_ENCODED_LEN])
+                else {
+                    break;
+                };
+                if hdr_raw[0..4] != WAL_FRAME_MAGIC {
+                    break;
+                }
+                let frame_len =
+                    u32::from_le_bytes([hdr_raw[4], hdr_raw[5], hdr_raw[6], hdr_raw[7]]) as usize;
+                let frame_start = offset + WAL_HEADER_ENCODED_LEN;
+                if frame_start + frame_len > log_bytes.len() {
+                    break;
+                }
+                let Ok(dec) = e8_decode_block(&log_bytes[frame_start..frame_start + frame_len]) else {
+                    break;
+                };
+                offset = frame_start + frame_len;
+                let total_healed = hdr_healed + dec.healed_bytes;
+                if total_healed > 0 {
+                    self.healed_bytes_total
+                        .fetch_add(total_healed as u64, Ordering::Relaxed);
+                }
+                if dec.data.len() >= 20 {
+                    let mut addr = [0u8; 20];
+                    addr.copy_from_slice(&dec.data[..20]);
+                    let code = dec.data[20..].to_vec();
+                    guard.bytecode_raw_bytes += dec.data.len() as u64;
+                    guard.bytecode_e8_bytes += (WAL_HEADER_ENCODED_LEN + frame_len) as u64;
+                    guard.bytecodes.insert(addr, code);
+                }
+            }
+        }
+
+        // Sync lock-free tip height atomic from reloaded disk state
+        let wal_max = guard.pending_blocks.keys().next_back().copied();
+        let vol_max = guard.block_to_volume.keys().next_back().copied();
+        let reloaded_max = match (wal_max, vol_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(m) = reloaded_max {
+            self.latest_block_atomic.store(m, Ordering::Relaxed);
+            self.has_blocks_atomic.store(true, Ordering::Release);
         }
 
         Ok(())

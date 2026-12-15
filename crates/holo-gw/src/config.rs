@@ -40,6 +40,15 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_INDEXER_URL", default_value = "http://127.0.0.1:8891")]
     pub indexer_url: String,
 
+    /// Comma-separated Plane 2 GPA/indexer failover URLs (used automatically on 429/5xx)
+    #[arg(
+        long,
+        env = "HOLO_INDEXER_FALLBACK_URLS",
+        value_delimiter = ',',
+        default_value = "https://api.mainnet-beta.solana.com"
+    )]
+    pub indexer_fallback_urls: Vec<String>,
+
     /// Optional separate Plane 3 E8 Archive URL (defaults to indexer_url)
     #[arg(long, env = "HOLO_ARCHIVE_URL")]
     pub archive_url: Option<String>,
@@ -93,16 +102,20 @@ pub struct GwConfig {
     )]
     pub evm_upstreams: String,
 
-    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for historical fallback
+    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for local-first serving & historical fallback
     #[arg(long, env = "HOLO_EVM_ARCHIVE_URL")]
     pub evm_archive_url: Option<String>,
+
+    /// Comma-separated EVM chain slugs owned locally by this shard's `holo-evm-archive`
+    #[arg(long, env = "HOLO_EVM_LOCAL_CHAINS", value_delimiter = ',')]
+    pub evm_local_chains: Vec<String>,
 
     /// NOFLOWERS ERC-20 contract address on Elysium (99901)
     #[arg(long, env = "HOLO_NOFLOWERS_TOKEN", default_value = NOFLOWERS_TOKEN_ADDRESS)]
     pub noflowers_token: String,
 
     /// EVM treasury address receiving NOFLOWERS x402 payments
-    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x000000000000000000000000000000000000dEaD")]
+    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1")]
     pub pay_to_evm: String,
 
     /// Price per credit in micro-USDC (1e-6 USDC). Default: 5 = $0.000005/credit ($5 / 1M credits)
@@ -134,7 +147,7 @@ pub struct GwConfig {
     pub admin_secret: String,
 
     /// Bearer token for trusted first-party apps (e.g. the FTL server) to charge prepaid sessions
-    /// via `POST /x402/session/charge`. Endpoint is disabled (404) when unset, empty or whitespace.
+    /// via POST /x402/session/charge. Endpoint is disabled (404) when unset, empty or whitespace.
     #[arg(long, env = "HOLOSOL_APP_CHARGE_TOKEN")]
     pub app_charge_token: Option<String>,
 
@@ -169,6 +182,34 @@ pub struct GwConfig {
     /// Hourly hardware burn rate for this node in EUR (exposed via `GET /metrics` for fleet P&L)
     #[arg(long, env = "HOLO_NODE_HOURLY_BURN_EUR", default_value_t = 0.0)]
     pub node_hourly_burn_eur: f64,
+
+    /// Max slots retained in the hot in-RAM stream replay ring (bounded for 64 GiB Agave co-residency)
+    #[arg(long, env = "HOLO_STREAM_RING_SLOTS", default_value_t = crate::stream_hub::RAM_RING_CAPACITY_SLOTS)]
+    pub stream_ring_slots: usize,
+
+    /// Optional internal fleet bypass token (serves local-Agave-first RPC & snapshots with X-Holosol-Caller: stacc-fleet)
+    #[arg(long, env = "HOLO_FLEET_TOKEN")]
+    pub fleet_token: Option<String>,
+
+    /// Local directory holding compact Solana mainnet snapshot archives (`snapshot-*.tar.zst`)
+    #[arg(long, env = "HOLO_SNAPSHOTS_DIR", default_value = "/mnt/ledger/snapshots")]
+    pub snapshots_dir: String,
+
+    /// Local path to Solana mainnet `genesis.tar.bz2`
+    #[arg(long, env = "HOLO_GENESIS_PATH", default_value = "/mnt/ledger/ledger/genesis.tar.bz2")]
+    pub genesis_path: String,
+
+    /// Optional 302 redirect target for `/genesis.tar.bz2` on gateway-only nodes without a local ledger
+    #[arg(long, env = "HOLO_GENESIS_FALLBACK_URL")]
+    pub genesis_fallback_url: Option<String>,
+
+    /// Credits charged per full mainnet snapshot download (default: 200 cr = $0.01 @ 50 micro-USDC/cr)
+    #[arg(long, env = "HOLO_SNAPSHOT_FULL_CREDITS", default_value_t = 200)]
+    pub snapshot_full_credits: u64,
+
+    /// Credits charged per incremental mainnet snapshot download (default: 20 cr = $0.001 @ 50 micro-USDC/cr)
+    #[arg(long, env = "HOLO_SNAPSHOT_INC_CREDITS", default_value_t = 20)]
+    pub snapshot_inc_credits: u64,
 }
 
 impl GwConfig {
@@ -188,7 +229,7 @@ impl GwConfig {
         }
     }
 
-    /// Configured first-party app charge token, or `None` if unset/empty/whitespace.
+    /// Configured first-party app charge token, or None if unset/empty/whitespace.
     pub fn app_charge_token(&self) -> Option<&str> {
         self.app_charge_token
             .as_deref()
@@ -198,6 +239,23 @@ impl GwConfig {
 
     pub fn archive_endpoint(&self) -> &str {
         self.archive_url.as_deref().unwrap_or(&self.indexer_url)
+    }
+
+    /// Ordered deduplicated Plane 2 GPA/indexer failover chain: primary `indexer_url` followed
+    /// by configured `indexer_fallback_urls`.
+    pub fn indexer_failover_chain(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.indexer_url.trim();
+        if !primary.is_empty() {
+            out.push(primary.to_string());
+        }
+        for u in &self.indexer_fallback_urls {
+            let clean = u.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+            }
+        }
+        out
     }
 
     pub fn parsed_evm_upstreams(&self) -> std::collections::BTreeMap<String, String> {

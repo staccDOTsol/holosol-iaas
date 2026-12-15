@@ -10,8 +10,10 @@ anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

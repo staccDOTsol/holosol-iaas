@@ -31,10 +31,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::{debug, info, warn};
 
-pub const RAM_RING_CAPACITY_SLOTS: usize = 4_096;
-pub const MAX_EVENTS_PER_SLOT: usize = 2_048;
-pub const MAX_DEDUPE_KEYS: usize = 500_000;
-pub const LIVE_BROADCAST_CAPACITY: usize = 8_192;
+pub const RAM_RING_CAPACITY_SLOTS: usize = 128;
+pub const MAX_EVENTS_PER_SLOT: usize = 512;
+pub const MAX_DEDUPE_KEYS: usize = 100_000;
+pub const LIVE_BROADCAST_CAPACITY: usize = 2_048;
 
 pub const SPL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const SPL_TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
