@@ -7,6 +7,11 @@ use std::collections::BTreeMap;
 /// Can be overridden via `HOLO_EVM_UPSTREAMS`.
 pub const DEFAULT_EVM_UPSTREAMS: &str = "elysium=https://rpc.montramarkets.xyz,base=https://mainnet.base.org,ethereum=https://ethereum-rpc.publicnode.com,hyperevm=https://rpc.hyperliquid.xyz/evm,arbitrum=https://arb1.arbitrum.io/rpc";
 
+/// More providers for batched reads, all of them already in the `holo-evm-archive` pools
+/// (`chain=url|url,...`). Ethereum and Polygon have no other public one that takes batches.
+/// Can be overridden via `HOLO_EVM_BATCH_PEERS`.
+pub const DEFAULT_EVM_BATCH_PEERS: &str = "arbitrum=https://arbitrum-one-rpc.publicnode.com,avalanche=https://api.avax.network/ext/bc/C/rpc,base=https://mainnet.base.org,bnb=https://bsc-dataseed.binance.org|https://bsc-dataseed1.defibit.io,hyperevm=https://rpc.hyperlend.finance,monad=https://rpc1.monad.xyz|https://rpc3.monad.xyz,optimism=https://mainnet.optimism.io,robinhood=https://robinhood-rpc.publicnode.com,sei=https://sei-evm-rpc.publicnode.com,xlayer=https://xlayerrpc.okx.com|https://rpc.xlayer.tech";
+
 /// Supported chains for 1-click dedicated Cherry bare-metal node provisioning (`POST /x402/nodes`).
 pub const SUPPORTED_DEDICATED_CHAINS: &[&str] = &[
     "solana",

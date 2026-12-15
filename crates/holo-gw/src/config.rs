@@ -119,7 +119,11 @@ pub struct GwConfig {
 
     /// More providers for batched EVM reads, tried in order when the upstream above is rate limited or
     /// refuses the batch: `chain=url|url,chain2=url`
-    #[arg(long, env = "HOLO_EVM_BATCH_PEERS", default_value = "")]
+    #[arg(
+        long,
+        env = "HOLO_EVM_BATCH_PEERS",
+        default_value = holo_common::evm::DEFAULT_EVM_BATCH_PEERS
+    )]
     pub evm_batch_peers: String,
 
     /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for local-first serving & historical fallback
