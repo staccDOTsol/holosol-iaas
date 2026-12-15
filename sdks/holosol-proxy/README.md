@@ -7,7 +7,8 @@ Swap `RPC_URL` on **any** existing Solana or EVM tool (`solana-cli`, `cast`, `fo
 - **Solana**: `http://127.0.0.1:8899` -> `https://rpc.holosol.xyz` (override with `--upstream` or `HOLOSOL_UPSTREAM`)
 - **All 13 EVM chains**: `http://127.0.0.1:8545/:chain` -> `https://holosol.xyz/evm/:chain`
   - `ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche`, `bnb`, `monad`, `sei`, `xlayer`, `hyperevm`, `elysium`, `robinhood` (alias `4663`)
-- **Zero-config starter trial**: if no `HOLOSOL_API_KEY` or wallet is set, lazily claims a 50-call starter key from `POST https://holosol.xyz/api/trial-key` on the first runtime HTTP `402` (never on install or import), and falls back to `https://api.mainnet-beta.solana.com` if trial credits are exhausted.
+- **Free reads built in**: with no `HOLOSOL_API_KEY`, session or wallet, unpaid calls send `X-Holosol-Trial: 1`, so the first 5 eligible single reads per 10 minutes (`getSlot`, `getBalance`, `eth_blockNumber`, ...) return `200` with `X-Holosol-Trial-Remaining`. On a `402` it also tries a starter key from `POST https://holosol.xyz/api/trial-key` (never on install or import). Turn the header off with `--no-trial`.
+- **No silent fallback**: when free reads run out and no wallet is set, you get the `402` back. `--public-fallback <url>` opts in to serving unpaid Solana calls from a public RPC instead; it logs a warning and every such response carries `x-holosol-fallback: <url>`.
 
 ## Quickstart (Node 20+, Zero `npm install`)
 
@@ -16,7 +17,8 @@ Run directly from `holosol.xyz` with zero dependencies or clone:
 ```bash
 curl -fsSL https://holosol.xyz/proxy.mjs | node
 # Or with an existing Zero-SDK session token:
-curl -fsSL https://holosol.xyz/proxy.mjs | node -- --session hs_...
+# Passing flags through a pipe needs --input-type=module and a "-" for stdin:
+curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module - --session hs_...
 # Or import the hosted zero-dependency fetch drop-in directly in ESM:
 # import { createHolosolFetch } from "https://holosol.xyz/fetch.mjs"
 ```

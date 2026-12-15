@@ -4,7 +4,7 @@
  *
  * Examples:
  *   curl -fsSL https://holosol.xyz/proxy.mjs | node
- *   curl -fsSL https://holosol.xyz/proxy.mjs | node -- --session hs_...
+ *   curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module - --session hs_...
  *   node ./bin/holosol-proxy.mjs --simulate-only
  *   node ./bin/holosol-proxy.mjs --key ~/.config/solana/id.json --facilitator payai
  */
@@ -38,6 +38,9 @@ Options:
   --session <token>        Pre-funded session token (other local users may see it in the process list; HOLOSOL_SESSION_TOKEN is safer)
   --allow-origin <url>     Let this site or browser extension use the proxy, e.g. chrome-extension://<id> (repeatable; local pages always can)
   --simulate-only          Parse 402 quotes without signing or spending
+  --no-trial               Don't send X-Holosol-Trial: 1 (built-in 5 free reads per 10m) on unpaid calls
+  --public-fallback <url>  After free reads run out, serve unpaid Solana calls from this public RPC instead of
+                           returning 402 (off by default; every fallback response carries x-holosol-fallback)
   --quiet                  Suppress per-request quote/settlement logs
   -h, --help               Show this help
 
@@ -67,6 +70,8 @@ function parseArgs(argv) {
     allowOrigins: [],
     simulateOnly: false,
     quiet: false,
+    serverTrial: true,
+    fallbackRpcUrl: null,
   };
 
   let i = 0;
@@ -87,6 +92,12 @@ function parseArgs(argv) {
       process.exit(0);
     } else if (arg === "--simulate-only") {
       opts.simulateOnly = true;
+    } else if (arg === "--no-trial") {
+      opts.serverTrial = false;
+    } else if (arg === "--public-fallback") {
+      const u = value(arg);
+      if (!/^https:\/\//i.test(u)) throw new Error("--public-fallback must be an https:// URL");
+      opts.fallbackRpcUrl = u;
     } else if (arg === "--quiet") {
       opts.quiet = true;
     } else if (arg === "--host") {
@@ -150,6 +161,9 @@ async function main() {
     maxTotalSol: opts.maxTotalSol,
     allowOrigins: opts.allowOrigins,
     simulateOnly: opts.simulateOnly,
+    serverTrial: opts.serverTrial,
+    fallbackRpcUrl: opts.fallbackRpcUrl,
+    warn: (msg) => console.error(redactSecrets(msg)),
     log,
     onQuote: (quote) => {
       log(
@@ -178,6 +192,8 @@ async function main() {
       payer: payerKeypair?.publicKey ?? null,
       hasSessionToken: Boolean(sessionToken),
       simulateOnly: opts.simulateOnly,
+      freeTrialHeader: opts.serverTrial,
+      publicFallback: opts.fallbackRpcUrl,
       evmChains: Object.keys(HOLOSOL_EVM_CHAINS),
     })
   );

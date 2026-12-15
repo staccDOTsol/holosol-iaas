@@ -30,6 +30,8 @@ export const HOLOSOL_DEFAULT_UPSTREAM = "https://holosol.xyz";
 export const HOLOSOL_SOLANA_RPC_URL = "https://rpc.holosol.xyz";
 export const HOLOSOL_FALLBACK_SOLANA_RPC = "https://api.mainnet-beta.solana.com";
 export const HOLOSOL_TRIAL_KEY_URL = "https://holosol.xyz/api/trial-key";
+/** Opt-in header for Holosol's built-in free reads (5 eligible single reads per 10m on /rpc and /evm/{chain}). */
+export const HEADER_HOLOSOL_TRIAL = "X-Holosol-Trial";
 export const HOLOSOL_PRICING_URL = "https://holosol.xyz/pricing";
 export const STICKY_PUBLIC_FALLBACK_TTL_MS = 15 * 60 * 1000;
 export const SOLANA_MAINNET_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
@@ -475,7 +477,11 @@ export class HolosolX402Client {
     this.simulateOnly = Boolean(opts.simulateOnly);
     this.autoTrial = opts.autoTrial !== false;
     this.trialKeyUrl = opts.trialKeyUrl ?? HOLOSOL_TRIAL_KEY_URL;
-    this.fallbackRpcUrl = opts.fallbackRpcUrl === undefined ? HOLOSOL_FALLBACK_SOLANA_RPC : opts.fallbackRpcUrl;
+    // Send X-Holosol-Trial: 1 on unauthenticated calls so the built-in free reads work out of the box.
+    this.serverTrial = opts.serverTrial !== false;
+    // Public-RPC fallback is off unless asked for: it serves non-Holosol data, so it must never be silent.
+    this.fallbackRpcUrl = opts.fallbackRpcUrl ?? null;
+    this.warn = typeof opts.warn === "function" ? opts.warn : (msg) => console.error(msg);
     this.stickyFallbackTtlMs = opts.stickyFallbackTtlMs ?? STICKY_PUBLIC_FALLBACK_TTL_MS;
     this.maxPaymentUsd = parseLimit("maxPaymentUsd", opts.maxPaymentUsd, DEFAULT_MAX_PAYMENT_USD);
     this.maxPaymentSol = parseLimit("maxPaymentSol", opts.maxPaymentSol, DEFAULT_MAX_PAYMENT_SOL);
@@ -552,12 +558,23 @@ export class HolosolX402Client {
   async _fallbackToPublic(init) {
     const fbHeaders = new Headers(init.headers ?? {});
     fbHeaders.delete(HEADER_HOLOSOL_SESSION);
+    fbHeaders.delete(HEADER_HOLOSOL_TRIAL);
     fbHeaders.delete("authorization");
     fbHeaders.delete("x-api-key");
-    return this.fetchFn(this.fallbackRpcUrl, {
+    const now = Date.now();
+    if (!this._lastFallbackWarnAt || now - this._lastFallbackWarnAt > 60_000) {
+      this._lastFallbackWarnAt = now;
+      this.warn(
+        `[holosol-proxy] WARNING: serving from public fallback ${this.fallbackRpcUrl}, NOT Holosol (trial used up or unpaid). Responses carry x-holosol-fallback.`
+      );
+    }
+    const resp = await this.fetchFn(this.fallbackRpcUrl, {
       ...init,
       headers: fbHeaders,
     });
+    const headers = new Headers(resp.headers);
+    headers.set("x-holosol-fallback", this.fallbackRpcUrl);
+    return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers });
   }
 
   async fetch(url, init = {}) {
@@ -578,7 +595,8 @@ export class HolosolX402Client {
       if (!this.sessionToken) this.sessionToken = explicitKey;
     }
 
-    const canUsePublicFallback = !callerHasExplicitAuth && Boolean(this.fallbackRpcUrl) && !urlStr.includes("/evm/");
+    const canAutoTrial = !callerHasExplicitAuth && !urlStr.includes("/evm/");
+    const canUsePublicFallback = canAutoTrial && Boolean(this.fallbackRpcUrl);
 
     // Fast path 1: sticky public-RPC fallback latch active -> 0 requests to rpc.holosol.xyz or /api/trial-key
     if (canUsePublicFallback && Date.now() < _processFallbackState.stickyPublicFallbackUntil) {
@@ -588,17 +606,22 @@ export class HolosolX402Client {
     // Fast path 2: active trial session URL -> Calls 2..50 go straight to https://holosol.xyz/s/hs_trial_* (0 extra round trips)
     let targetUrl = url;
     let usingTrialUrl = false;
-    if (canUsePublicFallback && this.autoTrial && _processFallbackState.trialSessionUrl) {
+    if (canAutoTrial && this.autoTrial && _processFallbackState.trialSessionUrl) {
       targetUrl = _processFallbackState.trialSessionUrl;
       usingTrialUrl = true;
     }
 
+    const firstHeaders = usingTrialUrl ? new Headers(init.headers ?? {}) : this._buildHeaders(init.headers);
+    if (!usingTrialUrl && this.serverTrial && !callerHasExplicitAuth && !this.sessionToken && !firstHeaders.has(HEADER_HOLOSOL_TRIAL)) {
+      firstHeaders.set(HEADER_HOLOSOL_TRIAL, "1");
+    }
     let resp = await this.fetchFn(targetUrl, {
       ...init,
       redirect: "error", // credentials must not follow a redirect to another site
-      headers: usingTrialUrl ? new Headers(init.headers ?? {}) : this._buildHeaders(init.headers),
+      headers: firstHeaders,
     });
 
+    const firstResp = resp;
     const initialSession = extractSessionToken(resp);
     if (initialSession) this.sessionToken = initialSession;
 
@@ -610,8 +633,8 @@ export class HolosolX402Client {
         if (this.sessionToken && this.sessionToken.startsWith("hs_trial_")) {
           this.sessionToken = null;
         }
-        _processFallbackState.stickyPublicFallbackUntil = Date.now() + this.stickyFallbackTtlMs;
         if (canUsePublicFallback) {
+          _processFallbackState.stickyPublicFallbackUntil = Date.now() + this.stickyFallbackTtlMs;
           return this._fallbackToPublic(init);
         }
       }
@@ -654,7 +677,7 @@ export class HolosolX402Client {
         parseErr = err;
       }
 
-      if (canUsePublicFallback && this.autoTrial && !_processFallbackState.trialAttempted) {
+      if (canAutoTrial && this.autoTrial && !_processFallbackState.trialAttempted) {
         _processFallbackState.trialAttempted = true;
         let trialUrl = buildTrialSessionUrl(resp.headers?.get?.("x-holosol-trial-url"));
         let trialToken = extractTokenFromSessionUrl(trialUrl);
@@ -710,6 +733,11 @@ export class HolosolX402Client {
       if (canUsePublicFallback) {
         _processFallbackState.stickyPublicFallbackUntil = Date.now() + this.stickyFallbackTtlMs;
         return this._fallbackToPublic(init);
+      }
+
+      // No wallet and no fallback: hand the 402 back as-is instead of failing inside the proxy.
+      if (!this.payerKeypair && !this.payHandler) {
+        return new Response(bodyText, { status: 402, statusText: "Payment Required", headers: firstResp.headers });
       }
 
       if (!required) {

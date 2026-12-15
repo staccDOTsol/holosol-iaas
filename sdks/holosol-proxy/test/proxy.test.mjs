@@ -19,6 +19,7 @@ import {
   HEADER_PAYMENT_SIGNATURE,
   HOLOSOL_EVM_CHAINS,
   HOLOSOL_FACILITATORS,
+  HolosolX402Client,
   SOLANA_MAINNET_CAIP2,
   buildSolanaPaymentPayload,
   decodeBase64Json,
@@ -32,6 +33,7 @@ import {
 import { createHolosolProxyServers } from "../lib/server.mjs";
 
 const TREASURY_PUBKEY = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv";
+const LIVE_PAY_TO = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth"; // live payTo as of 2026-12-15
 const TREASURY_USDC_ATA = "GpbdS3gc7c78u9GdYehUiSnTQEoF52wsdXrpXTWa2dXK";
 const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
 
@@ -336,7 +338,7 @@ test("LIVE E2E against https://holosol.xyz: getHealth, all 13 EVM eth_chainId, a
     assert.equal(quote.zeroSolGas, true);
     assert.equal(quote.bazaarPresent, true);
     assert.ok(Number(quote.amountAtomic) >= 100);
-    assert.equal(quote.payTo, TREASURY_PUBKEY);
+    assert.equal(quote.payTo, LIVE_PAY_TO);
     assert.equal(quotes.length, 1);
   } finally {
     await proxy.close();
@@ -409,6 +411,8 @@ test("auto-trial bootstrap via /api/trial-key on 402 -> direct /s/hs_trial_* cal
     solanaPort: 0,
     evmPort: 0,
     fetchFn: mockFetch,
+    fallbackRpcUrl: "https://api.mainnet-beta.solana.com",
+    warn: () => {},
   });
   const info = await proxy.start();
   try {
@@ -516,7 +520,13 @@ test("sticky public fallback when /api/trial-key fails: Call 2 & Call 3 make 0 f
     });
   };
 
-  const proxy = createHolosolProxyServers({ solanaPort: 0, evmPort: 0, fetchFn: mockFetch });
+  const proxy = createHolosolProxyServers({
+    solanaPort: 0,
+    evmPort: 0,
+    fetchFn: mockFetch,
+    fallbackRpcUrl: "https://api.mainnet-beta.solana.com",
+    warn: () => {},
+  });
   const info = await proxy.start();
   try {
     for (const id of [1, 2, 3]) {
@@ -535,4 +545,73 @@ test("sticky public fallback when /api/trial-key fails: Call 2 & Call 3 make 0 f
     resetHolosolStickyState();
     await proxy.close();
   }
+});
+
+test("unpaid calls opt in to the built-in free reads with X-Holosol-Trial: 1", async () => {
+  resetHolosolStickyState();
+  const seen = [];
+  const mockFetch = async (url, init) => {
+    seen.push({ url: String(url), trial: new Headers(init?.headers ?? {}).get("x-holosol-trial") });
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 123 }), {
+      status: 200,
+      headers: { "content-type": "application/json", "x-holosol-trial-remaining": "4" },
+    });
+  };
+  const client = new HolosolX402Client({ fetchFn: mockFetch });
+  const r = await client.fetch("https://rpc.holosol.xyz/", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }),
+  });
+  assert.equal(r.status, 200);
+  assert.equal(seen[0].trial, "1");
+
+  const paid = new HolosolX402Client({ fetchFn: mockFetch, sessionToken: "hs_paid_token_123" });
+  await paid.fetch("https://rpc.holosol.xyz/", { method: "POST", body: "{}" });
+  assert.equal(seen[1].trial, null, "a paid session does not ask for the trial");
+
+  const off = new HolosolX402Client({ fetchFn: mockFetch, serverTrial: false });
+  await off.fetch("https://rpc.holosol.xyz/", { method: "POST", body: "{}" });
+  assert.equal(seen[2].trial, null);
+});
+
+test("no public fallback by default: unpaid 402 with no wallet is returned as 402, never silently rerouted", async () => {
+  resetHolosolStickyState();
+  const hits = [];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    hits.push(u);
+    if (u.includes("/api/trial-key")) return new Response("nope", { status: 500 });
+    return new Response(JSON.stringify({ error: "payment required" }), {
+      status: 402,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const client = new HolosolX402Client({ fetchFn: mockFetch });
+  const r = await client.fetch("https://rpc.holosol.xyz/", { method: "POST", body: "{}" });
+  assert.equal(r.status, 402);
+  assert.ok(!hits.some((u) => u.includes("mainnet-beta")), "no call to a public RPC");
+});
+
+test("opt-in public fallback is loud: warns and tags responses with x-holosol-fallback", async () => {
+  resetHolosolStickyState();
+  const warnings = [];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes("api.mainnet-beta.solana.com")) {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 1 }), { status: 200 });
+    }
+    if (u.includes("/api/trial-key")) return new Response("nope", { status: 500 });
+    return new Response("{}", { status: 402 });
+  };
+  const client = new HolosolX402Client({
+    fetchFn: mockFetch,
+    fallbackRpcUrl: "https://api.mainnet-beta.solana.com",
+    warn: (m) => warnings.push(m),
+  });
+  const r = await client.fetch("https://rpc.holosol.xyz/", { method: "POST", body: "{}" });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-holosol-fallback"), "https://api.mainnet-beta.solana.com");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /NOT Holosol/);
 });

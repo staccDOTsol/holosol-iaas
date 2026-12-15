@@ -117,6 +117,8 @@ export function createHolosolProxyServers(opts = {}) {
           autoTrial: opts.autoTrial,
           trialKeyUrl: opts.trialKeyUrl,
           fallbackRpcUrl: opts.fallbackRpcUrl,
+          serverTrial: opts.serverTrial,
+          warn: opts.warn,
           stickyFallbackTtlMs: opts.stickyFallbackTtlMs,
           maxPaymentUsd: opts.maxPaymentUsd,
           maxPaymentSol: opts.maxPaymentSol,

@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.1.2 (unreleased)
+## 0.1.3 (unreleased)
+
+- Unpaid calls now send `X-Holosol-Trial: 1`, so the 5 free reads per 10 minutes work out of the box. Before, the first call got a `402`. `--no-trial` turns it off.
+- The public-RPC fallback is off by default. Opt in with `--public-fallback <url>`; it warns on stderr (also with `--quiet`) and tags responses with `x-holosol-fallback`. Without it, an unpaid call with no wallet returns the `402` instead of an error.
+- README: the piped `--session` example now uses `node --input-type=module - --session ...`, which works; `| node -- --session` did not.
+
+## 0.1.2 (2026-12-15)
 
 - Added the Apache-2.0 LICENSE file that `package.json` already names.
 - SOL payments now have a limit: `maxPaymentSol`, default 0.0005 SOL per payment. Raise it if you pay larger quotes in SOL.
