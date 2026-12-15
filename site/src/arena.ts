@@ -691,6 +691,33 @@ export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGa
   ];
 }
 
+/**
+ * A sibling can say playableNow: true for a capital game that cannot pay anyone yet.
+ * Arena does not pass that on: negative EV, a chain that has not mined past genesis,
+ * or a product site the feed itself reports as down all read as not playable.
+ */
+export function siblingGameBlockedReason(
+  gameId: string,
+  raw: Record<string, unknown>,
+  expectedValueBps: number | null
+): string | null {
+  const playClass = classifyPlayClass(gameId, raw.category, raw.playClass);
+  if (playClass !== "capital_game") return null;
+  if (expectedValueBps !== null && expectedValueBps < 0) return "negative-ev";
+  const st =
+    raw.activeGameState && typeof raw.activeGameState === "object" && !Array.isArray(raw.activeGameState)
+      ? (raw.activeGameState as Record<string, unknown>)
+      : {};
+  const proof =
+    raw.proof && typeof raw.proof === "object" && !Array.isArray(raw.proof) ? (raw.proof as Record<string, unknown>) : {};
+  const height = toFiniteOrNull(st.chainHeight ?? proof.height);
+  if (height !== null && height <= 0 && /mining|pow/i.test(gameId)) return "chain-at-genesis";
+  for (const [k, v] of Object.entries(st)) {
+    if (/SiteLive$/.test(k) && v === false) return "site-down";
+  }
+  return null;
+}
+
 function normalizeSiblingGame(
   cfg: SiblingOriginConfig,
   raw: Record<string, unknown>,
@@ -708,9 +735,8 @@ function normalizeSiblingGame(
   // Hard safety guard: never allow closed program 62c8kgj1 to report playableNow: true
   const rawStr = JSON.stringify(raw);
   const hitsClosedProgram = rawStr.includes(CLOSED_PROGRAM_BLOCKLIST);
-  const playableNow = hitsClosedProgram ? false : Boolean(raw.playableNow);
-
   const expectedValueBps = toFiniteOrNull(raw.expectedValueBps ?? raw.evBps);
+  const playableNow = hitsClosedProgram ? false : Boolean(raw.playableNow) && !siblingGameBlockedReason(gameId, raw, expectedValueBps);
   const netAprPct = toFiniteOrNull(raw.netAprPct ?? raw.expectedNetAprPct ?? raw.aprPct);
   const winRatePct = toFiniteOrNull(raw.winRatePct);
   const maxLossBps = clamp(toFiniteOrNull(raw.maxLossBps) ?? 10_000, 0, 10_000);
