@@ -10,8 +10,8 @@ import { TREASURY_USDC_ATA, redactSecrets } from "./x402";
 
 export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
 export const GAME_SCHEMA_VERSION = "holosol.game.v1";
-export const ARENA_CACHE_TTL_MS = 60_000;
-export const WARES_CACHE_TTL_MS = 60_000;
+export const ARENA_CACHE_TTL_MS = 300_000;
+export const WARES_CACHE_TTL_MS = 300_000;
 export const SIBLING_FETCH_TIMEOUT_MS = 2_500;
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
@@ -804,6 +804,7 @@ async function fetchSingleOriginGamesUrl(
         accept: "application/json",
         "user-agent": "holosol-arena/1.0 (stacc-fleet)",
         "x-holosol-probe": "1",
+        "x-holosol-no-fanout": "1",
       },
     });
     const rttMs = Date.now() - started;
