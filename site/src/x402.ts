@@ -4405,20 +4405,6 @@ export function buildAgentGuide(
       "3. Read PAYMENT-RESPONSE header for sessionToken and send Authorization: Bearer <sessionToken> (or use /s/<token>) for volume tier discounts (1.0x -> 0.55x).",
     ],
     railPayloadFormats: {
-      solana_batch_settlement_voucher: {
-        payloadShape: {
-          channelPda: "<base58 32B pubkey>",
-          payer: "<base58 32B Ed25519 pubkey>",
-          payee: env.TREASURY_SOL,
-          asset: `${USDC_MAINNET_MINT} | ${NATIVE_SOL_ASSET}`,
-          seq: "monotonic u64 > previous seq",
-          cumulativeAmount: "previous + >= accepted.amount",
-          expiryUnix: "unix seconds > now",
-          signature: "<base58 64B Ed25519 signature>",
-        },
-        canonicalSigningBytes:
-          '175 bytes: b"holosol-x402-voucher-v1" (23B) || channel_pda(32B) || payer(32B) || payee(32B) || asset(32B) || seq(u64le) || cumulative_amount(u64le) || expiry_unix(i64le)',
-      },
       solana_exact_usdc_or_sol: {
         payloadShape: {
           signature: "<confirmed Solana tx signature transferring >= accepted.amount to payTo>",
