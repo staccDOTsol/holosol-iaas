@@ -266,7 +266,7 @@ export const USDT_SOLANA_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 export const USDG_SOLANA_MINT = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH";
 
 export interface ClaimTokenSpec {
-  symbol: "USDC" | "USDT" | "USDG" | "NOFLOWERS";
+  symbol: "USDC" | "USDbC" | "USDC.e" | "USDT" | "USDG" | "NOFLOWERS";
   address: string;
   decimals: number;
   usdPerUnit?: number; // default 1.0 for stables; NOFLOWERS uses NOFLOWERS_WEI_PER_USD
@@ -2891,7 +2891,7 @@ export async function claimSession(
         return { ok: false, status: 503, error: "Solana verification RPC unavailable" };
       }
 
-      let txData: {
+      type SolanaTxReply = {
         result?: {
           blockTime?: number | null;
           meta?: {
@@ -2904,7 +2904,8 @@ export async function claimSession(
           };
           transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
         } | null;
-      } | null = null;
+      };
+      let txData: SolanaTxReply | null = null as SolanaTxReply | null;
       let lastSolErr = "Solana verification RPC error";
       for (const cand of solCandidates) {
         const ac = new AbortController();
@@ -2925,7 +2926,7 @@ export async function claimSession(
             lastSolErr = `Solana verification RPC HTTP ${txResp.status}`;
             continue;
           }
-          const parsed = (await txResp.json()) as typeof txData & { error?: { code?: number; message?: string } };
+          const parsed = (await txResp.json()) as SolanaTxReply & { error?: { code?: number; message?: string } };
           if (parsed?.error && !parsed.result) {
             lastSolErr = `Solana verification RPC error: ${redactSecrets(String(parsed.error.message ?? "rpc error"), cand.url)}`;
             continue;
@@ -4348,7 +4349,9 @@ export interface BatchFeeQuote {
   usdcMicroAmount: number;
   solLamportsAmount: number;
   noflowersWeiAmount: string;
-  itemCount: number;
+  itemCount?: number;
+  effectiveUsdPerCredit?: number;
+  uncappedWorkUnits?: number;
   gmaKeyCount: number;
   items: CallFeeQuote[];
 }
@@ -5139,6 +5142,7 @@ interface PaymentPayloadInput {
     amount?: string;
     asset?: string;
     payTo?: string;
+    extra?: unknown;
   };
   payload?: Record<string, unknown>;
 }
@@ -5372,7 +5376,7 @@ async function verifyAndSettlePayment(
     if (payTo && payTo !== env.TREASURY_SOL) {
       return { ok: false, error: "payTo mismatch" };
     }
-    let txData: {
+    type SolanaTxReply = {
       error?: { code?: number };
       result?: {
         blockTime?: number | null;
@@ -5385,7 +5389,8 @@ async function verifyAndSettlePayment(
         };
         transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
       };
-    } | null = null;
+    };
+    let txData: SolanaTxReply | null = null as SolanaTxReply | null;
     for (const cand of solCandidates) {
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 5000);
@@ -5402,7 +5407,7 @@ async function verifyAndSettlePayment(
           }),
         });
         if (!txResp.ok) continue;
-        txData = (await txResp.json()) as NonNullable<typeof txData>;
+        txData = (await txResp.json()) as SolanaTxReply;
         if (txData?.result) break;
       } catch {
         // try next candidate
@@ -6305,7 +6310,7 @@ async function serveRpcPost(
 
   const isBatch = Array.isArray(parsed);
   let reqs: JsonRpcRequest[] = isBatch
-    ? parsed.filter((x): x is JsonRpcRequest => Boolean(x && typeof x === "object" && typeof (x as JsonRpcRequest).method === "string"))
+    ? (parsed as unknown[]).filter((x): x is JsonRpcRequest => Boolean(x && typeof x === "object" && typeof (x as JsonRpcRequest).method === "string"))
     : parsed && typeof parsed === "object" && typeof (parsed as JsonRpcRequest).method === "string"
       ? [parsed as JsonRpcRequest]
       : [];
@@ -7351,7 +7356,7 @@ async function serveRpcPost(
           }
         } finally {
           if (resolveCoalesce) {
-            resolveCoalesce(finalUpstreamOk ? lastBody : null);
+            (resolveCoalesce as (v: string | null) => void)(finalUpstreamOk ? lastBody : null);
             if (cacheKey) runtime.inflightGpaScans.delete(cacheKey);
           }
         }
@@ -7739,7 +7744,7 @@ export async function handleArenaAllocatePost(
   const sigHdr = request.headers.get(HEADER_PAYMENT_SIGNATURE) ?? request.headers.get("x-payment");
   const hasAnyPaymentOrAuth = Boolean(sigHdr || sessionHeaderToken || apiKey || request.headers.get("authorization"));
 
-  let pendingFacilitatorSettle: (() => Promise<FacilitatorSettleResult>) | null = null;
+  let pendingFacilitatorSettle: Extract<Awaited<ReturnType<typeof verifyWithFacilitatorPool>>, { ok: true }>["settle"] | null = null;
   let facilitatedNetwork: string | undefined;
   let facilitatedPayer: string | undefined;
   let facilitatedUrl: string | undefined;
@@ -8095,7 +8100,7 @@ export async function handleBridgeQuotePost(
       ? parsedObj.fromChain.trim().toLowerCase()
       : "solana";
 
-  let pendingFacilitatorSettle: (() => Promise<FacilitatorSettleResult>) | null = null;
+  let pendingFacilitatorSettle: Extract<Awaited<ReturnType<typeof verifyWithFacilitatorPool>>, { ok: true }>["settle"] | null = null;
   let facilitatedNetwork: string | undefined;
   let facilitatedPayer: string | undefined;
   let facilitatedUrl: string | undefined;

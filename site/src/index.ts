@@ -3478,7 +3478,7 @@ async function serveMcp(request: Request, env: Env, activeBurn: number) {
     env,
     runtime,
     pricing,
-    () => computeFleetStats(env),
+    () => computeFleetStats(env) as unknown as Promise<Record<string, unknown>>,
     activeBurn,
     {
       getArenaSnapshot: async (forceFresh?: boolean) => {

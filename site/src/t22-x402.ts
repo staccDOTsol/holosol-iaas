@@ -185,7 +185,7 @@ export interface ParsedX402Receipt {
 }
 
 const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const utf8Dec = new TextDecoder("utf-8", { fatal: true });
+const utf8Dec = new TextDecoder("utf-8", { fatal: true } as TextDecoderConstructorOptions);
 
 export function encodeBase58(bytes: Uint8Array): string {
   let leadingZeros = 0;

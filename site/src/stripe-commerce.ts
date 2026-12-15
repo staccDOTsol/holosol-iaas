@@ -306,7 +306,7 @@ export function decodeB64UrlJson<T = Record<string, unknown>>(b64url: string): T
 
 export function hmacSha256B64UrlSync(secret: string, message: string): string {
   const enc = new TextEncoder();
-  let keyBytes = enc.encode(secret);
+  let keyBytes: Uint8Array = enc.encode(secret);
   if (keyBytes.length > 64) keyBytes = sha256BytesSync(keyBytes);
   const blockKey = new Uint8Array(64);
   blockKey.set(keyBytes);
