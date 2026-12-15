@@ -22,6 +22,8 @@ type Op =
       /** The key was derived from this payment, so its existence proves the credit. */
       derived?: boolean;
     }
+  /** Moves up to `credits` to one of our servers. The name is kept for good, so a repeat gets the first answer. */
+  | { op: "draw"; ref: string; credits: number }
   /** Reports whether this key got the payment. If not, makes sure it never will. */
   | { op: "void"; ref: string };
 
@@ -208,9 +210,22 @@ export class SessionLedger {
       return finish({ state: "ok", session: s, applied: true, credited: req.credits }, "now");
     }
 
+    if (req.op === "draw" && rec) {
+      const prior = await this.get<number>("drawn:" + req.ref);
+      if (prior) return finish({ state: "ok", session: rec.session, applied: false, credited: prior });
+    }
     if (!rec || expired) return finish({ state: "missing" });
     const s = rec.session;
     if (req.op === "read") return finish({ state: "ok", session: s });
+    if (req.op === "draw") {
+      // A trial key is for trying the website's own calls.
+      const take = s.isTrial || s.token.startsWith("hs_trial_") ? 0 : Math.min(req.credits, s.credits);
+      if (!take) return finish({ state: "insufficient", session: s, applied: false, credited: 0 });
+      s.credits -= take;
+      write["drawn:" + req.ref] = take;
+      changed = true;
+      return finish({ state: "ok", session: s, applied: true, credited: take });
+    }
 
     const period = Math.floor(Date.now() / PERIOD_MS);
     const id = req.id.replace(/-/g, "").slice(0, 16);
@@ -374,6 +389,12 @@ export async function ledgerDebit(
 export async function ledgerRefund(env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number) {
   const r = await call(env, runtime, session.token, { op: "refund", id: crypto.randomUUID(), credits }, false);
   if ("session" in r) session.credits = r.session.credits;
+}
+
+/** Returns how many credits the server may grant. 0 when the key has none or does not exist. */
+export async function ledgerDraw(env: GatewayEnv, runtime: EdgeRuntime, token: string, ref: string, credits: number) {
+  const r = await call(env, runtime, token, { op: "draw", ref, credits }, false);
+  return ("session" in r && r.credited) || 0;
 }
 
 /** Keeps an existing key as it is, so a retry can never refill one. */

@@ -1,3 +1,4 @@
+mod app_usage;
 mod browser_shim;
 mod cherry;
 mod config;
@@ -11,6 +12,7 @@ mod http_rpc;
 mod owned;
 mod router;
 mod session_charge;
+mod site_keys;
 mod snapshots;
 mod state;
 mod stream_http;
@@ -54,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     state.clone().spawn_peer_sync_loop();
     state.stream_hub.clone().spawn_background_loops(state.clone());
     sweeper::spawn_voucher_sweeper(state.clone());
+    site_keys::spawn(state.clone());
     wares::spawn_wares_loop(state.clone());
 
     // Spawn Yellowstone Dragon's Mouth HTTP/2 gRPC server on HOLO_GRPC_BIND
@@ -139,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/admin/keys", post(http_rpc::handle_admin_mint_key))
         .fallback(snapshots::handle_root_snapshot_fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), site_keys::middleware))
         .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),

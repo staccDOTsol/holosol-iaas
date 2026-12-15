@@ -249,6 +249,8 @@ export interface GatewayEnv extends FacilitatorEnv {
   REPO_AGAVE: string;
   REPO_IAAS: string;
   HELIUS_RPC_URL?: string;
+  /** Lanes that may only use our own servers: "solana", "evm" or both, comma separated. */
+  OWNED_ONLY?: string;
   INTERNAL_API_KEY?: string;
   HOLOSOL_FLEET_TOKEN?: string;
   RELAY_API_KEY?: string;
@@ -2910,7 +2912,7 @@ export async function claimSession(
         nowMs
       );
       // Add final public mainnet fallback only when sovereign + Helius fail (never when neither is configured in tests)
-      if (solCandidates.length > 0 && !solCandidates.some((c) => c.url.includes("api.mainnet-beta.solana.com"))) {
+      if (!ownedOnly(env, "solana") && solCandidates.length > 0 && !solCandidates.some((c) => c.url.includes("api.mainnet-beta.solana.com"))) {
         const hasRealOrigin = solCandidates.some((c) => !c.url.includes(".test") && !c.url.includes(".mock"));
         if (hasRealOrigin) {
           solCandidates.push({
@@ -5311,10 +5313,14 @@ export async function verifyAndSettlePayment(
       };
     };
     try {
-      const receiptResp = await fetch(env.ELYSIUM_RPC, {
+      const own = ownedOnly(env, "evm")
+        ? selectEvmReadCandidates(env, runtime, "elysium", undefined, "evm-elysium")[0]
+        : { url: env.ELYSIUM_RPC, headers: { "content-type": "application/json" } };
+      if (!own) return UNCONFIRMED;
+      const receiptResp = await fetch(own.url, {
         method: "POST",
         signal: ac.signal,
-        headers: { "content-type": "application/json" },
+        headers: own.headers,
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
@@ -5395,7 +5401,7 @@ export async function verifyAndSettlePayment(
       [{ jsonrpc: "2.0", id: 1, method: "getTransaction", params: [txSig] }],
       Date.now()
     );
-    if (solCandidates.length > 0 && !solCandidates.some((c) => c.url.includes("api.mainnet-beta.solana.com"))) {
+    if (!ownedOnly(env, "solana") && solCandidates.length > 0 && !solCandidates.some((c) => c.url.includes("api.mainnet-beta.solana.com"))) {
       const hasRealOrigin = solCandidates.some((c) => !c.url.includes(".test") && !c.url.includes(".mock"));
       if (hasRealOrigin) {
         solCandidates.push({
@@ -6070,6 +6076,10 @@ async function executeUncappedWithCandidates(
   return { ok: false, status: lastFail.status, message: lastFail.message, upstream429: saw429 };
 }
 
+/** True when this lane must fail rather than ask a server we do not run. */
+export const ownedOnly = (env: Pick<GatewayEnv, "OWNED_ONLY">, lane: "solana" | "evm") =>
+  (env.OWNED_ONLY ?? "").split(",").some((l) => l.trim().toLowerCase() === lane);
+
 export interface SolanaReadUpstreamCandidate {
   url: string;
   planeLabel: string;
@@ -6089,7 +6099,7 @@ export function selectSolanaReadCandidates(
   const allStandardReads =
     reqs.length > 0 && reqs.every((r) => BARE_METAL_SOLANA_READ_METHODS.has(r.method));
 
-  if (fleetToken && allStandardReads && runtime.bareMetalReadPool.length > 0) {
+  if (fleetToken && (allStandardReads || ownedOnly(env, "solana")) && runtime.bareMetalReadPool.length > 0) {
     // Weighted schedule: chi-1 (weight 2) alongside lt-1 (weight 1) before falling back to Helius edge
     const weightedOrder: BareMetalReadNodeState[] = [];
     for (const node of runtime.bareMetalReadPool) {
@@ -6120,6 +6130,7 @@ export function selectSolanaReadCandidates(
       }
     }
   }
+  if (ownedOnly(env, "solana")) return candidates;
   if (env.HELIUS_RPC_URL) {
     candidates.push({
       url: env.HELIUS_RPC_URL,
@@ -6170,6 +6181,8 @@ export function selectEvmReadCandidates(
       });
     }
   }
+
+  if (ownedOnly(env, "evm")) return candidates;
 
   const urls: string[] = [];
   const pushUnique = (u: string | undefined) => {
@@ -7032,7 +7045,7 @@ async function serveRpcPost(
       !hasHolosolControlHdr &&
       classification.bucket === "external" &&
       !isScannerOrX402Ua &&
-      Boolean(upstreamUrl);
+      (Boolean(upstreamUrl) || ownedOnly(env, "solana"));
 
     if (eligibleForTrial) {
       const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);

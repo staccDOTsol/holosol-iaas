@@ -107,7 +107,10 @@ pub async fn handle_grpc_ext_authz(
         api_key = Some(outcome.api_key);
     }
 
+    // This check only guards the proxy to an outside stream, which does not charge per byte.
+    // Site keys stream through our own meter instead.
     if let Some(ref k) = api_key
+        && !crate::site_keys::is_site_key(k)
         && let Ok(rem) = state.try_debit(k, 10)
     {
         let mut resp = (StatusCode::OK, Json(json!({ "ok": true, "creditsRemaining": rem }))).into_response();

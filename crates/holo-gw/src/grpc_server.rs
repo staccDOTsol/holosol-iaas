@@ -160,6 +160,9 @@ pub(crate) async fn authenticate_grpc_metadata(
                 .map(str::to_string)
         });
 
+    if let Some(ref key) = token {
+        crate::site_keys::ensure(state, key).await;
+    }
     if let Some(sig) = md
         .get("payment-signature")
         .and_then(|v| v.to_str().ok())

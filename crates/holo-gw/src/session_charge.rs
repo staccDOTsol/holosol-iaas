@@ -104,6 +104,7 @@ pub async fn handle_session_charge(
 
     let credits = credits_for_micro_usdc(req.micro_usdc, state.cfg.micro_usdc_per_credit);
 
+    crate::site_keys::ensure(&state, session_token).await;
     match state.try_debit(session_token, credits) {
         Ok(rem) => {
             info!(

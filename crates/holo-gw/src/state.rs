@@ -260,6 +260,9 @@ pub struct AppState {
     pub fee_payer_key: SigningKey,
     pub fee_payer_pubkey: String,
     pub tenants: DashMap<String, TenantRecord>,
+    pub app_usage: crate::app_usage::AppUsage,
+    /// Credits drawn from keys sold on holosol.xyz
+    pub site_keys: crate::site_keys::SiteKeys,
     /// Grow-only CRDT set of idempotent credit grants (`grant_id -> CreditGrant`)
     pub credit_grants: DashMap<String, CreditGrant>,
     /// Per-node G-Counter spend ledger (`api_key -> { node_id -> credits_spent }`)
@@ -426,6 +429,8 @@ impl AppState {
             fee_payer_key,
             fee_payer_pubkey,
             tenants: DashMap::new(),
+            app_usage: Default::default(),
+            site_keys: Default::default(),
             credit_grants: DashMap::new(),
             spend_by_node: DashMap::new(),
             wallet_to_key: DashMap::new(),
@@ -974,6 +979,7 @@ impl AppState {
         self.metrics
             .total_credits_spent
             .fetch_add(cost, Ordering::Relaxed);
+        self.site_keys.after_debit(api_key, rem);
         Ok(rem)
     }
 

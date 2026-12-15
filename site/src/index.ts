@@ -1,5 +1,5 @@
 import { renderStart } from "./start";
-import { SessionStoreUnavailable } from "./session-ledger";
+import { ledgerDraw, SessionStoreUnavailable, usesLedger } from "./session-ledger";
 import { getOgPngBytes } from "./og-image";
 import { getHx402LogoBytes } from "./hx402-logo";
 import { HOSTED_FETCH_MJS, HOSTED_PROXY_MJS } from "./hosted-scripts";
@@ -83,6 +83,7 @@ import {
 import {
   DEFAULT_EVM_UPSTREAMS,
   EVM_SHARD_MAP,
+  ownedOnly,
   ESCROW_PROGRAM_ID,
   FunnelSnapshot,
   GatewayEnv,
@@ -4039,6 +4040,25 @@ async function routeRequest(
     });
   }
 
+  if (url.pathname === "/api/internal/session-draw") {
+    const fleet = env.HOLOSOL_FLEET_TOKEN?.trim();
+    if (request.method !== "POST") return Response.json({ error: "Method Not Allowed" }, { status: 405, headers: { allow: "POST" } });
+    if (!fleet || request.headers.get("x-holosol-fleet-token")?.trim() !== fleet) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    const body = (await request.json().catch(() => null)) as { sessionToken?: unknown; credits?: unknown; drawId?: unknown } | null;
+    const token = String(body?.sessionToken ?? ""), ref = String(body?.drawId ?? ""), credits = body?.credits;
+    if (!usesLedger(env, token) || !/^[A-Za-z0-9._:-]{3,80}$/.test(ref) || !Number.isSafeInteger(credits) || Number(credits) < 1 || Number(credits) > 5_000) {
+      return Response.json({ error: "invalid draw" }, { status: 400 });
+    }
+    try {
+      return Response.json({ credits: await ledgerDraw(env, runtime, token, ref, Number(credits)) }, { headers: { "cache-control": "no-store" } });
+    } catch (err) {
+      if (!(err instanceof SessionStoreUnavailable)) throw err;
+      return Response.json({ error: err.message }, { status: 503 });
+    }
+  }
+
   if (url.pathname === "/api/internal/cherry-credit") {
     if (request.method !== "POST") {
       return Response.json(
@@ -5020,6 +5040,7 @@ export default {
     env: Env,
     ctx?: { waitUntil?: (p: Promise<unknown>) => void }
   ): Promise<Response> {
+    if (ownedOnly(env, "solana")) env = { ...env, HELIUS_RPC_URL: undefined };
     try {
       const resp = await routeRequest(request, env, ctx);
       const extRec = recordExternalX402Request(runtime, request, env, resp);
