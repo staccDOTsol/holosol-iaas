@@ -1853,7 +1853,7 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
   const out: Record<string, { c1: string; c2: string; c3: string }> = {
     solana: {
       c1: `curl -s https://holosol.xyz/rpc -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}'`,
-      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node\n// or ESM: import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
+      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module\n// or ESM: import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
       c3: `WSS: wss://rpc.holosol.xyz/ws · gRPC: https://grpc.holosol.xyz · MCP: https://holosol.xyz/mcp\nRail: Solana USDC/SOL (PayAI/Kobaru/Ultravioleta/Dexter) · Claim: https://holosol.xyz/x402/claim`,
     },
   };
@@ -1876,7 +1876,7 @@ function buildChainSnippets(): Record<string, { c1: string; c2: string; c3: stri
     const url = `https://holosol.xyz/evm/${slug}`;
     out[slug] = {
       c1: `curl -s ${url} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}'`,
-      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node\n// point viem/ethers at http://127.0.0.1:8545/${slug} or import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
+      c2: `curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module\n// point viem/ethers at http://127.0.0.1:8545/${slug} or import { createHolosolFetch } from 'https://holosol.xyz/fetch.mjs'`,
       c3: `Chain: ${name} (${caip} · eth_chainId ${hexId} FREE)\nAccepts #1 (affinity): ${rail} · Auto-chunked eth_getLogs 500k blks (50x vs 10k)`,
     };
   }
@@ -2380,7 +2380,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       </div>
       <div class="mini-kpis">
         <div class="mk"><div class="l">Fleet Rate / hr</div><div class="v" id="st-reqs">${fmtCompactRate(pmf.stacc.reqsPerHr)}/hr</div><div class="s" id="st-rps">${pmf.stacc.sustainedRps.toFixed(1)} RPS · ${fmtCompactRate(pmf.stacc.projected24hReqs)}/24h</div></div>
-        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays === null ? "runway n/a" : `${pmf.cherryRunwayDays}d`}</div></div>
+        <div class="mk"><div class="l">Burn / Runway</div><div class="v warn-t" id="k-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}/h</div><div class="s" id="k-burn-sub">€${pmf.cherryBurnEurPerHr.toFixed(3)}/h · ${pmf.cherryRunwayDays === null ? "credit not synced" : `${pmf.cherryRunwayDays}d`}</div></div>
         <div class="mk"><div class="l">Active Apps (1h)</div><div class="v" id="st-apps-cnt">${pmf.stacc.activeApps.length}</div><div class="s" id="st-apps">${escHtml(pmf.stacc.activeApps.slice(0, 3).join(", "))}</div></div>
         <div class="mk"><div class="l">Break-Even / hr</div><div class="v hi" id="st-be-hr">${fmtCompactRate(pmf.stacc.breakEvenPaidPerHr)}/hr</div><div class="s" id="st-be-rps">${pmf.stacc.breakEvenRps.toFixed(2)} RPS for €${pmf.cherryBurnEurPerHr.toFixed(3)}/h</div></div>
       </div>
@@ -2540,7 +2540,7 @@ curl -s -X POST https://holosol.xyz/x402/claim -H 'Content-Type: application/jso
     <div class="setup-card">
       <div class="setup-top">
         <span id="s2-title">2. Zero-Install Proxy · ESM Fetch</span>
-        <button id="s2-btn" class="copy-mini" type="button" data-copy="curl -fsSL https://holosol.xyz/proxy.mjs | node">Copy</button>
+        <button id="s2-btn" class="copy-mini" type="button" data-copy="curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module">Copy</button>
       </div>
       <pre id="s2-code" class="setup-code">curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module
 // Solana :8899 + 13 EVMs :8545/:chain · or curl -fsSL https://holosol.xyz/fetch.mjs -o holosol-fetch.mjs</pre>
@@ -3252,7 +3252,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       setTxt("st-rps", Number(st.sustainedRps || st.rps || 0).toFixed(1) + " RPS · " + fmtRate(st.projected24hReqs) + "/24h");
       setTxt("st-onchain-pill", "ON-CHAIN " + Number(st.settledCalls || 0) + " TX · $" + Number(st.paidUsd || 0).toFixed(4) + " USDC");
       setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + "/h");
-      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays == null ? "runway n/a" : pmf.cherryRunwayDays + "d"));
+      setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays == null ? "credit not synced" : pmf.cherryRunwayDays + "d"));
       if (Array.isArray(st.activeApps)) {
         setTxt("st-apps-cnt", String(st.activeApps.length));
         setTxt("st-apps", st.activeApps.slice(0, 3).join(", "));

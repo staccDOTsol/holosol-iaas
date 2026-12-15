@@ -28,7 +28,7 @@ test("with every source down, the public stats show nothing rather than stand-in
 
     const html = await (await get("/?lens=live")).text();
     expect(html).toContain("n/a DEXS");
-    expect(html).toContain("runway n/a");
+    expect(html).toContain("credit not synced");
     for (const madeUp of ["37 DEXS", "INCUMBENT (live rate)", "14/14 SOVEREIGN", "100% LOCAL E8"]) {
       expect(html).not.toContain(madeUp);
     }

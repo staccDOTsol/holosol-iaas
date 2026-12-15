@@ -595,7 +595,7 @@ ${buildSharedBalanceMarkdown()}
    \`\`\`
    Response returns ONE universal token working on BOTH \`https://holosol.xyz/s/<token>\` (Solana) AND \`https://holosol.xyz/s/<token>/evm/<chain>\` (all 13 EVM chains) with \`X-Holosol-Credits-Remaining\` on every HTTP \`200\`. Top up anytime by passing \`"topUpToken": "<token>"\`.
 4. **Instant Zero-Dep Local Proxy & Drop-In Fetch (No npm install required)**:
-   - Local Bridge (Node 20+): \`curl -fsSL https://holosol.xyz/proxy.mjs | node\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/<chain>\` (13 EVMs)
+   - Local Bridge (Node 20+): \`curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module\` -> \`http://127.0.0.1:8899\` (Solana) & \`http://127.0.0.1:8545/<chain>\` (13 EVMs)
    - ESM Drop-In Fetch: \`import { createHolosolFetch, claimHolosolSession } from "https://holosol.xyz/fetch.mjs"\`
    - 14 Language/Framework Adapters: \`https://github.com/staccDOTsol/holosol-adapters\`
 

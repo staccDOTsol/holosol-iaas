@@ -103,7 +103,7 @@ pub fn default_wares_body() -> Value {
         "arena": ARENA_URL,
         "wares": WARES_URL,
         "claim": "https://holosol.xyz/x402/claim",
-        "proxy": "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+        "proxy": "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
         "mcp": [
             "https://holosol.xyz/mcp",
             "https://ftl.holosol.xyz/mcp",

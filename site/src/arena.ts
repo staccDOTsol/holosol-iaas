@@ -12,7 +12,7 @@ export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
 export const GAME_SCHEMA_VERSION = "holosol.game.v1";
 export const ARENA_CACHE_TTL_MS = 300_000;
 export const WARES_CACHE_TTL_MS = 300_000;
-export const SIBLING_FETCH_TIMEOUT_MS = 2_500;
+export const SIBLING_FETCH_TIMEOUT_MS = 6_000; // torosol.fun answers in ~5.7s cold; 2.5s marked live origins unreachable
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
 export const WRAP_LAUNCHPAD_URL = "https://torosol.fun/wrap";
@@ -54,7 +54,8 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     name: "Holosol Pulse Live 4-Vector SSE Hub",
     origin: "https://holosol.xyz/pulse",
     fetchOrigin: "https://holosol-pulse.jarettrsdunn.workers.dev",
-    probePath: "/api/snapshot",
+    // The pulse worker serves under /pulse (same path the /pulse proxy in index.ts forwards); bare /api/snapshot 404s.
+    probePath: "/pulse/api/snapshot",
     gamesUrl: "https://holosol.xyz/pulse/api/snapshot",
     mcpUrl: "https://holosol.xyz/pulse/mcp",
     chains: ["solana", "base"],
@@ -691,6 +692,33 @@ export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGa
   ];
 }
 
+/**
+ * A sibling can say playableNow: true for a capital game that cannot pay anyone yet.
+ * Arena does not pass that on: negative EV, a chain that has not mined past genesis,
+ * or a product site the feed itself reports as down all read as not playable.
+ */
+export function siblingGameBlockedReason(
+  gameId: string,
+  raw: Record<string, unknown>,
+  expectedValueBps: number | null
+): string | null {
+  const playClass = classifyPlayClass(gameId, raw.category, raw.playClass);
+  if (playClass !== "capital_game") return null;
+  if (expectedValueBps !== null && expectedValueBps < 0) return "negative-ev";
+  const st =
+    raw.activeGameState && typeof raw.activeGameState === "object" && !Array.isArray(raw.activeGameState)
+      ? (raw.activeGameState as Record<string, unknown>)
+      : {};
+  const proof =
+    raw.proof && typeof raw.proof === "object" && !Array.isArray(raw.proof) ? (raw.proof as Record<string, unknown>) : {};
+  const height = toFiniteOrNull(st.chainHeight ?? proof.height);
+  if (height !== null && height <= 0 && /mining|pow/i.test(gameId)) return "chain-at-genesis";
+  for (const [k, v] of Object.entries(st)) {
+    if (/SiteLive$/.test(k) && v === false) return "site-down";
+  }
+  return null;
+}
+
 function normalizeSiblingGame(
   cfg: SiblingOriginConfig,
   raw: Record<string, unknown>,
@@ -708,9 +736,8 @@ function normalizeSiblingGame(
   // Hard safety guard: never allow closed program 62c8kgj1 to report playableNow: true
   const rawStr = JSON.stringify(raw);
   const hitsClosedProgram = rawStr.includes(CLOSED_PROGRAM_BLOCKLIST);
-  const playableNow = hitsClosedProgram ? false : Boolean(raw.playableNow);
-
   const expectedValueBps = toFiniteOrNull(raw.expectedValueBps ?? raw.evBps);
+  const playableNow = hitsClosedProgram ? false : Boolean(raw.playableNow) && !siblingGameBlockedReason(gameId, raw, expectedValueBps);
   const netAprPct = toFiniteOrNull(raw.netAprPct ?? raw.expectedNetAprPct ?? raw.aprPct);
   const winRatePct = toFiniteOrNull(raw.winRatePct);
   const maxLossBps = clamp(toFiniteOrNull(raw.maxLossBps) ?? 10_000, 0, 10_000);
@@ -1563,14 +1590,14 @@ export function buildDynamicWaresPayload(
   const topEvHeader = sanitizeHeaderValue(
     headerParts.length > 0
       ? headerParts.join(";")
-      : `holosol:rpc=$${ctx.pricing.effectiveCostPer1k.toFixed(2)}/1k;holosol:snapshots=live`
+      : `holosol:rpc=$${ctx.pricing.effectiveCostPer1k.toFixed(2)}/1k`
   );
 
   const payload: DynamicWaresPayload = {
     updatedAt: snapshot.updatedAt,
     arena: "https://holosol.xyz/api/x402/arena",
     claim: "https://holosol.xyz/x402/claim",
-    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
     fetch: "https://holosol.xyz/fetch.mjs",
     mcp: liveMcp.length > 0 ? liveMcp : ["https://holosol.xyz/mcp"],
     topLiveGames: topLiveGames.slice(0, 4),
@@ -1672,7 +1699,7 @@ export function buildFallbackWaresPayload(
     updatedAt: nowIso,
     arena: "https://holosol.xyz/api/x402/arena",
     claim: "https://holosol.xyz/x402/claim",
-    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
     fetch: "https://holosol.xyz/fetch.mjs",
     mcp: ["https://holosol.xyz/mcp", "https://ftl.holosol.xyz/mcp"],
     topLiveGames: nativeGames.slice(0, 2).map((g) => ({
@@ -1705,7 +1732,7 @@ export function buildFallbackWaresPayload(
       evmAtomicSettleBase: EVM_ATOMIC_SETTLE_BASE,
       evmWave2Contracts: ONCHAIN_EVM_WAVE2_REGISTRY.totalNewWave2Contracts,
     },
-    topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k;holosol:snapshots=live`),
+    topEvHeader: sanitizeHeaderValue(`holosol:rpc=$${eff1k.toFixed(2)}/1k`),
   };
 }
 

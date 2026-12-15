@@ -513,7 +513,7 @@ fn handle_plain_root_discovery(state: &AppState, method: &Method, headers: &Head
 <h1>{node_id} · {region}</h1>
 <p>LIVE SLOT <code>{live_slot}</code> · STATUS <code>OK</code> · x402 v2 + ZERO-SDK</p>
 <p>RPC: <code>POST {base}/</code> · Snapshots: <code>{base}/snapshots/latest.json</code></p>
-<p>Local bridge: <code>curl -fsSL https://holosol.xyz/proxy.mjs | node</code></p>
+<p>Local bridge: <code>curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module</code></p>
 <a class="cta" href="https://holosol.xyz">Open Holosol SuperRPC &amp; Arena →</a>
 </main></body></html>"#
         );
@@ -545,7 +545,7 @@ fn handle_plain_root_discovery(state: &AppState, method: &Method, headers: &Head
         "snapshotEndpoint": format!("{base}/snapshot.tar.bz2"),
         "snapshotsManifest": format!("{base}/snapshots/latest.json"),
         "zeroSdkClaim": "https://holosol.xyz/x402/claim",
-        "proxyCommand": "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+        "proxyCommand": "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
         "discovery": "https://holosol.xyz/.well-known/x402.json",
         "mcp": "https://holosol.xyz/mcp",
         "arena": "https://holosol.xyz/api/x402/arena",

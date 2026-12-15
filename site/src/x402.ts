@@ -2568,7 +2568,7 @@ export function buildZeroSdkDiscoveryInfo(env: GatewayEnv, origin = "https://hol
     evmSessionUrlTemplate: `${base}/s/{token}/evm/{chain}`,
     hostedProxyScript: `${base}/proxy.mjs`,
     hostedFetchModule: `${base}/fetch.mjs`,
-    proxyOneLiner: `curl -fsSL ${base}/proxy.mjs | node`,
+    proxyOneLiner: `curl -fsSL ${base}/proxy.mjs | node --input-type=module`,
     freeTrialReadsPer10m: FREE_TRIAL_LIMIT,
     freeTrialHeader: "X-Holosol-Trial: 1",
     freeTrialMethods: Array.from(FREE_TRIAL_READ_METHODS),
@@ -4667,7 +4667,7 @@ export function getRuntimeWaresFor402(
     updatedAt: nowIso,
     arena: "https://holosol.xyz/api/x402/arena",
     claim: "https://holosol.xyz/x402/claim",
-    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node",
+    proxy: "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
     fetch: "https://holosol.xyz/fetch.mjs",
     mcp: ["https://holosol.xyz/mcp", "https://ftl.holosol.xyz/mcp"],
     activeGames: [
