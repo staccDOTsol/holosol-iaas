@@ -57,6 +57,12 @@ pub struct GwConfig {
     #[arg(long, env = "OLD_FAITHFUL_RPC_URL", hide_env_values = true)]
     pub old_faithful_rpc_url: Option<String>,
 
+    /// Seconds a request may queue for a rate-limited upstream: one full 10 s window, and less than the
+    /// 12 s after which common clients give up. Set 0 on a node that serves as another node's leaf, so
+    /// the node facing the client does the waiting.
+    #[arg(long, env = "HOLO_UPSTREAM_WAIT_SECS", default_value_t = 11)]
+    pub upstream_wait_secs: u64,
+
     /// Comma-separated full-history RPC endpoints, tried in order when the leaf has pruned the answer
     /// (defaults to the indexer fallbacks)
     #[arg(long, env = "ARCHIVAL_FALLBACK_RPC_URL", value_delimiter = ',', hide_env_values = true)]

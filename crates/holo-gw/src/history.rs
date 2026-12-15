@@ -21,8 +21,10 @@ use tracing::warn;
 
 /// Timeout for one archival call.
 const ARCHIVAL_HOP_TIMEOUT: Duration = Duration::from_secs(6);
-/// Deadline across all archival providers.
-const ARCHIVAL_OVERFLOW_DEADLINE: Duration = Duration::from_secs(12);
+/// Deadline across all archival providers, queueing included. Common clients give up after 12 s.
+const ARCHIVAL_OVERFLOW_DEADLINE: Duration = Duration::from_secs(11);
+/// How often a queued lookup looks at the leaf again.
+const LEAF_RECHECK: Duration = Duration::from_secs(1);
 /// Solana RPC max slot span for `getBlocks`.
 const MAX_GET_BLOCKS_RANGE: u64 = 500_000;
 /// Solana RPC max signatures per `getSignatureStatuses` call.
@@ -66,10 +68,46 @@ pub async fn complete_leaf_answer(
         "getSignaturesForAddress" => {
             handle_signatures_for_address_overflow(state, req, leaf_url, leaf_body).await
         }
-        "getSignatureStatuses" => handle_signature_statuses_overflow(state, req, leaf_body).await,
+        // Often a poll for a transaction that has only just been sent. It may land while we queue.
+        "getSignatureStatuses" => tokio::select! {
+            biased;
+            res = handle_signature_statuses_overflow(state, req, leaf_body) => res,
+            body = leaf_catches_up(state, req, leaf_url) => routed(body, "plane1-leaf", 0),
+        },
+        "getTransaction" => tokio::select! {
+            biased;
+            res = handle_point_history_overflow(state, req, leaf_url, leaf_body) => res,
+            body = leaf_catches_up(state, req, leaf_url) => routed(body, "plane1-leaf", 0),
+        },
         "getBlocks" => handle_get_blocks_overflow(state, req, leaf_url, leaf_body).await,
         _ => handle_point_history_overflow(state, req, leaf_url, leaf_body).await,
     }
+}
+
+/// Resolves once the leaf has a full answer to `req`, with that answer.
+async fn leaf_catches_up(state: &Arc<AppState>, req: &JsonRpcRequest, leaf_url: &str) -> Bytes {
+    loop {
+        tokio::time::sleep(LEAF_RECHECK).await;
+        let sent = state.http.post(leaf_url).timeout(ARCHIVAL_HOP_TIMEOUT).json(req).send().await;
+        let Ok(resp) = sent else { continue };
+        let ok = resp.status().is_success();
+        let Ok(body) = resp.bytes().await else { continue };
+        let found = classify_rpc_response(ok, body, &req.method, |result| match result.get("value") {
+            Some(statuses) => statuses.as_array()?.iter().all(|s| !s.is_null()).then_some(()),
+            None => Some(()),
+        });
+        if let UpstreamOutcome::Hit(_, body) = found {
+            return body;
+        }
+    }
+}
+
+/// Providers that can take `req`, the ones that are ready now first.
+fn archival_providers_for<'a>(state: &'a AppState, req: &JsonRpcRequest) -> Vec<&'a ArchivalProvider> {
+    let mut providers: Vec<&ArchivalProvider> =
+        state.archival_providers.iter().filter(|p| p.supports_request(req)).collect();
+    providers.sort_by_key(|p| cooling_until(state, &p.url, &req.method));
+    providers
 }
 
 /// Whether the Plane 3 archive still needs its own call, because it is not one of the fallbacks.
@@ -139,71 +177,87 @@ fn history_unavailable(req: &JsonRpcRequest) -> Bytes {
     Bytes::from(serde_json::to_vec(&err).unwrap_or_default())
 }
 
-fn archival_error(req: &JsonRpcRequest, message: &str) -> (bool, Bytes) {
+fn archival_error(req: &JsonRpcRequest, message: &str) -> (bool, Bytes, u64) {
     let body = serde_json::to_vec(&jsonrpc_error(req.id.clone(), -32603, message)).unwrap_or_default();
-    (false, Bytes::from(body))
+    (false, Bytes::from(body), 0)
 }
 
-/// Calls one archival provider and returns `(http_2xx, body)`. Skips providers that are cooling down,
-/// reuses recent answers, and never puts a provider URL in a log line or an error.
+/// Calls one archival provider and returns `(http_2xx, body, queued_us)`. Queues for a provider that is
+/// only rate limited, skips one that is down or out of credits, reuses recent answers, and never puts a
+/// provider URL in a log line or an error.
 async fn post_archival(
     state: &Arc<AppState>,
     url: &str,
     req: &JsonRpcRequest,
-    timeout: Duration,
-) -> (bool, Bytes) {
+    deadline: Instant,
+) -> (bool, Bytes, u64) {
     let cache_key = format!("{url}#{}:{}", req.method, req.params);
-    if let Some(hit) = state.archival_cache.get(&cache_key).await
-        && Instant::now() < hit.expires_at
-    {
-        return (true, patch_jsonrpc_id(&hit.body, &req.id));
-    }
-
-    if cooling_until(state, url, &req.method).is_some() {
-        return archival_error(req, "archival provider cooling down");
-    }
-
-    let deadline = Instant::now() + timeout;
-    let Ok(Ok(_permit)) = tokio::time::timeout(timeout, state.archival_permits.acquire()).await else {
-        return archival_error(req, "archival queue full");
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-
-    let sent = state.http.post(url).timeout(remaining).json(req).send().await;
-    let (status, headers, read) = match sent {
-        Ok(resp) => (resp.status(), resp.headers().clone(), resp.bytes().await),
-        Err(e) => {
-            warn!(endpoint = %redact_rpc_url(url), error = %e.without_url(), "archival call failed");
-            note_cooldown(state, url, &req.method, Some(Cooldown::outage()));
-            return archival_error(req, "archival provider unavailable");
+    let started = Instant::now();
+    let queue_until = deadline.min(started + Duration::from_secs(state.cfg.upstream_wait_secs));
+    let mut queued_us = 0u64;
+    loop {
+        if let Some(hit) = state.archival_cache.get(&cache_key).await
+            && Instant::now() < hit.expires_at
+        {
+            return (true, patch_jsonrpc_id(&hit.body, &req.id), queued_us);
         }
-    };
-    let body = match read {
-        Ok(b) => b,
-        Err(e) => {
-            warn!(endpoint = %redact_rpc_url(url), error = %e.without_url(), "archival read failed");
-            return archival_error(req, "archival read failed");
+        if let Some(until) = cooling_until(state, url, &req.method) {
+            if until >= queue_until {
+                return archival_error(req, "archival provider cooling down");
+            }
+            tokio::time::sleep_until(until.into()).await;
+            queued_us = started.elapsed().as_micros() as u64;
+            continue;
         }
-    };
-    note_cooldown(state, url, &req.method, cooldown_for(status, &headers, &body));
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        warn!(endpoint = %redact_rpc_url(url), status = %status, method = %req.method, "archival provider refused");
-        return archival_error(req, "archival provider unavailable");
+        // Requests that queued go through two at a time, so they do not trip the limit again.
+        let share = if queued_us > 0 { 8 } else { 1 };
+        let turn = state.archival_permits.acquire_many(share);
+        let Ok(Ok(_permit)) = tokio::time::timeout_at(deadline.into(), turn).await else {
+            return archival_error(req, "archival queue full");
+        };
+        if cooling_until(state, url, &req.method).is_some() {
+            continue;
+        }
+
+        let timeout = deadline.saturating_duration_since(Instant::now()).min(ARCHIVAL_HOP_TIMEOUT);
+        let sent = state.http.post(url).timeout(timeout).json(req).send().await;
+        let (status, headers, read) = match sent {
+            Ok(resp) => (resp.status(), resp.headers().clone(), resp.bytes().await),
+            Err(e) => {
+                warn!(endpoint = %redact_rpc_url(url), error = %e.without_url(), "archival call failed");
+                note_cooldown(state, url, &req.method, Some(Cooldown::outage()));
+                return archival_error(req, "archival provider unavailable");
+            }
+        };
+        let body = match read {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(endpoint = %redact_rpc_url(url), error = %e.without_url(), "archival read failed");
+                return archival_error(req, "archival read failed");
+            }
+        };
+        note_cooldown(state, url, &req.method, cooldown_for(status, &headers, &body));
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            warn!(endpoint = %redact_rpc_url(url), status = %status, method = %req.method, "archival provider refused");
+            let next_up = archival_providers_for(state, req)
+                .first()
+                .and_then(|p| cooling_until(state, &p.url, &req.method).map(|until| (until, p.url == url)));
+            match next_up {
+                // Nobody is ready and this provider is back first: queue for it.
+                Some((until, true)) if until < queue_until => continue,
+                _ => return archival_error(req, "archival provider unavailable"),
+            }
+        }
+        if body.is_empty() {
+            return archival_error(req, "empty archival answer");
+        }
+        if status.is_success() && let Some(ttl) = archival_cache_ttl(&req.method, &body) {
+            let until = Instant::now() + ttl;
+            let entry = CachedRpcBody { body: body.clone(), expires_at: until, stale_until: until };
+            state.archival_cache.insert(cache_key, entry).await;
+        }
+        return (status.is_success(), body, queued_us);
     }
-    if body.is_empty() {
-        return archival_error(req, "empty archival answer");
-    }
-    if status.is_success() && let Some(ttl) = archival_cache_ttl(&req.method, &body) {
-        let until = Instant::now() + ttl;
-        state
-            .archival_cache
-            .insert(
-                cache_key,
-                CachedRpcBody { body: body.clone(), expires_at: until, stale_until: until },
-            )
-            .await;
-    }
-    (status.is_success(), body)
 }
 
 #[derive(Debug)]
@@ -345,9 +399,9 @@ async fn handle_point_history_overflow(
             .total_plane3_archive
             .fetch_add(1, Ordering::Relaxed);
         let t_local = Instant::now();
-        let (ok, local_arch) =
-            post_archival(state, state.cfg.archive_endpoint(), req, ARCHIVAL_HOP_TIMEOUT)
-                .await;
+        let (ok, local_arch, queued_us) =
+            post_archival(state, state.cfg.archive_endpoint(), req, Instant::now() + ARCHIVAL_HOP_TIMEOUT).await;
+        non_billable_us += queued_us;
         if let UpstreamOutcome::Hit(_, body) =
             classify_rpc_response(ok, local_arch, &req.method, |r| {
                 validate_point_history_result(&req.method, r)
@@ -358,11 +412,7 @@ async fn handle_point_history_overflow(
         non_billable_us = non_billable_us.saturating_add(t_local.elapsed().as_micros() as u64);
     }
 
-    let providers: Vec<&ArchivalProvider> = state
-        .archival_providers
-        .iter()
-        .filter(|p| p.supports_request(req))
-        .collect();
+    let providers: Vec<&ArchivalProvider> = archival_providers_for(state, req);
     if providers.is_empty() {
         return routed(leaf_body, "plane1-leaf", non_billable_us).partial();
     }
@@ -374,17 +424,18 @@ async fn handle_point_history_overflow(
     let deadline = Instant::now() + ARCHIVAL_OVERFLOW_DEADLINE;
 
     for provider in providers {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        if Instant::now() >= deadline {
             break;
-        };
+        }
         let t_hop = Instant::now();
-        let (ok, overflow_body) = post_archival(
+        let (ok, overflow_body, queued_us) = post_archival(
             state,
             &provider.url,
             req,
-            remaining.min(ARCHIVAL_HOP_TIMEOUT),
+            deadline,
         )
         .await;
+        non_billable_us += queued_us;
         match classify_rpc_response(ok, overflow_body, &req.method, |r| {
             validate_point_history_result(&req.method, r)
         }) {
@@ -536,11 +587,7 @@ async fn handle_get_blocks_overflow(
 
     let mut non_billable_us = 0u64;
 
-    let providers: Vec<&ArchivalProvider> = state
-        .archival_providers
-        .iter()
-        .filter(|p| p.supports_request(req))
-        .collect();
+    let providers: Vec<&ArchivalProvider> = archival_providers_for(state, req);
     if providers.is_empty() {
         return routed(leaf_body, "plane1-leaf", non_billable_us).partial();
     }
@@ -578,17 +625,18 @@ async fn handle_get_blocks_overflow(
     let mut authoritative_empty_from_full_fallback = false;
 
     for provider in providers {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        if Instant::now() >= deadline {
             break;
-        };
+        }
         let t_hop = Instant::now();
-        let (ok, arch_body) = post_archival(
+        let (ok, arch_body, queued_us) = post_archival(
             state,
             &provider.url,
             &overflow_req,
-            remaining.min(ARCHIVAL_HOP_TIMEOUT),
+            deadline,
         )
         .await;
+        non_billable_us += queued_us;
         match classify_rpc_response(ok, arch_body, &req.method, |r| {
             validate_blocks_array(r, prefix_start, prefix_end)
         }) {
@@ -802,9 +850,9 @@ async fn handle_signatures_for_address_overflow(
             .total_plane3_archive
             .fetch_add(1, Ordering::Relaxed);
         let t_local = Instant::now();
-        let (ok, local_arch) =
-            post_archival(state, state.cfg.archive_endpoint(), req, ARCHIVAL_HOP_TIMEOUT)
-                .await;
+        let (ok, local_arch, queued_us) =
+            post_archival(state, state.cfg.archive_endpoint(), req, Instant::now() + ARCHIVAL_HOP_TIMEOUT).await;
+        non_billable_us += queued_us;
         if let UpstreamOutcome::Hit(rows, body) =
             classify_rpc_response(ok, local_arch, &req.method, parse_valid_sig_rows)
         {
@@ -852,11 +900,7 @@ async fn handle_signatures_for_address_overflow(
         return routed(best_fallback_resp.0, best_fallback_resp.1, non_billable_us);
     }
 
-    let providers: Vec<&ArchivalProvider> = state
-        .archival_providers
-        .iter()
-        .filter(|p| p.supports_request(req))
-        .collect();
+    let providers: Vec<&ArchivalProvider> = archival_providers_for(state, req);
     if providers.is_empty() {
         return routed(best_fallback_resp.0, best_fallback_resp.1, non_billable_us).partial();
     }
@@ -901,9 +945,9 @@ async fn handle_signatures_for_address_overflow(
             if stitched.len() >= requested_limit || reached_until {
                 break;
             }
-            let Some(remaining_time) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
+            if Instant::now() >= deadline {
+            break;
+        }
 
             let remaining_rows = requested_limit - stitched.len();
             let synthetic_before = stitched
@@ -936,13 +980,14 @@ async fn handle_signatures_for_address_overflow(
             };
 
             let t_hop = Instant::now();
-            let (ok, arch_body) = post_archival(
+            let (ok, arch_body, queued_us) = post_archival(
                 state,
                 &provider.url,
                 &arch_req,
-                remaining_time.min(ARCHIVAL_HOP_TIMEOUT),
+                deadline,
             )
             .await;
+        non_billable_us += queued_us;
 
             let outcome = classify_rpc_response(ok, arch_body, &req.method, parse_valid_sig_rows);
             let (mut rows, used_unanchored) = match outcome {
@@ -960,9 +1005,9 @@ async fn handle_signatures_for_address_overflow(
                             break;
                         }
                         // Only provider is Old Faithful: do one bounded unanchored retry with caller's original bounds
-                        let Some(retry_time) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
+                        if Instant::now() >= deadline {
+            break;
+        }
                         let mut retry_cfg = orig_cfg.clone();
                         retry_cfg.insert("limit".to_string(), json!(requested_limit));
                         let retry_req = JsonRpcRequest {
@@ -971,13 +1016,14 @@ async fn handle_signatures_for_address_overflow(
                             method: req.method.clone(),
                             params: json!([address, Value::Object(retry_cfg)]),
                         };
-                        let (r_ok, r_body) = post_archival(
+                        let (r_ok, r_body, queued_us) = post_archival(
                             state,
                             &provider.url,
                             &retry_req,
-                            retry_time.min(ARCHIVAL_HOP_TIMEOUT),
+                            deadline,
                         )
                         .await;
+        non_billable_us += queued_us;
                         match classify_rpc_response(r_ok, r_body, &req.method, parse_valid_sig_rows) {
                             UpstreamOutcome::Hit(r_rows, _) => (r_rows, true),
                             _ => break,
@@ -992,9 +1038,9 @@ async fn handle_signatures_for_address_overflow(
                             non_billable_us.saturating_add(t_hop.elapsed().as_micros() as u64);
                         break;
                     }
-                    let Some(retry_time) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
+                    if Instant::now() >= deadline {
+            break;
+        }
                     let mut retry_cfg = orig_cfg.clone();
                     retry_cfg.insert("limit".to_string(), json!(requested_limit));
                     let retry_req = JsonRpcRequest {
@@ -1003,13 +1049,14 @@ async fn handle_signatures_for_address_overflow(
                         method: req.method.clone(),
                         params: json!([address, Value::Object(retry_cfg)]),
                     };
-                    let (r_ok, r_body) = post_archival(
+                    let (r_ok, r_body, queued_us) = post_archival(
                         state,
                         &provider.url,
                         &retry_req,
-                        retry_time.min(ARCHIVAL_HOP_TIMEOUT),
+                        deadline,
                     )
                     .await;
+        non_billable_us += queued_us;
                     match classify_rpc_response(r_ok, r_body, &req.method, parse_valid_sig_rows) {
                         UpstreamOutcome::Hit(r_rows, _) => (r_rows, true),
                         _ => break,
@@ -1193,11 +1240,7 @@ async fn handle_signature_statuses_overflow(
     };
 
     // Route ONLY to archival providers that actually support `getSignatureStatuses` (skips Old Faithful!)
-    let providers: Vec<&ArchivalProvider> = state
-        .archival_providers
-        .iter()
-        .filter(|p| p.supports_request(req))
-        .collect();
+    let providers: Vec<&ArchivalProvider> = archival_providers_for(state, req);
     if providers.is_empty() {
         return routed(leaf_body, "plane1-leaf", 0).partial();
     }
@@ -1229,9 +1272,9 @@ async fn handle_signature_statuses_overflow(
         if missing_indices.is_empty() {
             break;
         }
-        let Some(remaining_time) = deadline.checked_duration_since(Instant::now()) else {
+        if Instant::now() >= deadline {
             break;
-        };
+        }
 
         let missing_sigs: Vec<&str> = missing_indices.iter().map(|&i| sigs[i].as_str()).collect();
         let arch_req = JsonRpcRequest {
@@ -1242,13 +1285,14 @@ async fn handle_signature_statuses_overflow(
         };
 
         let t_hop = Instant::now();
-        let (ok, arch_body) = post_archival(
+        let (ok, arch_body, queued_us) = post_archival(
             state,
             &provider.url,
             &arch_req,
-            remaining_time.min(ARCHIVAL_HOP_TIMEOUT),
+            deadline,
         )
         .await;
+        non_billable_us += queued_us;
 
         match classify_rpc_response(ok, arch_body, &req.method, |r| {
             parse_signature_statuses_result(r, missing_indices.len())
@@ -2200,6 +2244,73 @@ mod tests {
         assert_eq!(v["result"][0]["signature"], "peer_sig");
         assert_eq!(res.history, Some(HISTORY_COMPLETE));
         assert_eq!(archive_calls.load(AtomOrd::SeqCst), 0);
+        cleanup_state(&state);
+    }
+
+    /// Refuses `refusals` calls with a one second `Retry-After`, then answers with `result`.
+    async fn spawn_rate_limited_archive(refusals: usize, result: Value) -> String {
+        use axum::response::IntoResponse;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<JsonRpcRequest>| {
+                let (calls, result) = (calls.clone(), result.clone());
+                async move {
+                    if calls.fetch_add(1, AtomOrd::SeqCst) < refusals {
+                        let body = json!({"jsonrpc": "2.0", "id": req.id, "error": {"code": 429, "message": "Too many requests"}});
+                        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], Json(body)).into_response();
+                    }
+                    Json(json!({"jsonrpc": "2.0", "id": req.id, "result": result})).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        url
+    }
+
+    fn transaction_request() -> JsonRpcPayload {
+        JsonRpcPayload::Single(JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: json!(1),
+            method: "getTransaction".into(),
+            params: json!(["some_sig", {"encoding": "json"}]),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_old_transaction_queues_through_a_rate_limit() {
+        let leaf = spawn_mock_rpc(|req| (StatusCode::OK, json!({"jsonrpc": "2.0", "id": req.id, "result": null}))).await;
+        let archive = spawn_rate_limited_archive(1, json!({"slot": 5})).await;
+        let state = make_test_state(leaf, archive.clone(), None, Some(archive));
+        let res = dispatch_rpc_payload(&state, &transaction_request(), None).await;
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(v["result"]["slot"], 5);
+        assert_eq!(res.history, Some(HISTORY_COMPLETE));
+        assert!(res.non_billable_us >= 900_000, "queueing is not billed");
+        cleanup_state(&state);
+    }
+
+    #[tokio::test]
+    async fn a_new_transaction_is_returned_as_soon_as_the_leaf_has_it() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let leaf = spawn_mock_rpc(move |req| {
+            let landed = polls.fetch_add(1, AtomOrd::SeqCst) > 0;
+            let result = if landed { json!({"slot": 9}) } else { Value::Null };
+            (StatusCode::OK, json!({"jsonrpc": "2.0", "id": req.id, "result": result}))
+        })
+        .await;
+        let archive = spawn_rate_limited_archive(usize::MAX, Value::Null).await;
+        let state = make_test_state(leaf, archive.clone(), None, Some(archive));
+        let started = Instant::now();
+        let res = dispatch_rpc_payload(&state, &transaction_request(), None).await;
+        let v: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(v["result"]["slot"], 9);
+        assert_eq!(res.plane_label, "plane1-leaf");
+        assert!(started.elapsed() < Duration::from_secs(3));
         cleanup_state(&state);
     }
 }

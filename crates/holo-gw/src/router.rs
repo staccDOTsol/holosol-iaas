@@ -15,10 +15,6 @@ use std::{
 };
 use tracing::warn;
 
-/// How long a scan may queue for a rate-limited upstream: one full 10 s window, and less than the 12 s
-/// after which common clients give up.
-const INDEXER_MAX_WAIT: Duration = Duration::from_secs(11);
-
 #[derive(Debug, Clone, Default)]
 pub struct RoutedResult {
     pub body: Bytes,
@@ -321,7 +317,7 @@ async fn execute_indexer_with_failover(
 
     let chain = state.cfg.indexer_failover_chain();
     let started = Instant::now();
-    let deadline = started + INDEXER_MAX_WAIT;
+    let deadline = started + Duration::from_secs(state.cfg.upstream_wait_secs);
     let unavailable = Bytes::from(
         serde_json::to_vec(&jsonrpc_error(
             req.id.clone(),
@@ -623,6 +619,9 @@ pub(crate) fn cooldown_for(
         let head = String::from_utf8_lossy(&body[..body.len().min(512)]).to_ascii_lowercase();
         if head.contains("max usage") {
             (60, true)
+        } else if header("x-ratelimit-method-limit") == Some(0) {
+            // Not offered at all, so there is nothing to wait for
+            (600, false)
         } else {
             (header("retry-after").unwrap_or(10).clamp(1, 60), false)
         }
