@@ -232,7 +232,8 @@ export const checkoutScript = String.raw`
           return;
         }
         if(!(stripe ? res.status===402 && data.paymentStatus==="unpaid" || res.status>=500 : res.status>=500 || data?.code==="REPLAY_IN_FLIGHT" || res.status===404 || /not yet confirmed|blocktime|not found/i.test(data.error || ""))) {
-          if(!stripe && res.status!==429) forget();
+          // Only a definite refusal ends the claim. A garbled reply may hide a paid key.
+          if(!stripe && res.status>=400 && res.status!==429) forget();
           break;
         }
         if(!stripe && res.status===404 && Date.now()-mine.at>3600000) forget();
