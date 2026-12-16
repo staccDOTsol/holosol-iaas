@@ -91,7 +91,7 @@ export function renderStart(env: GatewayEnv, pricing: DynamicPricingSnapshot, pa
   const config = ${scriptData(config)};
   ${sharedScript}
   ${paid ? checkoutScript : trialScript}
-})();</script></body></html>`;
+})();</script><a data-humanchat-card="1" href="https://humanchat.fyi" target="_blank" rel="noopener" style="position:relative;z-index:2;display:block;width:min(300px,calc(100vw - 32px));box-sizing:border-box;margin:16px auto;padding:11px 14px;border-radius:14px;background:#0b1118;border:1px solid rgba(125,255,180,.45);color:#ffffff;text-decoration:none;font-family:system-ui,-apple-system,Segoe UI,sans-serif;line-height:1.35;box-shadow:0 8px 28px rgba(0,0,0,.42);text-align:left;align-self:center;flex-shrink:0;"><span style="display:block;font-size:14px;font-weight:800;letter-spacing:.02em;color:#52ffa8;">humanchat</span><span style="display:block;font-size:12px;font-weight:500;color:#dbe7f3;margin-top:3px;">Humans chat with humans. Every human here was vouched for.</span></a></body></html>`;
   return new Response(request.method === "HEAD" ? null : html, { headers: {
     "content-type": "text/html; charset=utf-8", "cache-control": "private, no-store", "vary": "Accept",
     "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
