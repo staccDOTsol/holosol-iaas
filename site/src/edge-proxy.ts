@@ -123,13 +123,26 @@ export class EdgeProxy {
     try {
       const parsed = JSON.parse(body) as { method?: unknown; params?: unknown };
       if (typeof parsed.method !== "string") return null;
-      const hot =
-        parsed.method === "getSlot" ||
-        parsed.method === "getBlockHeight" ||
-        parsed.method === "eth_blockNumber";
+      const params = Array.isArray(parsed.params) ? parsed.params : [];
+      let hot = false;
+      if (parsed.method === "getSlot" || parsed.method === "getBlockHeight") {
+        hot = true;
+      } else if (parsed.method === "eth_blockNumber") {
+        hot = params.length === 0;
+      } else if (parsed.method === "eth_getBlockByNumber") {
+        hot =
+          (params[0] === "latest" || params[0] === undefined) &&
+          (params[1] === false || params[1] === undefined);
+      } else if (parsed.method === "eth_call" && params[0] && typeof params[0] === "object" && !Array.isArray(params[0])) {
+        const call = params[0] as Record<string, unknown>;
+        const tag = params[1];
+        hot =
+          String(call.to ?? "").toLowerCase() === "0xca11bde05977b3631167028862be2a173976ca11" &&
+          String(call.data ?? "").toLowerCase().startsWith("0x82ad56cb") &&
+          (tag === undefined || tag === "latest");
+      }
       if (!hot) return null;
-      if (Array.isArray(parsed.params) && parsed.params.length > 0) return null;
-      return `${url}|${parsed.method}|${JSON.stringify(parsed.params ?? [])}`;
+      return `${url}|${parsed.method}|${JSON.stringify(params)}`;
     } catch {
       return null;
     }
@@ -149,14 +162,29 @@ export class EdgeProxy {
     };
   }
 
-  private responseFromEntry(entry: CacheEntry): Response {
+  private responseFromEntry(entry: CacheEntry, requestBody?: string): Response {
+    let body = entry.body.slice(0);
+    if (requestBody) {
+      try {
+        const reqObj = JSON.parse(requestBody) as { id?: unknown };
+        if (reqObj && "id" in reqObj) {
+          const cached = JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>;
+          if (cached && typeof cached === "object") {
+            cached.id = reqObj.id;
+            body = new TextEncoder().encode(JSON.stringify(cached)).buffer;
+          }
+        }
+      } catch {
+        // serve the raw cached body if it is not patchable JSON
+      }
+    }
     const headers: Record<string, string> = {
       "content-type": entry.contentType,
     };
     if (entry.plane) headers["x-holosol-plane"] = entry.plane;
     if (entry.shardPlane) headers["x-holosol-shard-plane"] = entry.shardPlane;
     if (entry.archiveSource) headers["x-holo-archive-source"] = entry.archiveSource;
-    return new Response(entry.body.slice(0), { status: entry.status, headers });
+    return new Response(body, { status: entry.status, headers });
   }
 
   private async fetchOrigin(
@@ -170,7 +198,7 @@ export class EdgeProxy {
     if (cacheKey) {
       const hit = this.cache.get(cacheKey);
       if (hit && Date.now() - hit.fetchedAt <= PROXY_MAX_CACHE_AGE_MS) {
-        return this.responseFromEntry(hit);
+        return this.responseFromEntry(hit, body);
       }
     }
     const resp = await fetch(url, {
@@ -244,10 +272,12 @@ export class EdgeProxy {
     const headers = this.buildHeaders();
     const tasks: Array<Promise<unknown>> = [];
     // Solana leaf is always chi-1
-    const solBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] });
-    tasks.push(
-      this.fetchOrigin("https://chi1.holosol.xyz/", "POST", headers, solBody, true).catch(() => {})
-    );
+    for (const solParams of [[], [{ commitment: "processed" }]]) {
+      const solBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: solParams });
+      tasks.push(
+        this.fetchOrigin("https://chi1.holosol.xyz/", "POST", headers, solBody, true).catch(() => {})
+      );
+    }
     for (const chain of EVM_CHAINS) {
       const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] });
       tasks.push(

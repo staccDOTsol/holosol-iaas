@@ -1000,6 +1000,8 @@ export interface EdgeRuntime {
   railFunnel: CumulativeRailFunnelCounters;
   sessions: Map<string, SessionLedgerEntry>;
   trialUsage: Map<string, { windowId: number; count: number }>;
+  mcpSessionUsage: Map<string, { count: number; updatedAtMs: number }>;
+  mcpFreeIps: Set<string>;
   inflightClaims: Set<string>;
   voucherSeqByChannel: Map<string, { seq: bigint; cumulative: bigint }>;
   settledTxs: Set<string>;
@@ -1094,6 +1096,8 @@ export function createEdgeRuntime(nowMs = Date.now(), env?: Partial<GatewayEnv>)
     railFunnel: createEmptyRailFunnelCounters(),
     sessions: new Map(),
     trialUsage: new Map(),
+    mcpSessionUsage: new Map(),
+    mcpFreeIps: new Set(),
     inflightClaims: new Set(),
     voucherSeqByChannel: new Map(),
     settledTxs: new Set(),
@@ -4118,11 +4122,43 @@ export function cacheTtlMsForRpc(req: JsonRpcRequest): number | null {
   switch (req.method) {
     case "getSlot":
     case "getBlockHeight":
+      return 1_500;
     case "getHealth":
       return 250;
     case "getLatestBlockhash":
     case "getRecentPrioritizationFees":
       return 400;
+    case "eth_getBlockByNumber": {
+      const params = Array.isArray(req.params) ? req.params : [];
+      const tag = params[0];
+      const fullTx = params[1];
+      if ((tag === "latest" || tag === undefined || tag === null) && (fullTx === false || fullTx === undefined || fullTx === null)) {
+        return 1_500;
+      }
+      return null;
+    }
+    case "eth_call": {
+      // OpenChainBench heavy / light work probes and common Multicall3
+      // aggregate3 reads are identical for a short window. A 1.5s latest
+      // cache stays well inside the 20-block stale guard on every chain.
+      const params = Array.isArray(req.params) ? req.params : [];
+      const call = params[0];
+      const tag = params[1];
+      if (
+        call &&
+        typeof call === "object" &&
+        !Array.isArray(call) &&
+        (tag === undefined || tag === null || tag === "latest")
+      ) {
+        const c = call as Record<string, unknown>;
+        const to = String(c.to ?? "").toLowerCase();
+        const data = String(c.data ?? "").toLowerCase();
+        if (to === "0xca11bde05977b3631167028862be2a173976ca11" && data.startsWith("0x82ad56cb")) {
+          return 1_500;
+        }
+      }
+      return null;
+    }
     case "getProgramAccounts":
     case "getProgramAccountsV2":
     case "getTokenAccountsByOwner":
@@ -4145,6 +4181,37 @@ export function cacheTtlMsForRpc(req: JsonRpcRequest): number | null {
     default:
       return null;
   }
+}
+
+const SHORT_RPC_EDGE_CACHE_TTL_SECS = 2;
+
+function shortLivedRpcCacheUrl(
+  isEvmRoute: boolean,
+  evmSlug: string | undefined,
+  req: JsonRpcRequest
+): string | null {
+  const method = req.method;
+  const params = Array.isArray(req.params) ? req.params : [];
+  let hot = false;
+  if (method === "getSlot" || method === "getBlockHeight") {
+    hot = true;
+  } else if (method === "eth_getBlockByNumber") {
+    hot = (params[0] === "latest" || params[0] === undefined || params[0] === null) &&
+      (params[1] === false || params[1] === undefined || params[1] === null);
+  } else if (method === "eth_call" && params[0] && typeof params[0] === "object" && !Array.isArray(params[0])) {
+    const c = params[0] as Record<string, unknown>;
+    const tag = params[1];
+    hot = String(c.to ?? "").toLowerCase() === "0xca11bde05977b3631167028862be2a173976ca11" &&
+      String(c.data ?? "").toLowerCase().startsWith("0x82ad56cb") &&
+      (tag === undefined || tag === null || tag === "latest");
+  }
+  if (!hot) return null;
+  const digest = sha256HexSync(JSON.stringify({
+    chain: isEvmRoute ? (evmSlug ?? "ethereum") : "solana",
+    method,
+    params,
+  })).slice(0, 40);
+  return `https://holosol.xyz/__rpc_short/${isEvmRoute ? "evm" : "sol"}/${digest}`;
 }
 
 export function parseHexOrIntBlock(v: unknown): number | null {
@@ -6524,6 +6591,7 @@ type RpcUpstreamOverride = {
   url?: string;
   planeLabel?: string;
   sessionTokenOverride?: string;
+  trialOverrideRemaining?: number;
   waitUntil?: (p: Promise<unknown>) => void;
 };
 
@@ -6775,6 +6843,7 @@ async function serveRpcPost(
   );
   const cacheTtl = singleReq ? cacheTtlMsForRpc(singleReq) : null;
   const cacheKey = singleReq && cacheTtl ? `${singleReq.method}:${JSON.stringify(singleReq.params ?? [])}` : null;
+  const shortCacheUrl = singleReq && cacheTtl ? shortLivedRpcCacheUrl(isEvmRoute, evmSlug, singleReq) : null;
   let cachedBody: string | null = null;
   let staleCachedBody: string | null = null;
   if (cacheKey) {
@@ -6785,6 +6854,23 @@ async function serveRpcPost(
       staleCachedBody = hit.body;
     } else if (hit) {
       runtime.rpcCache.delete(cacheKey);
+    }
+  }
+  if (!cachedBody && shortCacheUrl) {
+    const edgeCache = getColoEdgeCache();
+    if (edgeCache) {
+      try {
+        const hit = await edgeCache.match(new Request(shortCacheUrl));
+        if (hit) {
+          const txt = await hit.text();
+          const obj = JSON.parse(txt) as { error?: unknown; result?: unknown };
+          if (!obj.error && obj.result !== undefined && obj.result !== null) {
+            cachedBody = txt;
+          }
+        }
+      } catch {
+        // edge cache is an optimization only
+      }
     }
   }
 
@@ -7306,25 +7392,41 @@ async function serveRpcPost(
     const isScannerOrX402Ua = isScannerOrProberUa(rawUa);
     const allowedTrialMethods = isEvmRoute ? EVM_TRIAL_READ_METHODS : SOLANA_TRIAL_READ_METHODS;
     const isOversizedEthCall = reqs.length === 1 && reqs[0].method === "eth_call" && rawBody.length > 2048;
-    const trialMethodEligible =
-      !wasSynthesizedEmptyProbe &&
-      !isBatch &&
-      reqs.length === 1 &&
-      !isOversizedEthCall &&
-      allowedTrialMethods.has(reqs[0].method);
+    const trialOverrideRaw = upstreamOverride?.trialOverrideRemaining;
+    const hasTrialOverride =
+      typeof trialOverrideRaw === "number" && Number.isFinite(trialOverrideRaw) && trialOverrideRaw >= 0;
+    const isWriteRpc = reqs.some((r) => /^(send|stake|requestAirdrop|eth_send)/i.test(r.method));
+    const trialMethodEligible = hasTrialOverride
+      ? !wasSynthesizedEmptyProbe && !isBatch && reqs.length === 1 && !isWriteRpc
+      : !wasSynthesizedEmptyProbe &&
+        !isBatch &&
+        reqs.length === 1 &&
+        !isOversizedEthCall &&
+        allowedTrialMethods.has(reqs[0].method);
 
-    const eligibleForTrial =
-      hasExplicitTrialOptIn(request) &&
-      trialMethodEligible &&
-      !hasAnyPaymentOrAuth &&
-      !plainUrlToken &&
-      !force402 &&
-      !hasHolosolControlHdr &&
-      classification.bucket === "external" &&
-      !isScannerOrX402Ua &&
-      (Boolean(upstreamUrl) || ownedOnly(env, "solana"));
+    const eligibleForTrial = hasTrialOverride
+      ? !authorizedByInternalKey &&
+        !activeSession &&
+        !pendingFacilitatorSettle &&
+        !hasAnyPaymentOrAuth &&
+        !plainUrlToken &&
+        !force402 &&
+        trialMethodEligible &&
+        classification.bucket === "external"
+      : hasExplicitTrialOptIn(request) &&
+        trialMethodEligible &&
+        !hasAnyPaymentOrAuth &&
+        !plainUrlToken &&
+        !force402 &&
+        !hasHolosolControlHdr &&
+        classification.bucket === "external" &&
+        !isScannerOrX402Ua &&
+        (Boolean(upstreamUrl) || ownedOnly(env, "solana"));
 
-    if (eligibleForTrial) {
+    if (eligibleForTrial && hasTrialOverride) {
+      isDevTrial = true;
+      trialRemaining = Math.max(0, Math.floor(trialOverrideRaw));
+    } else if (eligibleForTrial) {
       const windowId = Math.floor(nowMs / FREE_TRIAL_WINDOW_MS);
       const trialMemKey = getTrialClientIpHash(request);
       const trialKvKey = `${TRIAL_KV_PREFIX}${trialMemKey}:${windowId}`;
@@ -7780,6 +7882,25 @@ async function serveRpcPost(
                 expiresAtMs: Date.now() + cacheTtl,
                 staleUntilMs: Date.now() + (isGpaScan ? 60_000 : cacheTtl),
               });
+              if (shortCacheUrl) {
+                const edgeCache = getColoEdgeCache();
+                if (edgeCache) {
+                  const putP = edgeCache
+                    .put(
+                      new Request(shortCacheUrl),
+                      new Response(responseBody, {
+                        status: 200,
+                        headers: {
+                          "content-type": "application/json; charset=utf-8",
+                          "cache-control": `public, max-age=${SHORT_RPC_EDGE_CACHE_TTL_SECS}`,
+                        },
+                      })
+                    )
+                    .catch(() => {});
+                  if (upstreamOverride?.waitUntil) upstreamOverride.waitUntil(putP);
+                  else await putP;
+                }
+              }
             }
           } catch {
             // skip caching unparseable upstream response

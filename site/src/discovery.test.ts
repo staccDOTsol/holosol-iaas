@@ -39,7 +39,7 @@ function fixture() {
 }
 
 describe("MCP payment handoff", () => {
-  test("the sixth read carries the original signable challenge and cache price", async () => {
+  test("the sixth read returns a tool result with a one-click Stripe link and session claim URL", async () => {
     const { call, runtime } = fixture();
     for (let i = 4; i >= 0; i--) {
       const { headers, data } = await call();
@@ -47,19 +47,67 @@ describe("MCP payment handoff", () => {
       expect(headers.has("payment-response")).toBe(false);
       expect(headers.has("payment-required")).toBe(false);
     }
-    const { data, headers } = await call();
-    const challenge = decodeHeaderJson<Record<string, unknown>>(headers.get("payment-required")!);
-    expect(data).toMatchObject(challenge);
+    const { data, isError } = await call();
+    expect(isError).toBe(true);
     expect(data).toMatchObject({
-      paymentRequired: true, httpStatus: 402, x402Version: 2,
-      resource: { url: "https://holosol.xyz/rpc" },
-      quote: { totalCredits: 1 },
-      freeTrial: { claimUrl: "https://holosol.xyz/api/trial-key", upgradeUrl: "https://holosol.xyz/pricing" },
+      paymentRequired: true,
+      httpStatus: 402,
+      mcpFreeCallsLimit: 5,
+      stripeCheckoutUrl: "https://holosol.xyz/api/stripe/checkout?packId=try&quantity=2",
+      stripeUsd: 2,
+      stripeCredits: 40_000,
+      mcpSessionKeyClaimUrl: "https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}",
+      claimUrl: "https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}",
     });
-    expect(data.accepts.length).toBeGreaterThan(0);
-    expect(data.accepts[0].amount).toBe(String(Math.ceil(data.quote.feePerCallUsd * 1e6)));
-    expect(headers.has("payment-response")).toBe(false);
+    expect(String(data.stripeCheckoutUrl)).toContain("quantity=2");
+    expect(String(data.claimUrl)).toContain("/api/stripe/claim");
     expect(runtime.railFunnel.mcp).toMatchObject({ toolsCallFree: 5, toolsCall402: 1, toolsCallPaid: 0 });
+  });
+
+  test("initialize issues an MCP session id and free quota is per session", async () => {
+    const runtime = createEdgeRuntime();
+    const pricing = getCurrentPricingSnapshot(runtime);
+    runtime.rpcCache.set("getSlot:[]", {
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: 123 }),
+      expiresAtMs: Date.now() + 60_000,
+    });
+    const initResp = await handleMcpPost(
+      new Request("https://holosol.xyz/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "192.0.2.45" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+      }),
+      env,
+      runtime,
+      pricing,
+      async () => ({})
+    );
+    const sessionId = initResp.headers.get("mcp-session-id");
+    expect(sessionId).toMatch(/^hsmcp_/);
+    const callWithSession = async (sid: string) => {
+      const res = await handleMcpPost(
+        new Request("https://holosol.xyz/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "192.0.2.45", "mcp-session-id": sid },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "holosol_rpc_call", arguments: { method: "getSlot", chain: "solana" } } }),
+        }),
+        env,
+        runtime,
+        pricing,
+        async () => ({})
+      );
+      return (await res.json()) as { result: { structuredContent: Record<string, any> } };
+    };
+    for (let i = 0; i < 5; i++) {
+      const { result } = await callWithSession(sessionId!);
+      expect(result.structuredContent.ok).toBe(true);
+    }
+    const sixth = await callWithSession(sessionId!);
+    expect(sixth.result.structuredContent).toMatchObject({ paymentRequired: true, stripeCredits: 40_000 });
+    // A fresh MCP session gets its own five free calls even from the same IP.
+    const { result: fresh } = await callWithSession("hsmcp_second_session_1");
+    expect(fresh.structuredContent.ok).toBe(true);
+    expect(fresh.structuredContent.trialRemaining).toBe(4);
   });
 
   test("EVM challenge names the requested resource and a matching network", async () => {

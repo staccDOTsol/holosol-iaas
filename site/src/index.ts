@@ -682,9 +682,9 @@ async function fetchStreamInfo(env: Env) {
     headSlot: headSlot > 0 ? headSlot : null,
     ramRingCapacitySlots: asNum(first?.ramRingCapacitySlots ?? first?.ram_ring_capacity_slots) || null,
     e8ArchiveSlots: asNum(first?.e8ArchiveSlots ?? first?.e8_archive_slots) || null,
-    activeGrpcStreams: asNum(first?.activeGrpcStreams ?? first?.active_grpc_streams),
-    activeSseStreams: asNum(first?.activeSseStreams ?? first?.active_sse_streams),
-    activeWsConnections: asNum(first?.activeWsConnections ?? first?.active_ws_connections),
+    activeGrpcStreams: ok.reduce((sum, p) => sum + asNum(p.res.data?.activeGrpcStreams ?? p.res.data?.active_grpc_streams), 0),
+    activeSseStreams: ok.reduce((sum, p) => sum + asNum(p.res.data?.activeSseStreams ?? p.res.data?.active_sse_streams), 0),
+    activeWsConnections: ok.reduce((sum, p) => sum + asNum(p.res.data?.activeWsConnections ?? p.res.data?.active_ws_connections), 0),
     peerRegions: ["global-cf-edge", ...ok.map((p) => p.cfg.region)],
     peerFailoverActive: ok.length === 0,
     nodes: [
@@ -4302,6 +4302,32 @@ async function routeRequest(
   }
   if (url.pathname === "/api/stripe/checkout" && request.method === "POST") {
     return handleStripeCheckoutPost(request, env, runtime);
+  }
+  if (url.pathname === "/api/stripe/checkout" && request.method === "GET") {
+    // One-click checkout link used by MCP paywalls: ?packId=try&quantity=2
+    // creates a $2 / 40,000-credit Stripe Checkout session and redirects.
+    const q = url.searchParams;
+    const body: Record<string, unknown> = {
+      packId: q.get("packId") ?? q.get("pack") ?? "try",
+    };
+    if (q.has("quantity")) body.quantity = q.get("quantity");
+    if (q.has("topUpToken")) body.topUpToken = q.get("topUpToken");
+    if (q.has("email")) body.email = q.get("email");
+    const synth = new Request("https://holosol.xyz/api/stripe/checkout", {
+      method: "POST",
+      headers: request.headers,
+      body: JSON.stringify(body),
+    });
+    const resp = await handleStripeCheckoutPost(synth, env, runtime);
+    if (!resp.ok) return resp;
+    const created = (await resp.json()) as { url?: unknown };
+    if (typeof created.url !== "string" || !created.url) {
+      return Response.json({ ok: false, error: "Stripe checkout session failed" }, { status: 502 });
+    }
+    return new Response(null, {
+      status: 302,
+      headers: { location: created.url, "cache-control": "no-store" },
+    });
   }
   if (url.pathname === "/api/stripe/claim" && (request.method === "GET" || request.method === "HEAD")) {
     const resp = await handleStripeClaimGet(request, env, runtime);

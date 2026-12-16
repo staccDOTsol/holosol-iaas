@@ -1036,6 +1036,11 @@ export async function handleStripeCheckoutPost(
   }
 
   const pack = resolved.pack;
+  const rawQty = body.quantity;
+  const qtyNum = rawQty === undefined || rawQty === null || String(rawQty).trim() === "" ? 1 : Number(rawQty);
+  const quantity = Number.isInteger(qtyNum) && qtyNum >= 1 && qtyNum <= 10 ? qtyNum : 1;
+  const totalUsd = Number((pack.usd * quantity).toFixed(2));
+  const totalCredits = pack.credits * quantity;
   const topUpToken =
     typeof body.topUpToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(body.topUpToken.trim())
       ? body.topUpToken.trim()
@@ -1049,13 +1054,14 @@ export async function handleStripeCheckoutPost(
   const form: Record<string, string> = {
     mode: "payment",
     "line_items[0][price]": pack.stripePriceId,
-    "line_items[0][quantity]": "1",
+    "line_items[0][quantity]": String(quantity),
     expires_at: String(expiresAtUnix),
     success_url: "https://holosol.xyz/pricing?session_id={CHECKOUT_SESSION_ID}",
     cancel_url: "https://holosol.xyz/pricing?canceled=1",
     "metadata[pack_id]": pack.id,
-    "metadata[usd]": String(pack.usd),
-    "metadata[credits]": String(pack.credits),
+    "metadata[usd]": String(totalUsd),
+    "metadata[credits]": String(totalCredits),
+    "metadata[quantity]": String(quantity),
     ...(topUpToken ? { "metadata[top_up_token]": topUpToken } : {}),
     ...(customerEmail ? { customer_email: customerEmail } : {}),
   };
@@ -1076,8 +1082,11 @@ export async function handleStripeCheckoutPost(
       id: res.data.id,
       url: res.data.url,
       packId: pack.id,
-      usd: pack.usd,
-      credits: pack.credits,
+      quantity,
+      usd: totalUsd,
+      credits: totalCredits,
+      unitUsd: pack.usd,
+      unitCredits: pack.credits,
       ttlDays: PREPAID_KEY_TTL_DAYS,
     }),
     { status: 200, headers: cors }

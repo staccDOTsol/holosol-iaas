@@ -1,6 +1,6 @@
 import { DynamicPricingSnapshot, METHOD_CREDIT_WEIGHTS, PREPAID_KEY_TTL_DAYS, buildPrepaidUsdcPacks } from "./pricing";
-import { MPP_MICRO_PACK, STRIPE_PREPAID_PACKS } from "./stripe-commerce";
-import type { FreeTrial402Offer } from "./trial-keys";
+import { MPP_MICRO_PACK, STRIPE_PREPAID_PACKS, sha256HexSync } from "./stripe-commerce";
+import { getTrialClientIpHash, type FreeTrial402Offer } from "./trial-keys";
 import { readX402T22Mint } from "./t22-x402";
 import { recordRailFunnelDelta } from "./funnel-do";
 import {
@@ -1399,6 +1399,106 @@ function mcpPaymentHeaders(response: Response, cors: Record<string, string>) {
   return value ? { ...cors, [header]: value } : cors;
 }
 
+const MCP_FREE_CALL_LIMIT = 5;
+const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MCP_STRIPE_CHECKOUT_URL = "https://holosol.xyz/api/stripe/checkout?packId=try&quantity=2";
+const MCP_STRIPE_CLAIM_URL = "https://holosol.xyz/api/stripe/claim?session_id={CHECKOUT_SESSION_ID}";
+const MCP_PAID_TOOL_NAMES = new Set([
+  "holosol_rpc_call",
+  "holosol_bridge_quote",
+  "holosol_arena_allocate",
+]);
+
+function mcpSessionIdFromRequest(request: Request): string | null {
+  const raw = (request.headers.get("mcp-session-id") ?? "").trim();
+  return /^[A-Za-z0-9._-]{4,128}$/.test(raw) ? raw : null;
+}
+
+function mcpFreeClientKey(request: Request): string {
+  const sid = mcpSessionIdFromRequest(request);
+  if (sid) return `sid:${sid}`;
+  const ipHash = getTrialClientIpHash(request);
+  const ua = (request.headers.get("user-agent") ?? "").trim().toLowerCase().slice(0, 96);
+  return `ip:${ipHash}:${sha256HexSync(ua).slice(0, 10)}`;
+}
+
+function mcpPaywallOffer(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    paymentRequired: true,
+    mcpFreeCallsLimit: MCP_FREE_CALL_LIMIT,
+    stripeCheckoutUrl: MCP_STRIPE_CHECKOUT_URL,
+    oneClickStripeUrl: MCP_STRIPE_CHECKOUT_URL,
+    stripeUsd: 2,
+    stripeCredits: 40_000,
+    mcpSessionKeyClaimUrl: MCP_STRIPE_CLAIM_URL,
+    claimUrl: MCP_STRIPE_CLAIM_URL,
+    sessionKeyClaimUrl: MCP_STRIPE_CLAIM_URL,
+    sessionKeyHeader: "X-Holosol-Session",
+    zeroSdkClaimUrl: "https://holosol.xyz/x402/claim",
+    upgradeUrl: "https://holosol.xyz/pricing",
+    nextStep:
+      "Open stripeCheckoutUrl and pay $2 for 40,000 credits. Stripe redirects to the claim URL which mints an hs_... session key; send X-Holosol-Session: <key> on your next MCP tools/call.",
+    ...extra,
+  };
+}
+
+async function readMcpSessionFreeUsage(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  key: string
+): Promise<{ count: number; kvKey: string }> {
+  const now = Date.now();
+  const kvKey = `mcp_free_session:${sha256HexSync(key).slice(0, 32)}`;
+  let count = 0;
+  const mem = runtime.mcpSessionUsage.get(key);
+  if (mem && now - mem.updatedAtMs < MCP_SESSION_TTL_MS) count = mem.count;
+  if (count === 0 && env.HOLOSOL_TELEMETRY_KV) {
+    try {
+      const raw = await env.HOLOSOL_TELEMETRY_KV.get(kvKey);
+      if (raw) {
+        const saved = JSON.parse(raw) as { count?: unknown; updatedAtMs?: unknown };
+        if (now - Number(saved?.updatedAtMs ?? 0) < MCP_SESSION_TTL_MS) {
+          count = Math.max(count, Math.max(0, Math.floor(Number(saved?.count ?? 0))));
+        }
+      }
+    } catch {
+      // memory fallback
+    }
+  }
+  return { count, kvKey };
+}
+
+async function commitMcpSessionFreeUsage(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  request: Request,
+  key: string,
+  kvKey: string,
+  previousCount: number
+): Promise<number> {
+  const next = previousCount + 1;
+  const now = Date.now();
+  if (runtime.mcpSessionUsage.size >= 2000 && !runtime.mcpSessionUsage.has(key)) {
+    const oldest = runtime.mcpSessionUsage.keys().next().value;
+    if (oldest) runtime.mcpSessionUsage.delete(oldest);
+  }
+  runtime.mcpSessionUsage.set(key, { count: next, updatedAtMs: now });
+  const ipHash = getTrialClientIpHash(request);
+  runtime.mcpFreeIps.add(ipHash);
+  if (env.HOLOSOL_TELEMETRY_KV) {
+    const putSession = env.HOLOSOL_TELEMETRY_KV
+      .put(kvKey, JSON.stringify({ count: next, updatedAtMs: now }), {
+        expirationTtl: Math.ceil(MCP_SESSION_TTL_MS / 1000),
+      })
+      .catch(() => {});
+    const putMarker = env.HOLOSOL_TELEMETRY_KV
+      .put(`mcp_free_ip:${ipHash}`, "1", { expirationTtl: Math.ceil(MCP_SESSION_TTL_MS / 1000) })
+      .catch(() => {});
+    await Promise.all([putSession, putMarker]);
+  }
+  return next;
+}
+
 export async function handleMcpPost(
   request: Request,
   env: GatewayEnv,
@@ -1436,7 +1536,7 @@ export async function handleMcpPost(
   const reqMcpVer = negotiateMcpProtocolVersion(request.headers.get("mcp-protocol-version"));
   const cors: Record<string, string> = {
     "access-control-allow-origin": "*",
-    "access-control-expose-headers": "MCP-Protocol-Version, WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+    "access-control-expose-headers": "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate, Payment-Receipt, PAYMENT-REQUIRED, PAYMENT-RESPONSE",
     "mcp-protocol-version": reqMcpVer,
     "cache-control": "no-store",
     "x-holosol-arena": waresPointer.arena,
@@ -1475,6 +1575,9 @@ export async function handleMcpPost(
     const negotiated = negotiateMcpProtocolVersion(
       initParams.protocolVersion ?? request.headers.get("mcp-protocol-version")
     );
+    const sessionId =
+      mcpSessionIdFromRequest(request) ??
+      `hsmcp_${typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID().replace(/-/g, "") : Math.random().toString(36).slice(2)}`;
     return Response.json(
       {
         jsonrpc: "2.0",
@@ -1485,7 +1588,7 @@ export async function handleMcpPost(
           serverInfo: { name: "holosol-x402", title: "Holosol 14-Chain SuperRPC", version: "2.1.0" },
         },
       },
-      { headers: { ...cors, "mcp-protocol-version": negotiated } }
+      { headers: { ...cors, "mcp-protocol-version": negotiated, "mcp-session-id": sessionId } }
     );
   }
 
@@ -1572,6 +1675,57 @@ export async function handleMcpPost(
       paramsObj.arguments && typeof paramsObj.arguments === "object" && !Array.isArray(paramsObj.arguments)
         ? (paramsObj.arguments as Record<string, unknown>)
         : {};
+
+    const isFreeProbeRpc =
+      name === "holosol_rpc_call" &&
+      typeof args.method === "string" &&
+      (args.method === "getVersion" || args.method === "getHealth" || args.method === "eth_chainId");
+    const isPaidMcpTool = MCP_PAID_TOOL_NAMES.has(name) && !isFreeProbeRpc;
+    const hasPaidCredential =
+      Boolean(request.headers.get("x-holosol-session")) ||
+      Boolean(request.headers.get("authorization")) ||
+      Boolean(request.headers.get("payment-signature")) ||
+      Boolean(request.headers.get("x-payment")) ||
+      (typeof args.sessionToken === "string" && /^hs_[A-Za-z0-9_-]{8,80}$/.test(args.sessionToken.trim()));
+    let mcpFreeKey = "";
+    let mcpFreeKvKey = "";
+    let mcpFreeCountBefore = 0;
+    if (isPaidMcpTool && !hasPaidCredential) {
+      mcpFreeKey = mcpFreeClientKey(request);
+      const usage = await readMcpSessionFreeUsage(env, runtime, mcpFreeKey);
+      mcpFreeKvKey = usage.kvKey;
+      mcpFreeCountBefore = usage.count;
+      if (usage.count >= MCP_FREE_CALL_LIMIT) {
+        await recordRailFunnelDelta(env, runtime, { "mcp.toolsCall402": 1 }, request);
+        const offer = mcpPaywallOffer({
+          httpStatus: 402,
+          mcpFreeCallsUsed: MCP_FREE_CALL_LIMIT,
+          mcpFreeCallsRemaining: 0,
+          mcpSessionId: mcpSessionIdFromRequest(request),
+        });
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify(offer, null, 2),
+                },
+              ],
+              structuredContent: offer,
+            },
+          },
+          { headers: cors }
+        );
+      }
+    }
+    const mcpFreeTrialRemaining =
+      isPaidMcpTool && !hasPaidCredential
+        ? Math.max(0, MCP_FREE_CALL_LIMIT - 1 - mcpFreeCountBefore)
+        : undefined;
 
     if (name === "holosol_claim_session") {
       const claimRes = await claimSession(env, runtime, activeBurnUsdPerHr, {
@@ -2000,6 +2154,7 @@ export async function handleMcpPost(
       const rpcResp = await handleRpcPost(synthReq, env, runtime, activeBurnUsdPerHr, {
         ...(evmUrl ? { url: evmUrl, planeLabel: `evm-${evmCanonical}` } : {}),
         ...(sessionTokenArg ? { sessionTokenOverride: sessionTokenArg } : {}),
+        ...(mcpFreeTrialRemaining !== undefined ? { trialOverrideRemaining: mcpFreeTrialRemaining } : {}),
       });
       const rawRpc = await rpcResp.json().catch(() => null);
       const rpcJson = (rawRpc && typeof rawRpc === "object" ? rawRpc : {}) as {
@@ -2024,6 +2179,10 @@ export async function handleMcpPost(
       const receipt = rpcResp.ok && rpcResp.headers.has(HEADER_PAYMENT_RESPONSE);
       const isError = rpcResp.status !== 402 && (!rpcResp.ok || Boolean(rpcJson.error) || !("result" in rpcJson));
       if (receipt || !isError) {
+        const usedMcpFree = Boolean(isPaidMcpTool && !hasPaidCredential && rpcResp.status !== 402 && !receipt);
+        if (usedMcpFree) {
+          await commitMcpSessionFreeUsage(env, runtime, request, mcpFreeKey, mcpFreeKvKey, mcpFreeCountBefore);
+        }
         await recordRailFunnelDelta(
           env, runtime,
           rpcResp.status === 402 ? { "mcp.toolsCall402": 1 } : receipt ? { "mcp.toolsCallPaid": 1 } : { "mcp.toolsCallFree": 1 },
@@ -2115,7 +2274,12 @@ export async function handleMcpPost(
         x402Manifest: DISCOVERY_URL,
         zeroSdkPlainUrl: buildZeroSdkDiscoveryInfo(env),
         waresPointer,
-        nextStep: "After approval, retry the same call on /mcp with PAYMENT-SIGNATURE from one accepts[] option and no session token. For prepaid access, configure X-Holosol-Session after checkout or holosol_claim_session.",
+        ...mcpPaywallOffer({
+          httpStatus: rpcResp.status,
+          mcpFreeCallsRemaining: 0,
+          mcpSessionId: mcpSessionIdFromRequest(request),
+          nextStep: "Download the one-click Stripe credit link for 40,000 credits ($2), or retry with PAYMENT-SIGNATURE from one accepts[] option. For prepaid access, configure X-Holosol-Session after checkout or holosol_claim_session.",
+        }),
       };
       return Response.json(
         { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(res) }], structuredContent: res } },

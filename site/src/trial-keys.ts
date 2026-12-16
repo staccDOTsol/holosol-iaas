@@ -541,6 +541,7 @@ export async function recordTrialConversionIfApplicable(
   opts: { topUpToken?: string; request?: Request }
 ): Promise<boolean> {
   const isTrialTopUp = Boolean(opts.topUpToken && opts.topUpToken.startsWith("hs_trial_"));
+  let convertedRecorded = false;
   if (opts.request) {
     const ip = getTrialClientIp(opts.request);
     if (ip && ip !== "anon") {
@@ -555,17 +556,38 @@ export async function recordTrialConversionIfApplicable(
           await saveTrialIpRecord(env, ipHash, rec);
           if (!wasConverted) {
             await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
-            return true;
+            convertedRecorded = true;
           }
+        }
+      }
+      // MCP first-contact free tool calls have no hs_trial_ token, but the
+      // Stripe claim is still a trial-to-paid conversion for this caller.
+      const mcpMarkerKey = `mcp_free_ip:${ipHash}`;
+      let hadMcpFree = runtime.mcpFreeIps.has(ipHash);
+      if (!hadMcpFree && env.HOLOSOL_TELEMETRY_KV) {
+        try {
+          hadMcpFree = Boolean(await env.HOLOSOL_TELEMETRY_KV.get(mcpMarkerKey));
+        } catch {
+          // ignore marker lookup failure
+        }
+      }
+      if (hadMcpFree) {
+        runtime.mcpFreeIps.delete(ipHash);
+        if (env.HOLOSOL_TELEMETRY_KV) {
+          await env.HOLOSOL_TELEMETRY_KV.delete(mcpMarkerKey).catch(() => {});
+        }
+        if (!convertedRecorded && !rec?.converted) {
+          await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
+          convertedRecorded = true;
         }
       }
     }
   }
-  if (isTrialTopUp) {
+  if (isTrialTopUp && !convertedRecorded) {
     await recordRailFunnelDelta(env, runtime, { "trial.trialConvertedToPaid": 1 }, opts.request);
-    return true;
+    convertedRecorded = true;
   }
-  return false;
+  return convertedRecorded;
 }
 
 export async function handleTrialKeyRequest(
