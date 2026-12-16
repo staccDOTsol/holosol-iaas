@@ -874,6 +874,13 @@ interface FleetStatsPayload {
   };
   nodes: FleetNodeView[];
   standbyNodes: FleetNodeView[];
+  stripeCheckout?: {
+    sessionsCreated: number;
+    sessionsFailed: number;
+    sessionsClaimed: number;
+    usdSettled: number;
+    creditsMinted: number;
+  };
 }
 
 let baselineUpstreamStatusMap: Record<string, number> | null = null;
@@ -2158,6 +2165,8 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   .chain-chips { display:flex; flex-wrap:wrap; gap:4px; }
   .chain-chips span { background:#08101a; border:1px solid #1d3145; border-radius:5px; padding:2px 7px; font-size:10.5px; font-weight:700; color:#b9c7df; white-space:nowrap; }
   .chain-chips span.on { color:var(--acc); border-color:#265f4b; background:#091a14; }
+  .chain-chips span.more { color:var(--mut); border-style:dashed; }
+  .nav-cta { padding:8px 14px; font-size:12.5px; }
   .key-price-row { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; }
   .key-price { font-size:30px; line-height:1; font-weight:900; color:var(--acc); letter-spacing:-0.02em; white-space:nowrap; }
   .key-cr { font-size:16px; font-weight:800; color:#eef4ff; white-space:nowrap; }
@@ -2182,6 +2191,9 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   .score-box.dogfood { border-color:#4d3f1a; }
   .score-head { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; font-weight:800; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:9px; flex-wrap:wrap; }
   .mini-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+  .mini-kpis.five { grid-template-columns:repeat(5,minmax(0,1fr)); }
+  @media (max-width:1500px) { .mini-kpis.five { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+  @media (max-width:700px) { .mini-kpis.five { grid-template-columns:repeat(2,minmax(0,1fr)); } }
   @media (max-width:700px) { .mini-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
   .mk { background:#080b12; border:1px solid #161d2b; border-radius:8px; padding:8px 9px; min-width:0; }
   .mk .l { font-size:9.5px; color:var(--mut); text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; letter-spacing:0.04em; }
@@ -2357,8 +2369,6 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       <span class="live-tag"><span id="fl-dot" class="dot"></span><span id="live-status">LIVE SSE · 500ms</span></span>
       <b style="font-size:15px;">holosol.xyz</b>
       <span class="mut" id="tip-badge">TIP #${pmf.maxSlot.toLocaleString()}</span>
-      <span class="pill">15 RAILS · 14 CHAINS</span>
-      <span class="pill" id="fac-badge" title="${escHtml(facNames)} + Native">${liveFacs}/${stats.facilitators.length} FACS LIVE</span>
     </div>
     <div class="cta-group">
       <div class="lens-seg" id="lens-seg" role="tablist" aria-label="Audience Lens">
@@ -2367,10 +2377,8 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
         <button class="lens-btn" type="button" role="tab" aria-selected="false" data-lens="dev">DEV</button>
         <button class="lens-btn" type="button" role="tab" aria-selected="false" data-lens="agent">AGENT</button>
       </div>
-      <a class="d-link" href="/">Get a free key</a>
-      <a class="d-link" href="/pricing" id="nav-pricing-link">Prepaid keys</a>
+      <a class="btn-primary nav-cta" href="/pricing" id="nav-pricing-link">Get a key</a>
       <button id="copy-rpc-btn" class="btn-probe" type="button">Copy RPC URL</button>
-      <button id="fire-500-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
     </div>
   </header>
 
@@ -2378,9 +2386,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
     <div class="hero-metrics">
       <span class="hero-rps" id="hero-rps">${heroRpsVal.toFixed(1)} RPS</span>
       <span class="pill" id="hero-sov">${heroSovLabel}</span>
-      <span class="pill">11 sBPFv3 + 20 EVM LIVE</span>
       <button type="button" class="pill pill-btn" id="hero-arena-pill" data-lens-jump="arena">${ssrArenaLive} ARENA · ${ssrArenaGames} GAMES · ${ssrArenaPlayable} PLAYABLE</button>
-      <a class="pill pill-btn" id="hero-pulse-link" href="/pulse" style="text-decoration:none;">LIVE SSE PULSE</a>
     </div>
     <div class="hero-actions">
       <button type="button" class="pill pill-btn pill-cyan" id="hero-bridge-btn">BRIDGE QUOTE (SOL &lt;-&gt; BASE)</button>
@@ -2394,9 +2400,9 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       <span class="pill mut-p" id="sync-slot-pill">SLOT #${pmf.maxSlot.toLocaleString()}</span>
       <span class="pill mut-p" id="sync-toro-pill">toroSOL ${runtime.liveFeedback.toroSolNavSol ? `${runtime.liveFeedback.toroSolNavSol.toFixed(4)} SOL` : "LIVE"}</span>
       <span class="pill mut-p" id="sync-402-pill">${fmtCompactRate(pmf.external.challenges402PerHr)} 402/HR · $${p.effectiveCostPer1k.toFixed(2)}/1k</span>
+      <span class="pill">11 sBPFv3 + 20 EVM LIVE</span>
     </div>
     <div class="sync-r">
-      <a class="pill pill-btn pill-cyan" href="/api/x402/t22/${X402_GENESIS_MINT}" target="_blank" rel="noopener" style="text-decoration:none;">HX402 TERMS</a>
       <a class="pill pill-btn" href="/pulse" style="text-decoration:none;">PULSE LIVE -&gt;</a>
       <button type="button" class="pill pill-btn" id="share-flex-btn">SHARE FLEX</button>
     </div>
@@ -2424,17 +2430,17 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
         <span class="pill mut-p">14 chains · 1 URL</span>
       </div>
       <div class="chain-chips">
-        <span class="on">Solana</span><span>Base</span><span>Ethereum</span><span>Arbitrum</span><span>Optimism</span><span>Polygon</span><span>Avalanche</span><span>BNB</span><span>Monad</span><span>Sei</span><span>X Layer</span><span>HyperEVM</span><span>Elysium</span><span>Robinhood 4663</span>
+        <span class="on">Solana</span><span>Base</span><span>Ethereum</span><span>Arbitrum</span><span class="more">+10 more</span>
       </div>
       <div class="key-cta-row">
         <a class="btn-primary key-cta" href="/pricing">Get prepaid key</a>
         <a class="d-link" href="/">Run a free call</a>
       </div>
-      <div class="key-disc">Drop-in for unmodified <code>web3.js</code> / <code>viem</code> / <code>solana-cli</code>. No sign-up, no dashboard.</div>
+      <div class="key-disc">Drop-in for unmodified <code>web3.js</code> / <code>viem</code> / <code>solana-cli</code>.</div>
     </div>
     <div class="x402-card">
       <div class="score-head" style="margin-bottom:0;">
-        <span style="color:var(--cyan);">x402 PAY-PER-CALL (AUTONOMOUS AGENTS)</span>
+        <span style="color:var(--cyan);">x402 PAY-PER-CALL</span>
         <span class="pill pill-cyan">$${p.effectiveCostPer1k.toFixed(2)} / 1k LIVE</span>
       </div>
       <div class="key-price-row">
@@ -2442,16 +2448,13 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
         <span class="pill mut-p">$${p.liveUsdPerCredit.toFixed(5)} / cr</span>
         <span class="pill">5 READS / 10M · X-Holosol-Trial: 1</span>
       </div>
-      <div class="key-rails">HTTP 402 v2 on Solana + Base + X Layer USDt0 + 11 EVM chains. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + OpenRPC + MCP &amp; A2A.</div>
+      <div class="key-rails">HTTP 402 v2 on Solana + 13 EVM chains. 100x+ limits (<code>10k gMA</code>, <code>500k eth_getLogs</code>, <code>500 batch</code>) + MCP.</div>
       <div class="key-cta-row">
-        <button id="x402-probe-card-btn" class="btn-probe" type="button">Fire 500-Key 402</button>
-        <a class="d-link" href="${escHtml(ideLinks.cursorUrl)}">+ Cursor MCP</a>
-        <a class="d-link" href="${escHtml(ideLinks.vscodeUrl)}">+ VS Code MCP</a>
+        <button id="x402-probe-card-btn" class="btn-probe" type="button">Probe live 402</button>
         <a class="d-link" href="/.well-known/x402.json">x402.json</a>
-        <a class="d-link" href="/.well-known/ucp">ucp</a>
         <a class="d-link" href="/mcp">/mcp</a>
       </div>
-      <div class="key-disc">Unpaid POST <code>/rpc</code> or <code>/evm/{chain}</code> returns HTTP 402 + <code>PAYMENT-REQUIRED</code>. MPP prepaid packs ($0.01 to $99, Base &amp; Tempo first): POST <code>/api/mpp/pack</code>.</div>
+      <div class="key-disc">Unpaid POST <code>/rpc</code> or <code>/evm/{chain}</code> returns HTTP 402 + <code>PAYMENT-REQUIRED</code>. MPP packs: POST <code>/api/mpp/pack</code>.</div>
     </div>
   </section>
 
@@ -2461,11 +2464,12 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
         <span class="hi">TRUE EXTERNAL PMF (NON-STACC · /HR)</span>
         <span class="pill" id="ext-cov-pill">${pmf.external.coveragePct.toFixed(1)}% OF $${pmf.liveBurnUsdPerHr.toFixed(2)}/HR BURN</span>
       </div>
-      <div class="mini-kpis">
-        <div class="mk"><div class="l">Ext Rev / hr</div><div class="v hi" id="ext-rev">$${pmf.external.revUsdPerHr.toFixed(4)}</div><div class="s" id="ext-settled">Proj $${pmf.external.projected24hUsd.toFixed(2)}/24h · ${pmf.external.coveragePct.toFixed(1)}%</div></div>
+      <div class="mini-kpis five">
+        <div class="mk" title="x402 pay-per-call settlements only"><div class="l">Ext Rev / hr</div><div class="v hi" id="ext-rev">$${pmf.external.revUsdPerHr.toFixed(4)}</div><div class="s" id="ext-settled">Proj $${pmf.external.projected24hUsd.toFixed(2)}/24h · ${pmf.external.coveragePct.toFixed(1)}%</div></div>
         <div class="mk"><div class="l">Ext 402s / hr</div><div class="v warn-t" id="ext-402">${fmtCompactRate(pmf.external.challenges402PerHr)}/hr</div><div class="s" id="ext-reqs">${pmf.external.challenges402Rps.toFixed(2)} RPS · ${fnR.windowMinutes}m</div></div>
         <div class="mk"><div class="l">Ext Paid / hr</div><div class="v hi" id="ext-paid">${fmtCompactRate(pmf.external.paidCallsPerHr)}/hr</div><div class="s" id="ext-conv">${pmf.external.convPct.toFixed(1)}% conv · $${p.effectiveCostPer1k.toFixed(2)}/1k</div></div>
         <div class="mk"><div class="l">Active Callers / hr</div><div class="v" id="ext-uniq">${pmf.external.activeCallersPerHr.toLocaleString()}</div><div class="s" id="k-1k">60m distinct · salted</div></div>
+        <div class="mk" title="Stripe prepaid card sales, all-time"><div class="l">Card Sold</div><div class="v hi" id="card-sold">$${(stats.stripeCheckout?.usdSettled ?? 0).toFixed(2)}</div><div class="s" id="card-sub">${stats.stripeCheckout?.sessionsClaimed ?? 0} keys · ${fmtCompactRate(stats.stripeCheckout?.creditsMinted ?? 0)} cr</div></div>
       </div>
     </div>
 
@@ -2500,7 +2504,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
 
   <section class="pmf-bar-card sec-cov">
     <div class="pmf-head">
-      <span><b>EXTERNAL PMF COVERAGE</b> (lt-1 + chi-1 €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Edge Upstream · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
+      <span><b>EXTERNAL PMF COVERAGE</b> · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b></span>
       <span id="pmf-detail" class="hi">$${pmf.external.revUsdPerHr.toFixed(4)} / $${pmf.liveBurnUsdPerHr.toFixed(3)} per hr (${pmf.external.coveragePct.toFixed(1)}%)</span>
     </div>
     <div class="cov-kpis">
@@ -2579,8 +2583,6 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       <div class="arena-spot-r">
         <button id="arena-alloc-btn" class="btn-primary" type="button">RUN KELLY ($1k)</button>
         <button id="arena-copy-play" class="copy-mini" type="button" data-copy="${escHtml(ssrTopGameCurl)}">COPY 1-LINE PLAY</button>
-        <a class="d-link" href="/api/x402/arena">arena</a>
-        <a class="d-link" href="/api/x402/wares.json">wares.json</a>
       </div>
       <div class="arena-disc">Half-Kelly default · 0 custody · unsigned tx/calldata only · 5 free allocs/10m then x402 v2</div>
     </div>
@@ -2685,6 +2687,9 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       <a class="d-link" href="/.well-known/agent-card.json">agent-card.json</a>
       <a class="d-link" href="/openapi.json">openapi.json</a>
       <a class="d-link" href="/x402/claim">Zero-SDK: /x402/claim &rarr; /s/&lt;tok&gt;</a>
+      <a class="d-link" href="${escHtml(ideLinks.cursorUrl)}">+ Cursor MCP</a>
+      <a class="d-link" href="${escHtml(ideLinks.vscodeUrl)}">+ VS Code MCP</a>
+      <a class="d-link" href="/.well-known/ucp">ucp</a>
       <a class="d-link" href="/proxy.mjs">proxy.mjs</a>
       <a class="d-link" href="/fetch.mjs">fetch.mjs</a>
       <a class="d-link" href="/llms.txt">llms.txt</a>
@@ -3080,7 +3085,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     var sp = document.getElementById("social-plays");
     if (!sp) return;
     var chips = ['<a class="play-chip hot" href="https://starswar.holosol.xyz" target="_blank" rel="noopener">OUTSIDE #1 SLOT OPEN -&gt; CLAIM</a>'];
-    livePlayChips.slice(0, 5).forEach(function(ev, idx){
+    livePlayChips.slice(0, 3).forEach(function(ev, idx){
       var who = esc(ev.player || ev.origin || "FLEET");
       var act = esc([ev.game, ev.action || ev.kind, ev.amount].filter(Boolean).join(" · "));
       var href = ev.txSig ? ("https://solscan.io/tx/" + encodeURIComponent(ev.txSig)) : (ev.origin && String(ev.origin).indexOf("https://") === 0 ? ev.origin : "/pulse");
@@ -3151,7 +3156,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           d = {
             slot: oc.slot || (s.holosol && s.holosol.slot) || 0,
             toroSolNavSol: oc.toroSol ? oc.toroSol.navSol : null,
-            recentPlays: pl.slice(0, 5).map(function(p){
+            recentPlays: pl.slice(0, 3).map(function(p){
               return { player: p.id || "P1", badge: "HOUSE", game: "toroSOL", action: Number(p.sol || 0).toFixed(3) + " SOL", origin: "https://holosol.xyz/pulse" };
             })
           };
@@ -3300,13 +3305,9 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     probeInFlight = false;
   }
 
-  var fireBtn = document.getElementById("fire-500-btn");
-  if (fireBtn) {
-    fireBtn.addEventListener("click", function(){ runLiveProbe("gma", fireBtn, "Fire 500-Key 402"); });
-  }
   var x402CardProbeBtn = document.getElementById("x402-probe-card-btn");
   if (x402CardProbeBtn) {
-    x402CardProbeBtn.addEventListener("click", function(){ runLiveProbe("gma", x402CardProbeBtn, "Fire 500-Key 402"); });
+    x402CardProbeBtn.addEventListener("click", function(){ runLiveProbe("gma", x402CardProbeBtn, "Probe live 402"); });
   }
   document.addEventListener("click", function(ev){
     var chip = ev.target && ev.target.closest ? ev.target.closest(".u-chip[data-probe]") : null;
@@ -3378,6 +3379,10 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       rollMetric("extUniq", "ext-uniq", Number(ext.activeCallersPerHr || ext.uniqueCallers || 0), function(v){ return Math.round(v).toLocaleString(); }, 260);
       if (!(Number(ext.activeCallersPerHr || ext.uniqueCallers || 0) > 0)) setTxt("ext-uniq", "0");
       setTxt("k-1k", "60m distinct · salted");
+      var cardSold = d.stripeCheckout || {};
+      rollMetric("cardSold", "card-sold", Number(cardSold.usdSettled || 0), function(v){ return "$" + v.toFixed(2); }, 260);
+      if (!(Number(cardSold.usdSettled || 0) > 0)) setTxt("card-sold", "$0.00");
+      setTxt("card-sub", Number(cardSold.sessionsClaimed || 0) + " keys · " + fmtRate(Number(cardSold.creditsMinted || 0)) + " cr");
 
       rollMetric("stReqs", "st-reqs", Number(st.reqsPerHr || 0), function(v){ return fmtRate(v) + "/hr"; }, 260);
       if (!(Number(st.reqsPerHr || 0) > 0)) setTxt("st-reqs", "0/hr");
@@ -4932,7 +4937,11 @@ async function routeRequest(
 
   if (url.pathname === "/api/fleet-stats") {
     const isFresh = url.searchParams.get("fresh") === "1";
-    const stats = await computeFleetStats(env, !isFresh);
+    const [stats, cumulative] = await Promise.all([
+      computeFleetStats(env, !isFresh),
+      readCumulativeRailFunnel(env, runtime),
+    ]);
+    stats.stripeCheckout = { ...cumulative.stripeCheckout };
     schedulePersist(isFresh);
     return new Response(JSON.stringify(stats, null, 2), {
       headers: {
@@ -5179,7 +5188,11 @@ async function routeRequest(
     if (!["live", "arena", "dev", "agent"].includes(url.searchParams.get("lens") ?? "")) {
       return renderStart(env, getCurrentPricingSnapshot(runtime, activeBurn), false, request);
     }
-    const stats = await computeFleetStats(env);
+    const [stats, cumulative] = await Promise.all([
+      computeFleetStats(env),
+      readCumulativeRailFunnel(env, runtime),
+    ]);
+    stats.stripeCheckout = { ...cumulative.stripeCheckout };
     return new Response(renderDashboard(env, stats), {
       headers: {
         "content-type": "text/html; charset=utf-8",
@@ -5206,6 +5219,47 @@ export default {
     env: Env,
     ctx?: { waitUntil?: (p: Promise<unknown>) => void }
   ): Promise<Response> {
+    // Internal range-capable mirror for Old Faithful CAR/index files. Our
+    // archive nodes hit the public CDN's per-IP 429; this proxies from the
+    // Worker edge with retries. New endpoint, no change to JSON-RPC routes.
+    try {
+      const mirrorUrl = new URL(request.url);
+      if (mirrorUrl.pathname.startsWith("/ofm/")) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return new Response("Method Not Allowed", { status: 405 });
+        }
+        const target = `https://files.old-faithful.net${mirrorUrl.pathname.slice(4)}${mirrorUrl.search}`;
+        const headers: Record<string, string> = {
+          "user-agent": "Mozilla/5.0 (compatible; HolosolOldFaithfulMirror/1.0)",
+          "accept": "*/*",
+        };
+        const range = request.headers.get("range");
+        if (range) headers.range = range;
+        let last: Response | null = null;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          try {
+            const up = await fetch(target, { method: request.method, headers, redirect: "follow" });
+            last = up;
+            if (up.status !== 429 && up.status !== 503) {
+              const out = new Headers();
+              for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+                const v = up.headers.get(h);
+                if (v) out.set(h, v);
+              }
+              out.set("access-control-allow-origin", "*");
+              out.set("cache-control", "public, max-age=60");
+              return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: out });
+            }
+          } catch {
+            // retry
+          }
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        }
+        return last ?? new Response("old-faithful mirror unavailable", { status: 502 });
+      }
+    } catch {
+      // fall through to normal routing
+    }
     if (ownedOnly(env, "solana")) env = { ...env, HELIUS_RPC_URL: undefined };
     try {
       const resp = await routeRequest(request, env, ctx);
