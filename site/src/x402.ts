@@ -8,7 +8,7 @@ import {
   refreshFacilitatorSupported,
   verifyWithFacilitatorPool,
 } from "./facilitators";
-import { ledgerCreate, ledgerDebit, ledgerPay, ledgerRead, ledgerRefund, ledgerVoid, SessionStoreUnavailable, usesLedger } from "./session-ledger";
+import { ledgerCreate, ledgerDebit, ledgerDebitRegion, ledgerPay, ledgerRead, ledgerReadFast, ledgerRefund, ledgerRefundRegion, ledgerReadRegion, ledgerVoid, SessionStoreUnavailable, usesLedger, type LedgerRegion } from "./session-ledger";
 import { sha256HexSync } from "./stripe-commerce";
 import { buildOpenRpcDocument } from "./protocols-2026";
 import {
@@ -24,6 +24,7 @@ import {
   recordRailFunnelDelta,
   type CumulativeRailFunnelCounters,
   type DurableObjectNamespaceLike,
+  type DurableObjectStubLike,
 } from "./funnel-do";
 import {
   CallFeeQuote,
@@ -2247,11 +2248,77 @@ export function parseSessionEntry(raw: string | null): SessionLedgerEntry | null
 export async function loadSessionByToken(
   env: GatewayEnv,
   runtime: EdgeRuntime,
-  token: string
+  token: string,
+  waitUntil?: (p: Promise<unknown>) => void,
+  fastLedgerRead = false,
+  ledgerRegion?: LedgerRegion
 ): Promise<SessionLedgerEntry | null> {
   const clean = token.trim();
   if (!clean) return null;
-  if (usesLedger(env, clean)) return rememberSession(runtime, clean, await ledgerRead(env, runtime, clean));
+  if (usesLedger(env, clean)) {
+    const nowMs = Date.now();
+    // The ledger DO is authoritative for balance/debit. For paid keys we can
+    // still skip the read round trip by using the isolate/colo snapshot; the
+    // debit below is always authoritative, so a stale snapshot can never
+    // overdraw or grant credits. Trial keys always go to the DO because they
+    // can be upgraded to paid keys at any time.
+    const cachedMem = runtime.sessions.get(clean);
+    if (
+      cachedMem &&
+      !isFreeTrialSession(cachedMem) &&
+      !(typeof cachedMem.expiresAtMs === "number" && cachedMem.expiresAtMs <= nowMs)
+    ) {
+      return cachedMem;
+    }
+    const edgeCache = clean.startsWith("hs_") ? getColoEdgeCache() : null;
+    if (edgeCache) {
+      try {
+        const hit = await edgeCache.match(
+          new Request(`https://holosol.xyz/__edge_sess/${encodeURIComponent(clean)}`)
+        );
+        if (hit) {
+          const parsed = parseSessionEntry(await hit.text());
+          if (
+            parsed &&
+            !isFreeTrialSession(parsed) &&
+            !(typeof parsed.expiresAtMs === "number" && parsed.expiresAtMs <= nowMs)
+          ) {
+            return rememberSession(runtime, clean, parsed);
+          }
+        }
+      } catch {
+        // ignore edge cache read error
+      }
+    }
+    const fresh = ledgerRegion && !clean.startsWith("hs_trial_")
+      ? await ledgerReadRegion(env, runtime, clean, ledgerRegion)
+      : fastLedgerRead
+        ? await ledgerReadFast(env, runtime, clean)
+        : await ledgerRead(env, runtime, clean);
+    if (fresh && !isFreeTrialSession(fresh) && edgeCache) {
+      const maxAge = Math.max(
+        1,
+        Math.min(
+          3600,
+          Math.floor(((fresh.expiresAtMs ?? nowMs + 3600_000) - nowMs) / 1000) || 3600
+        )
+      );
+      const putP = edgeCache
+        .put(
+          new Request(`https://holosol.xyz/__edge_sess/${encodeURIComponent(clean)}`),
+          new Response(JSON.stringify(fresh), {
+            headers: {
+              "content-type": "application/json",
+              "cache-control": `public, max-age=${maxAge}`,
+            },
+          })
+        )
+        .catch(() => {});
+      if (waitUntil) waitUntil(putP);
+      else await putP;
+    }
+    return rememberSession(runtime, clean, fresh);
+  }
   const candidates: SessionLedgerEntry[] = [];
   const mem = runtime.sessions.get(clean);
   if (mem) candidates.push(mem);
@@ -2313,9 +2380,19 @@ function rememberSession(runtime: EdgeRuntime, token: string, session: SessionLe
 
 /** Takes credits, or returns false and leaves the real balance in `session`. */
 export async function debitSession(
-  env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number, clamp = false
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  session: SessionLedgerEntry,
+  credits: number,
+  clamp = false,
+  ledgerRegion?: LedgerRegion
 ): Promise<boolean> {
-  if (usesLedger(env, session.token)) return ledgerDebit(env, runtime, session, credits, clamp);
+  if (usesLedger(env, session.token)) {
+    if (ledgerRegion && !isFreeTrialSession(session)) {
+      return ledgerDebitRegion(env, runtime, session, credits, clamp, ledgerRegion);
+    }
+    return ledgerDebit(env, runtime, session, credits, clamp);
+  }
   if (!clamp && session.credits < credits) return false;
   session.credits = Math.max(0, session.credits - credits);
   await saveSessionToKv(env, session);
@@ -2323,9 +2400,18 @@ export async function debitSession(
 }
 
 export async function refundSession(
-  env: GatewayEnv, runtime: EdgeRuntime, session: SessionLedgerEntry, credits: number
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  session: SessionLedgerEntry,
+  credits: number,
+  ledgerRegion?: LedgerRegion
 ): Promise<void> {
-  if (usesLedger(env, session.token)) return ledgerRefund(env, runtime, session, credits);
+  if (usesLedger(env, session.token)) {
+    if (ledgerRegion && !isFreeTrialSession(session)) {
+      return ledgerRefundRegion(env, runtime, session, credits, ledgerRegion);
+    }
+    return ledgerRefund(env, runtime, session, credits);
+  }
   session.credits += credits;
   await saveSessionToKv(env, session);
 }
@@ -5621,7 +5707,9 @@ async function runWithConcurrency<T, R>(
 export async function executeAutoChunkedGetMultipleAccounts(
   req: JsonRpcRequest,
   upstreamUrl: string,
-  upstreamHeaders: Record<string, string> = { "content-type": "application/json" }
+  upstreamHeaders: Record<string, string> = { "content-type": "application/json" },
+  proxy?: DurableObjectStubLike,
+  region?: LedgerRegion
 ): Promise<{
   ok: true;
   responseObj: Record<string, unknown>;
@@ -5641,7 +5729,7 @@ export async function executeAutoChunkedGetMultipleAccounts(
   let saw429 = false;
   const chunkResults = await runWithConcurrency(chunks, MAX_CHUNK_CONCURRENCY, async (chunkKeys, idx) => {
     const chunkParams = configParam !== undefined ? [chunkKeys, configParam] : [chunkKeys];
-    const resp = await fetch(upstreamUrl, {
+    const resp = await candidateFetch(proxy, upstreamUrl, {
       method: "POST",
       headers: upstreamHeaders,
       body: JSON.stringify({
@@ -5650,7 +5738,7 @@ export async function executeAutoChunkedGetMultipleAccounts(
         method: "getMultipleAccounts",
         params: chunkParams,
       }),
-    });
+    }, region);
     if (resp.status === 429) saw429 = true;
     const text = await resp.text();
     if (!resp.ok) {
@@ -5713,7 +5801,9 @@ export async function executeAutoChunkedGetMultipleAccounts(
 export async function executeAutoChunkedGetSignatureStatuses(
   req: JsonRpcRequest,
   upstreamUrl: string,
-  upstreamHeaders: Record<string, string> = { "content-type": "application/json" }
+  upstreamHeaders: Record<string, string> = { "content-type": "application/json" },
+  proxy?: DurableObjectStubLike,
+  region?: LedgerRegion
 ): Promise<{
   ok: true;
   responseObj: Record<string, unknown>;
@@ -5733,7 +5823,7 @@ export async function executeAutoChunkedGetSignatureStatuses(
   let saw429 = false;
   const chunkResults = await runWithConcurrency(chunks, MAX_CHUNK_CONCURRENCY, async (chunkSigs, idx) => {
     const chunkParams = configParam !== undefined ? [chunkSigs, configParam] : [chunkSigs];
-    const resp = await fetch(upstreamUrl, {
+    const resp = await candidateFetch(proxy, upstreamUrl, {
       method: "POST",
       headers: upstreamHeaders,
       body: JSON.stringify({
@@ -5742,7 +5832,7 @@ export async function executeAutoChunkedGetSignatureStatuses(
         method: "getSignatureStatuses",
         params: chunkParams,
       }),
-    });
+    }, region);
     if (resp.status === 429) saw429 = true;
     const text = await resp.text();
     if (!resp.ok) {
@@ -5795,7 +5885,9 @@ export async function executeAutoChunkedGetSignatureStatuses(
 export async function executeAutoPaginatedGetSignaturesForAddress(
   req: JsonRpcRequest,
   upstreamUrl: string,
-  upstreamHeaders: Record<string, string> = { "content-type": "application/json" }
+  upstreamHeaders: Record<string, string> = { "content-type": "application/json" },
+  proxy?: DurableObjectStubLike,
+  region?: LedgerRegion
 ): Promise<{
   ok: true;
   responseObj: Record<string, unknown>;
@@ -5827,7 +5919,7 @@ export async function executeAutoPaginatedGetSignaturesForAddress(
     if (cursorBefore) pageCfg.before = cursorBefore;
 
     pages += 1;
-    const resp = await fetch(upstreamUrl, {
+    const resp = await candidateFetch(proxy, upstreamUrl, {
       method: "POST",
       headers: upstreamHeaders,
       body: JSON.stringify({
@@ -5836,7 +5928,7 @@ export async function executeAutoPaginatedGetSignaturesForAddress(
         method: "getSignaturesForAddress",
         params: [address, pageCfg],
       }),
-    });
+    }, region);
     if (resp.status === 429) saw429 = true;
     const text = await resp.text();
     if (!resp.ok) {
@@ -5874,7 +5966,9 @@ export async function executeAutoPaginatedGetSignaturesForAddress(
 export async function executeAutoSplitGetBlocks(
   req: JsonRpcRequest,
   upstreamUrl: string,
-  upstreamHeaders: Record<string, string> = { "content-type": "application/json" }
+  upstreamHeaders: Record<string, string> = { "content-type": "application/json" },
+  proxy?: DurableObjectStubLike,
+  region?: LedgerRegion
 ): Promise<{
   ok: true;
   responseObj: Record<string, unknown>;
@@ -5894,7 +5988,7 @@ export async function executeAutoSplitGetBlocks(
   let saw429 = false;
   const winResults = await runWithConcurrency(windows, MAX_CHUNK_CONCURRENCY, async ([s, e], idx) => {
     const winParams = configParam !== undefined ? [s, e, configParam] : [s, e];
-    const resp = await fetch(upstreamUrl, {
+    const resp = await candidateFetch(proxy, upstreamUrl, {
       method: "POST",
       headers: upstreamHeaders,
       body: JSON.stringify({
@@ -5903,7 +5997,7 @@ export async function executeAutoSplitGetBlocks(
         method: "getBlocks",
         params: winParams,
       }),
-    });
+    }, region);
     if (resp.status === 429) saw429 = true;
     const text = await resp.text();
     if (!resp.ok) {
@@ -5942,7 +6036,9 @@ export async function executeAutoSplitGetBlocks(
 export async function executeAutoSplitEthGetLogs(
   req: JsonRpcRequest,
   upstreamUrl: string,
-  upstreamHeaders: Record<string, string> = { "content-type": "application/json" }
+  upstreamHeaders: Record<string, string> = { "content-type": "application/json" },
+  proxy?: DurableObjectStubLike,
+  region?: LedgerRegion
 ): Promise<{
   ok: true;
   responseObj: Record<string, unknown>;
@@ -5970,7 +6066,7 @@ export async function executeAutoSplitEthGetLogs(
       fromBlock: `0x${s.toString(16)}`,
       toBlock: `0x${e.toString(16)}`,
     };
-    const resp = await fetch(upstreamUrl, {
+    const resp = await candidateFetch(proxy, upstreamUrl, {
       method: "POST",
       headers: upstreamHeaders,
       body: JSON.stringify({
@@ -5979,7 +6075,7 @@ export async function executeAutoSplitEthGetLogs(
         method: "eth_getLogs",
         params: [chunkFilter],
       }),
-    });
+    }, region);
     if (resp.status === 429) saw429 = true;
     const text = await resp.text();
     if (!resp.ok) {
@@ -6017,7 +6113,9 @@ export async function executeAutoSplitEthGetLogs(
 export async function executeUncappedItem(
   req: JsonRpcRequest,
   upstreamUrl: string,
-  upstreamHeaders: Record<string, string> = { "content-type": "application/json" }
+  upstreamHeaders: Record<string, string> = { "content-type": "application/json" },
+  proxy?: DurableObjectStubLike,
+  region?: LedgerRegion
 ): Promise<{
   ok: true;
   responseObj: Record<string, unknown>;
@@ -6026,15 +6124,15 @@ export async function executeUncappedItem(
 } | { ok: false; status: number; message: string; upstream429: boolean }> {
   switch (req.method) {
     case "getMultipleAccounts":
-      return executeAutoChunkedGetMultipleAccounts(req, upstreamUrl, upstreamHeaders);
+      return executeAutoChunkedGetMultipleAccounts(req, upstreamUrl, upstreamHeaders, proxy, region);
     case "getSignatureStatuses":
-      return executeAutoChunkedGetSignatureStatuses(req, upstreamUrl, upstreamHeaders);
+      return executeAutoChunkedGetSignatureStatuses(req, upstreamUrl, upstreamHeaders, proxy, region);
     case "getSignaturesForAddress":
-      return executeAutoPaginatedGetSignaturesForAddress(req, upstreamUrl, upstreamHeaders);
+      return executeAutoPaginatedGetSignaturesForAddress(req, upstreamUrl, upstreamHeaders, proxy, region);
     case "getBlocks":
-      return executeAutoSplitGetBlocks(req, upstreamUrl, upstreamHeaders);
+      return executeAutoSplitGetBlocks(req, upstreamUrl, upstreamHeaders, proxy, region);
     case "eth_getLogs":
-      return executeAutoSplitEthGetLogs(req, upstreamUrl, upstreamHeaders);
+      return executeAutoSplitEthGetLogs(req, upstreamUrl, upstreamHeaders, proxy, region);
     default:
       return { ok: false, status: 400, message: `method ${req.method} is not auto-chunked`, upstream429: false };
   }
@@ -6058,7 +6156,7 @@ async function executeUncappedWithCandidates(
   let lastFail: { status: number; message: string } = { status: 502, message: "Upstream RPC unavailable" };
   for (const cand of candidates) {
     try {
-      const res = await executeUncappedItem(req, cand.url, cand.headers);
+      const res = await executeUncappedItem(req, cand.url, cand.headers, cand.proxyStub, cand.region);
       if (res.upstream429) saw429 = true;
       if (res.ok) {
         return {
@@ -6086,13 +6184,112 @@ export interface SolanaReadUpstreamCandidate {
   headers: Record<string, string>;
   bareMetalNode?: BareMetalReadNodeState;
   evmShardKey?: string;
+  proxyStub?: DurableObjectStubLike;
+  region?: LedgerRegion;
+}
+
+export interface RequestGeo {
+  continent?: string;
+  country?: string;
+  latitude?: number | string;
+  longitude?: number | string;
+  colo?: string;
+}
+
+function readRequestGeo(request: Request): RequestGeo | undefined {
+  const cf = (request as Request & { cf?: Record<string, unknown> }).cf;
+  if (!cf || typeof cf !== "object") return undefined;
+  const continent = typeof cf.continent === "string" ? cf.continent : undefined;
+  const country = typeof cf.country === "string" ? cf.country : undefined;
+  const latitude =
+    typeof cf.latitude === "string" || typeof cf.latitude === "number" ? cf.latitude : undefined;
+  const longitude =
+    typeof cf.longitude === "string" || typeof cf.longitude === "number" ? cf.longitude : undefined;
+  const colo = typeof cf.colo === "string" ? cf.colo : undefined;
+  if (!continent && !country && latitude === undefined && longitude === undefined && !colo) {
+    return undefined;
+  }
+  return { continent, country, latitude, longitude, colo };
+}
+
+function isAmericasGeo(geo: RequestGeo): boolean {
+  const continent = (geo.continent ?? "").toUpperCase();
+  if (continent === "NA" || continent === "SA") return true;
+  if (continent) return false;
+  const lon = Number(geo.longitude);
+  return Number.isFinite(lon) && lon < -30;
+}
+
+function regionForGeo(geo?: RequestGeo): LedgerRegion | undefined {
+  if (!geo) return undefined;
+  const continent = (geo.continent ?? "").toUpperCase();
+  if (continent === "NA" || continent === "SA") return "enam";
+  if (continent === "EU" || continent === "AF") return "weur";
+  if (continent === "AS" || continent === "OC") return "apac";
+  const lon = Number(geo.longitude);
+  if (Number.isFinite(lon)) {
+    if (lon < -30) return "enam";
+    if (lon < 60) return "weur";
+    return "apac";
+  }
+  return "enam";
+}
+
+function edgeProxyStub(env: GatewayEnv, region: LedgerRegion): DurableObjectStubLike | undefined {
+  if (!env.FUNNEL_DO) return undefined;
+  try {
+    return env.FUNNEL_DO.get(
+      env.FUNNEL_DO.idFromName(`edge-proxy:${region}`),
+      { locationHint: region }
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+export async function candidateFetch(
+  proxy: DurableObjectStubLike | undefined,
+  url: string,
+  init?: RequestInit,
+  region?: LedgerRegion
+): Promise<Response> {
+  if (!proxy) return fetch(url, init);
+  try {
+    const hdrs: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => { hdrs[k] = v; });
+    const body =
+      typeof init?.body === "string"
+        ? init.body
+        : init?.body == null
+          ? undefined
+          : String(init.body);
+    const resp = await proxy.fetch("https://funnel-do/edge-proxy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        url,
+        method: init?.method ?? "POST",
+        headers: hdrs,
+        body,
+        region,
+      }),
+      signal: init?.signal,
+    });
+    if (resp.headers.get("x-holo-proxy-error") === "1") {
+      return fetch(url, init);
+    }
+    return resp;
+  } catch {
+    return fetch(url, init);
+  }
 }
 
 export function selectSolanaReadCandidates(
   env: GatewayEnv,
   runtime: EdgeRuntime,
   reqs: JsonRpcRequest[],
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  geo?: RequestGeo
 ): SolanaReadUpstreamCandidate[] {
   const candidates: SolanaReadUpstreamCandidate[] = [];
   const fleetToken = env.HOLOSOL_FLEET_TOKEN?.trim() || "";
@@ -6100,22 +6297,14 @@ export function selectSolanaReadCandidates(
     reqs.length > 0 && reqs.every((r) => BARE_METAL_SOLANA_READ_METHODS.has(r.method));
 
   if (fleetToken && (allStandardReads || ownedOnly(env, "solana")) && runtime.bareMetalReadPool.length > 0) {
-    // Weighted schedule: chi-1 (weight 2) alongside lt-1 (weight 1) before falling back to Helius edge
-    const weightedOrder: BareMetalReadNodeState[] = [];
-    for (const node of runtime.bareMetalReadPool) {
-      if (node.cooldownUntilMs <= nowMs) {
-        const w = Math.max(1, Math.min(4, Math.round(node.weight)));
-        for (let i = 0; i < w; i++) weightedOrder.push(node);
-      }
-    }
-    if (weightedOrder.length > 0) {
-      const idx = runtime.bareMetalReadCursor % weightedOrder.length;
-      runtime.bareMetalReadCursor = (runtime.bareMetalReadCursor + 1) % 1_000_000;
-      const primary = weightedOrder[idx];
+    if (geo) {
+      // lt-1 currently relays Solana reads to chi-1, so chi-1 is the fastest
+      // real leaf from every region (even Europe/Asia). Keep others as failover.
+      const chi = runtime.bareMetalReadPool.find((n) => n.name === "holosol-chi-1");
       const orderedUnique = [
-        primary,
-        ...runtime.bareMetalReadPool.filter((n) => n !== primary && n.cooldownUntilMs <= nowMs),
-      ];
+        ...(chi ? [chi] : []),
+        ...runtime.bareMetalReadPool.filter((n) => n !== chi),
+      ].filter((n) => n.cooldownUntilMs <= nowMs);
       for (const n of orderedUnique) {
         candidates.push({
           url: n.url,
@@ -6127,6 +6316,37 @@ export function selectSolanaReadCandidates(
           },
           bareMetalNode: n,
         });
+      }
+    } else {
+      // Preserve deterministic weighted schedule for callers without cf geo
+      // (tests / local dev): chi-1 (weight 2) alongside lt-1 (weight 1).
+      const weightedOrder: BareMetalReadNodeState[] = [];
+      for (const node of runtime.bareMetalReadPool) {
+        if (node.cooldownUntilMs <= nowMs) {
+          const w = Math.max(1, Math.min(4, Math.round(node.weight)));
+          for (let i = 0; i < w; i++) weightedOrder.push(node);
+        }
+      }
+      if (weightedOrder.length > 0) {
+        const idx = runtime.bareMetalReadCursor % weightedOrder.length;
+        runtime.bareMetalReadCursor = (runtime.bareMetalReadCursor + 1) % 1_000_000;
+        const primary = weightedOrder[idx];
+        const orderedUnique = [
+          primary,
+          ...runtime.bareMetalReadPool.filter((n) => n !== primary && n.cooldownUntilMs <= nowMs),
+        ];
+        for (const n of orderedUnique) {
+          candidates.push({
+            url: n.url,
+            planeLabel: n.planeLabel,
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${fleetToken}`,
+              "x-holosol-app": "holosol-edge",
+            },
+            bareMetalNode: n,
+          });
+        }
       }
     }
   }
@@ -6155,7 +6375,8 @@ export function selectEvmReadCandidates(
   chainSlug: string | undefined,
   primaryUrl: string | undefined,
   planeLabel: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  geo?: RequestGeo
 ): SolanaReadUpstreamCandidate[] {
   const candidates: SolanaReadUpstreamCandidate[] = [];
   const key = chainSlug === "4663" ? "robinhood" : (chainSlug ?? "").toLowerCase();
@@ -6165,20 +6386,55 @@ export function selectEvmReadCandidates(
     : undefined;
 
   if (fleetToken && shard) {
-    const shardKey = `${shard.shardId}:${key}`;
-    const cooldownUntil = runtime.evmShardCooldownUntilMs.get(shardKey) ?? 0;
-    if (cooldownUntil <= nowMs) {
-      candidates.push({
-        url: shard.url,
-        planeLabel: shard.planeLabel,
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${fleetToken}`,
-          "x-holosol-fleet-token": fleetToken,
-          "x-holosol-app": "holosol-edge",
-        },
-        evmShardKey: shardKey,
-      });
+    if (geo) {
+      // Both nodes can serve every chain (local E8 archive + public upstream
+      // fallback), so send each request to the closest live node first and
+      // keep the other node as the first failover before public providers.
+      const chiShard: EvmShardTarget = {
+        shardId: "shard-a",
+        nodeName: "holosol-chi-1",
+        planeLabel: "cherry-chi1-evm",
+        url: `https://chi1.holosol.xyz/evm/${key}`,
+      };
+      const ltShard: EvmShardTarget = {
+        shardId: "shard-b",
+        nodeName: "holosol-lt-1",
+        planeLabel: "cherry-lt1-evm",
+        url: `https://lt1.holosol.xyz/evm/${key}`,
+      };
+      const orderedShards = isAmericasGeo(geo) ? [chiShard, ltShard] : [ltShard, chiShard];
+      for (const target of orderedShards) {
+        const shardKey = `${target.shardId}:${key}`;
+        const cooldownUntil = runtime.evmShardCooldownUntilMs.get(shardKey) ?? 0;
+        if (cooldownUntil > nowMs) continue;
+        candidates.push({
+          url: target.url,
+          planeLabel: target.planeLabel,
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${fleetToken}`,
+            "x-holosol-fleet-token": fleetToken,
+            "x-holosol-app": "holosol-edge",
+          },
+          evmShardKey: shardKey,
+        });
+      }
+    } else {
+      const shardKey = `${shard.shardId}:${key}`;
+      const cooldownUntil = runtime.evmShardCooldownUntilMs.get(shardKey) ?? 0;
+      if (cooldownUntil <= nowMs) {
+        candidates.push({
+          url: shard.url,
+          planeLabel: shard.planeLabel,
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${fleetToken}`,
+            "x-holosol-fleet-token": fleetToken,
+            "x-holosol-app": "holosol-edge",
+          },
+          evmShardKey: shardKey,
+        });
+      }
     }
   }
 
@@ -6306,6 +6562,7 @@ async function serveRpcPost(
 ): Promise<Response> {
   runtime.metrics.httpRequests += 1;
   const url = new URL(request.url);
+  const geo = readRequestGeo(request);
   const isEvmRoute = Boolean(upstreamOverride?.planeLabel?.startsWith("evm-"));
   const evmSlug = isEvmRoute ? upstreamOverride?.planeLabel?.slice(4) : undefined;
   const safePath = redactSecrets(url.pathname);
@@ -6538,6 +6795,8 @@ async function serveRpcPost(
   let callerId: string | null = null;
   const plainUrlToken = upstreamOverride?.sessionTokenOverride?.trim() || "";
   const sessionHeaderToken = request.headers.get("x-holosol-session")?.trim() || "";
+  const ledgerRegion =
+    plainUrlToken && !plainUrlToken.startsWith("hs_trial_") ? regionForGeo(geo) : undefined;
 
   const apiKey = extractApiKey(request, url);
   if (
@@ -6550,7 +6809,7 @@ async function serveRpcPost(
     callerId = "internal";
   } else if (plainUrlToken) {
     if (/^hs_[A-Za-z0-9_-]{8,80}$/.test(plainUrlToken)) {
-      const sess = await loadSessionByToken(env, runtime, plainUrlToken);
+      const sess = await loadSessionByToken(env, runtime, plainUrlToken, upstreamOverride?.waitUntil, true, ledgerRegion);
       if (sess) {
         activeSession = sess;
         callerId = sess.payer;
@@ -6559,7 +6818,7 @@ async function serveRpcPost(
   } else {
     const candidateTok = sessionHeaderToken || apiKey || "";
     if (candidateTok) {
-      const sess = await loadSessionByToken(env, runtime, candidateTok);
+      const sess = await loadSessionByToken(env, runtime, candidateTok, upstreamOverride?.waitUntil, true, ledgerRegion);
       if (sess) {
         activeSession = sess;
         callerId = sess.payer;
@@ -6567,7 +6826,7 @@ async function serveRpcPost(
     }
   }
 
-  const usingTrialKey = isFreeTrialSession(activeSession);
+  let usingTrialKey = isFreeTrialSession(activeSession);
   if (preview && !usingTrialKey) {
     return Response.json(
       { jsonrpc: "2.0", id: firstId, error: { code: -32001, message: "Preview requires an active free trial key." } },
@@ -6652,6 +6911,24 @@ async function serveRpcPost(
       affinityChainSlug,
       classification.bucket
     );
+  }
+
+  if (
+    activeSession &&
+    activeSession.credits < quote.totalCredits &&
+    !usingTrialKey &&
+    usesLedger(env, activeSession.token)
+  ) {
+    // A per-colo snapshot can be behind a recent top-up. Refresh from the
+    // authoritative ledger only when the snapshot says the key is short.
+    const fresh = ledgerRegion
+      ? await ledgerReadRegion(env, runtime, activeSession.token, ledgerRegion)
+      : await ledgerRead(env, runtime, activeSession.token);
+    if (fresh) {
+      activeSession = rememberSession(runtime, activeSession.token, fresh);
+      callerId = activeSession.payer;
+      usingTrialKey = isFreeTrialSession(activeSession);
+    }
   }
 
   if (activeSession && activeSession.credits < quote.totalCredits) {
@@ -7164,11 +7441,31 @@ async function serveRpcPost(
 
   const isTrialSession = isFreeTrialSession(activeSession);
 
-  // Pre-upstream synchronous credit reservation prevents concurrent TOCTOU amplification on low-credit sessions
+  // Pre-upstream credit reservation prevents concurrent TOCTOU amplification.
+  // Paid read calls with a healthy balance run the authoritative DO debit in
+  // parallel with the upstream RPC so the two network RTTs overlap instead of
+  // adding. Low-balance, trial and write calls still wait for the debit first.
   let reservedSessionCredits = 0;
+  let reservationApplied = false;
+  let pendingReservation: Promise<boolean> | null = null;
   if (activeSession && !authorizedByInternalKey && !pendingFacilitatorSettle && !isDevTrial) {
     reservedSessionCredits = cachedBody !== null ? METHOD_CREDIT_WEIGHTS.cache_hit : quote.totalCredits;
-    if (!(await debitSession(env, runtime, activeSession, reservedSessionCredits))) {
+    const writeish = reqs.some(
+      (r) => /^send/i.test(r.method) || /^eth_send/i.test(r.method) || /^stake/i.test(r.method)
+    );
+    const canOverlap =
+      !isTrialSession &&
+      !writeish &&
+      usesLedger(env, activeSession.token) &&
+      activeSession.credits >= Math.max(reservedSessionCredits * 4, 1_000);
+    if (canOverlap) {
+      pendingReservation = debitSession(env, runtime, activeSession, reservedSessionCredits, false, ledgerRegion).then(
+        (ok) => {
+          reservationApplied = ok;
+          return ok;
+        }
+      );
+    } else if (!(await debitSession(env, runtime, activeSession, reservedSessionCredits, false, ledgerRegion))) {
       return build402Response(
         env,
         runtime,
@@ -7184,14 +7481,25 @@ async function serveRpcPost(
         affinityChainSlug,
         classification.bucket
       );
+    } else {
+      reservationApplied = true;
     }
   }
 
   const refundReservedCredits = async () => {
+    if (pendingReservation) {
+      try {
+        reservationApplied = await pendingReservation;
+      } catch {
+        reservationApplied = false;
+      }
+      pendingReservation = null;
+    }
     if (activeSession && reservedSessionCredits > 0) {
       const credits = reservedSessionCredits;
       reservedSessionCredits = 0;
-      await refundSession(env, runtime, activeSession, credits);
+      if (reservationApplied) await refundSession(env, runtime, activeSession, credits, ledgerRegion);
+      reservationApplied = false;
     }
     if (preview) await recordPreview(false);
   };
@@ -7218,12 +7526,24 @@ async function serveRpcPost(
   } else {
     const readCandidates: SolanaReadUpstreamCandidate[] =
       !isEvmRoute && !upstreamOverride?.url
-        ? selectSolanaReadCandidates(env, runtime, reqs, nowMs)
+        ? selectSolanaReadCandidates(env, runtime, reqs, nowMs, geo)
         : isEvmRoute
-          ? selectEvmReadCandidates(env, runtime, affinityChainSlug, upstreamUrl, planeLabel, nowMs)
+          ? selectEvmReadCandidates(env, runtime, affinityChainSlug, upstreamUrl, planeLabel, nowMs, geo)
           : upstreamUrl
             ? [{ url: upstreamUrl, planeLabel, headers: { "content-type": "application/json" } }]
             : [];
+
+    if (plainUrlToken && ledgerRegion) {
+      const proxyStub = edgeProxyStub(env, ledgerRegion);
+      if (proxyStub) {
+        for (const cand of readCandidates) {
+          if (cand.bareMetalNode || cand.evmShardKey) {
+            cand.proxyStub = proxyStub;
+            cand.region = ledgerRegion;
+          }
+        }
+      }
+    }
 
     if (readCandidates.length === 0) {
       await refundReservedCredits();
@@ -7286,11 +7606,11 @@ async function serveRpcPost(
           let lastStatus = 502;
           for (const cand of readCandidates) {
             try {
-              const resp = await fetch(cand.url, {
+              const resp = await candidateFetch(cand.proxyStub, cand.url, {
                 method: "POST",
                 headers: cand.headers,
                 body: JSON.stringify(item),
-              });
+              }, cand.region);
               if (resp.status === 429) upstream429 = true;
               if (resp.ok) {
                 resolvedPlaneLabel = cand.planeLabel;
@@ -7345,12 +7665,12 @@ async function serveRpcPost(
             const isBareMetal = Boolean(cand.bareMetalNode || cand.evmShardKey);
             const upTimer = setTimeout(() => acUp.abort(), isBareMetal ? 2500 : isLast ? 8000 : 3500);
             try {
-              const upstream = await fetch(cand.url, {
+              const upstream = await candidateFetch(cand.proxyStub, cand.url, {
                 method: "POST",
                 signal: acUp.signal,
                 headers: cand.headers,
                 body: rawBody,
-              });
+              }, cand.region);
               const bodyTxt = await upstream.text();
               finalStatus = upstream.status;
               if (upstream.status === 429) upstream429 = true;
@@ -7493,6 +7813,31 @@ async function serveRpcPost(
     }
   }
 
+  if (pendingReservation) {
+    const ok = await pendingReservation;
+    pendingReservation = null;
+    if (!ok) {
+      reservedSessionCredits = 0;
+      reservationApplied = false;
+      return build402Response(
+        env,
+        runtime,
+        pricing,
+        quote,
+        firstId,
+        resourceUrl,
+        methodsSummary,
+        activeSession?.credits ?? 0,
+        isTrialSession
+          ? `Free trial credits exhausted (${activeSession?.credits ?? 0} < ${quote.totalCredits}). Upgrade at https://holosol.xyz/pricing ($1+ card/USDC), POST https://holosol.xyz/api/mpp/pack, or pay per-call via x402 v2`
+          : `Session credits exhausted (${activeSession?.credits ?? 0} < ${quote.totalCredits}). Top up at https://holosol.xyz/x402/claim or pay per-call via x402 v2`,
+        affinityChainSlug,
+        classification.bucket
+      );
+    }
+    reservationApplied = true;
+  }
+
   const execMs = Date.now() - execStarted;
   const respBytes = responseBody.length;
   const finishMs = Date.now();
@@ -7619,7 +7964,7 @@ async function serveRpcPost(
       );
     }
     if (reservedSessionCredits === 0) {
-      await debitSession(env, runtime, activeSession, creditsCharged, true);
+      await debitSession(env, runtime, activeSession, creditsCharged, true, ledgerRegion);
     }
     creditsRemaining = activeSession.credits;
     if (preview) {
@@ -7632,7 +7977,7 @@ async function serveRpcPost(
   } else if (activeSession) {
     // Already synchronously reserved before upstream; only adjust if reservedSessionCredits wasn't taken (e.g. newly minted voucher)
     if (reservedSessionCredits === 0) {
-      await debitSession(env, runtime, activeSession, creditsCharged, true);
+      await debitSession(env, runtime, activeSession, creditsCharged, true, ledgerRegion);
     }
     creditsRemaining = activeSession.credits;
     recordPaidCredits(runtime, creditsCharged, 0, finishMs);

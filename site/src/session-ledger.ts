@@ -331,13 +331,13 @@ export class SessionStoreUnavailable extends Error {
 export const usesLedger = (env: GatewayEnv, token: string) =>
   Boolean(env.FUNNEL_DO) && /^hs_[A-Za-z0-9_-]{4,120}$/.test(token);
 
-async function call(env: GatewayEnv, runtime: EdgeRuntime, token: string, op: Op, readKv: boolean): Promise<Reply> {
+async function call(env: GatewayEnv, runtime: EdgeRuntime | undefined, token: string, op: Op, readKv: boolean): Promise<Reply> {
   let kv: SessionLedgerEntry | null | undefined;
   let kvRead = false;
   const loadKv = async () => {
     kvRead = true;
     if (!env.HOLOSOL_TELEMETRY_KV) {
-      kv = runtime.sessions.get(token) ?? null;
+      kv = runtime?.sessions.get(token) ?? null;
       return;
     }
     try {
@@ -374,6 +374,16 @@ async function call(env: GatewayEnv, runtime: EdgeRuntime, token: string, op: Op
 
 export async function ledgerRead(env: GatewayEnv, runtime: EdgeRuntime, token: string) {
   const r = await call(env, runtime, token, { op: "read" }, true);
+  return "session" in r ? r.session : null;
+}
+
+/**
+ * Hot RPC read: ask the Durable Object directly and only load KV if the object
+ * has never seen the key. Avoids a global KV round trip before every RPC call.
+ * Claims/refunds/old-release migration still use the full `ledgerRead`.
+ */
+export async function ledgerReadFast(env: GatewayEnv, runtime: EdgeRuntime, token: string) {
+  const r = await call(env, runtime, token, { op: "read" }, false);
   return "session" in r ? r.session : null;
 }
 
@@ -415,4 +425,308 @@ export async function ledgerPay(
 export async function ledgerVoid(env: GatewayEnv, runtime: EdgeRuntime, token: string, ref: string) {
   const r = await call(env, runtime, token, { op: "void", ref }, true);
   return "session" in r ? r.session : null;
+}
+
+// --- Regional credit leases and edge proxy --------------------------------
+
+export type LedgerRegion = "enam" | "weur" | "apac";
+
+const LEASE_STATE_KEY = "lease_state";
+const LEASE_IDLE_REFUND_MS = 10 * 60_000;
+
+interface LeaseState {
+  token: string;
+  session: SessionLedgerEntry;
+  /** Credits leased to this region and not yet spent or refunded. */
+  local: number;
+  /** Primary ledger's remaining balance at the last refill. */
+  remote: number;
+  lastUsedMs: number;
+  leaseSeq: number;
+  /** Recent caller operation ids, so a retried DO call cannot apply twice. */
+  recentIds?: string[];
+  /** In-flight refill to primary; reused after a lost reply so primary dedupes it. */
+  pendingLease?: { id: string; want: number; prevRemote: number };
+  /** In-flight idle refund id; reused after a lost reply. */
+  pendingRefundId?: string;
+}
+
+/** One regional lease object per (region, token). Primary DO is the source of truth. */
+export class SessionLease {
+  private tail: Promise<unknown> = Promise.resolve();
+  private mem: LeaseState | null = null;
+
+  constructor(
+    private readonly state: DurableObjectStateLike,
+    private readonly env: Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV" | "FUNNEL_DO">
+  ) {}
+
+  private locked<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(work, work);
+    this.tail = run.catch(() => {});
+    return run;
+  }
+
+  private async loadState(): Promise<LeaseState | null> {
+    if (this.mem) return this.mem;
+    const s = this.state.storage;
+    const stored = s?.get ? await s.get<LeaseState>(LEASE_STATE_KEY) : undefined;
+    if (stored && typeof stored.token === "string" && stored.session) {
+      this.mem = stored;
+      return stored;
+    }
+    return null;
+  }
+
+  private async saveState(st: LeaseState): Promise<void> {
+    this.mem = st;
+    const s = this.state.storage;
+    if (s?.put) await s.put({ [LEASE_STATE_KEY]: st });
+  }
+
+  private async wake(atMs: number): Promise<void> {
+    const s = this.state.storage;
+    if (!s?.setAlarm) return;
+    if ((await s.getAlarm?.()) == null) await s.setAlarm(atMs);
+  }
+
+  async handle(request: Request): Promise<Response> {
+    let req: { token?: string; op?: string; credits?: number; id?: string; clamp?: boolean; nowMs?: number } | null = null;
+    try {
+      req = (await request.json()) as typeof req;
+    } catch {
+      return Response.json({ error: "invalid lease request" }, { status: 400 });
+    }
+    if (!req || typeof req.token !== "string" || !req.token || typeof req.op !== "string") {
+      return Response.json({ error: "invalid lease request" }, { status: 400 });
+    }
+    const reply = await this.locked(() => this.apply(req!)).catch(() => null);
+    if (!reply) return Response.json({ error: "lease failed" }, { status: 500 });
+    return Response.json(reply);
+  }
+
+  private async apply(req: {
+    token: string;
+    op: string;
+    credits?: number;
+    id?: string;
+    clamp?: boolean;
+    nowMs?: number;
+  }): Promise<Reply> {
+    if (!this.env.FUNNEL_DO) throw new Error("primary ledger namespace unavailable");
+    const now = req.nowMs ?? Date.now();
+    let st = await this.loadState();
+    if (!st) {
+      const primary = await call(this.env, undefined, req.token, { op: "read" }, true);
+      if (!("session" in primary)) return { state: "missing" };
+      st = {
+        token: req.token,
+        session: primary.session,
+        local: 0,
+        remote: Math.max(0, primary.session.credits),
+        lastUsedMs: now,
+        leaseSeq: 0,
+        recentIds: [],
+      };
+      await this.saveState(st);
+    }
+    if (typeof st.session.expiresAtMs === "number" && st.session.expiresAtMs <= now) {
+      return { state: "missing" };
+    }
+    // Trial keys are short lived and can upgrade in place; keep them on primary.
+    if (req.op === "read") {
+      return { state: "ok", session: { ...st.session, credits: st.local + st.remote } };
+    }
+    if (req.op === "refund") {
+      if (req.id && st.recentIds?.includes(req.id)) {
+        return { state: "ok", session: { ...st.session, credits: st.local + st.remote }, applied: false };
+      }
+      const credits = Math.max(0, Math.floor(req.credits ?? 0));
+      st.local += credits;
+      st.lastUsedMs = now;
+      if (req.id) {
+        st.recentIds = [...(st.recentIds ?? []), req.id].slice(-128);
+      }
+      await this.saveState(st);
+      return { state: "ok", session: { ...st.session, credits: st.local + st.remote }, applied: true };
+    }
+    if (req.op !== "debit") {
+      // Any other operation belongs to the primary.
+      return call(this.env, undefined, req.token, req as Op, false);
+    }
+    if (req.id && st.recentIds?.includes(req.id)) {
+      return { state: "ok", session: { ...st.session, credits: st.local + st.remote }, applied: false };
+    }
+    const needed = Math.max(0, Math.floor(req.credits ?? 0));
+    const clamp = req.clamp === true;
+    let attempts = 0;
+    while (st.local < needed && (st.remote > 0 || st.pendingLease) && attempts < 4) {
+      attempts++;
+      if (!st.pendingLease) {
+        const share = Math.max(50, Math.min(50_000, Math.floor(st.remote / 1000)));
+        const want = Math.min(
+          st.remote,
+          Math.max(needed - st.local, share)
+        );
+        if (want <= 0) break;
+        st.pendingLease = { id: crypto.randomUUID(), want, prevRemote: st.remote };
+        await this.saveState(st);
+      }
+      const pending = st.pendingLease;
+      const lease = await call(
+        this.env,
+        undefined,
+        req.token,
+        { op: "debit", id: pending.id, credits: pending.want, clamp: false },
+        false
+      );
+      if ("session" in lease) {
+        st.session = { ...st.session, ...lease.session, credits: 0 };
+        st.remote = Math.max(0, lease.session.credits);
+        const moved = Math.max(0, pending.prevRemote - st.remote);
+        st.local += moved;
+        st.leaseSeq += 1;
+        delete st.pendingLease;
+        await this.saveState(st);
+        if (moved === 0) {
+          const fresh = await call(this.env, undefined, req.token, { op: "read" }, false);
+          if ("session" in fresh) {
+            st.session = { ...st.session, ...fresh.session, credits: 0 };
+            st.remote = Math.max(0, fresh.session.credits);
+          }
+        }
+      } else {
+        delete st.pendingLease;
+        await this.saveState(st);
+        break;
+      }
+    }
+    if (!clamp && st.local < needed) {
+      await this.saveState(st);
+      return { state: "insufficient", session: { ...st.session, credits: st.local + st.remote }, applied: false };
+    }
+    const take = clamp ? Math.min(st.local, needed) : needed;
+    if (clamp && take <= 0) {
+      await this.saveState(st);
+      return { state: "insufficient", session: { ...st.session, credits: st.local + st.remote }, applied: false };
+    }
+    st.local -= take;
+    st.lastUsedMs = now;
+    if (req.id) {
+      st.recentIds = [...(st.recentIds ?? []), req.id].slice(-128);
+    }
+    await this.saveState(st);
+    await this.wake(now + LEASE_IDLE_REFUND_MS);
+    return {
+      state: "ok",
+      session: { ...st.session, credits: st.local + st.remote },
+      applied: true,
+    };
+  }
+
+  async alarm(): Promise<void> {
+    await this.locked(async () => {
+      const st = await this.loadState();
+      if (!st || st.local <= 0) return;
+      const now = Date.now();
+      if (now - st.lastUsedMs < LEASE_IDLE_REFUND_MS) {
+        await this.wake(st.lastUsedMs + LEASE_IDLE_REFUND_MS);
+        return;
+      }
+      try {
+        const credits = Math.floor(st.local);
+        st.pendingRefundId ||= crypto.randomUUID();
+        await this.saveState(st);
+        const reply = await call(
+          this.env,
+          undefined,
+          st.token,
+          { op: "refund", id: st.pendingRefundId, credits },
+          false
+        );
+        if ("session" in reply) {
+          st.session = { ...st.session, ...reply.session, credits: 0 };
+          st.remote = Math.max(0, reply.session.credits);
+          st.local = 0;
+          delete st.pendingRefundId;
+          await this.saveState(st);
+        } else {
+          await this.wake(now + 60_000);
+        }
+      } catch {
+        await this.wake(now + 60_000);
+      }
+    });
+  }
+}
+
+async function callRegion(
+  env: GatewayEnv,
+  region: LedgerRegion,
+  token: string,
+  op: Op,
+  nowMs: number
+): Promise<Reply> {
+  if (!env.FUNNEL_DO) throw new SessionStoreUnavailable();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 120 * attempt));
+    try {
+      const stub = env.FUNNEL_DO.get(
+        env.FUNNEL_DO.idFromName(`edge-lease:${region}:${token}`),
+        { locationHint: region }
+      );
+      const res = await stub.fetch("https://funnel-do/lease", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...op, token, nowMs }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) continue;
+      return (await res.json()) as Reply;
+    } catch {
+      // retry with same idempotent id
+    }
+  }
+  throw new SessionStoreUnavailable();
+}
+
+export async function ledgerReadRegion(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  token: string,
+  region: LedgerRegion
+) {
+  const r = await callRegion(env, region, token, { op: "read" }, Date.now());
+  return "session" in r ? r.session : null;
+}
+
+export async function ledgerDebitRegion(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  session: SessionLedgerEntry,
+  credits: number,
+  clamp: boolean,
+  region: LedgerRegion
+): Promise<boolean> {
+  const r = await callRegion(
+    env,
+    region,
+    session.token,
+    { op: "debit", id: crypto.randomUUID(), credits, clamp },
+    Date.now()
+  );
+  session.credits = "session" in r ? r.session.credits : 0;
+  if ("session" in r) session.isTrial = r.session.isTrial;
+  return r.state === "ok";
+}
+
+export async function ledgerRefundRegion(
+  env: GatewayEnv,
+  runtime: EdgeRuntime,
+  session: SessionLedgerEntry,
+  credits: number,
+  region: LedgerRegion
+): Promise<void> {
+  const r = await callRegion(env, region, session.token, { op: "refund", id: crypto.randomUUID(), credits }, Date.now());
+  if ("session" in r) session.credits = r.session.credits;
 }

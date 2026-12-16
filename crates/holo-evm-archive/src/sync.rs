@@ -33,7 +33,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::future::join_all;
+use futures_util::{future::join_all, stream::{FuturesUnordered, StreamExt}};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1178,17 +1178,27 @@ async fn forward_hedged_peer(
         );
     }
     let start = rt.peer_cursor.fetch_add(1, Ordering::Relaxed) % rt.peer_rpcs.len();
-    let mut last_err = String::new();
+    let mut pending = FuturesUnordered::new();
     for offset in 0..rt.peer_rpcs.len() {
-        let url = &rt.peer_rpcs[(start + offset) % rt.peer_rpcs.len()];
-        match post_peer_rpc(&node.http, url, raw_req, 3800).await {
-            Ok(mut v) => {
-                v["id"] = id;
-                return (v, false);
+        let url = rt.peer_rpcs[(start + offset) % rt.peer_rpcs.len()].clone();
+        let http = node.http.clone();
+        let req = raw_req.clone();
+        let resp_id = id.clone();
+        pending.push(async move {
+            match post_peer_rpc(&http, &url, &req, 1600).await {
+                Ok(mut v) => {
+                    v["id"] = resp_id;
+                    Ok(v)
+                }
+                Err(e) => Err(e.to_string()),
             }
-            Err(e) => {
-                last_err = e.to_string();
-            }
+        });
+    }
+    let mut last_err = String::new();
+    while let Some(res) = pending.next().await {
+        match res {
+            Ok(v) => return (v, false),
+            Err(e) => last_err = e,
         }
     }
     rt.peer_errors.fetch_add(1, Ordering::Relaxed);

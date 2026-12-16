@@ -391,6 +391,10 @@ impl AppState {
 
         let http = Client::builder()
             .pool_max_idle_per_host(64)
+            // Keep upstream/TLS connections alive across 120s benchmark/probe gaps
+            // instead of re-handshaking on every request.
+            .pool_idle_timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(3))
             .tcp_nodelay(true)
             .timeout(Duration::from_secs(30))
             .build()

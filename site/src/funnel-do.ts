@@ -1,6 +1,7 @@
 import type { EdgeRuntime, GatewayEnv } from "./x402";
 import { CardCharge } from "./card-charge";
-import { SessionLedger } from "./session-ledger";
+import { EdgeProxy } from "./edge-proxy";
+import { SessionLease, SessionLedger } from "./session-ledger";
 
 export interface DurableObjectStubLike {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -8,7 +9,7 @@ export interface DurableObjectStubLike {
 
 export interface DurableObjectNamespaceLike {
   idFromName(name: string): unknown;
-  get(id: unknown): DurableObjectStubLike;
+  get(id: unknown, options?: { locationHint?: string }): DurableObjectStubLike;
 }
 
 interface SqlCursorLike {
@@ -29,6 +30,7 @@ interface DurableObjectStorageLike {
 
 export interface DurableObjectStateLike {
   storage: DurableObjectStorageLike;
+  waitUntil?(promise: Promise<unknown>): void;
 }
 
 export interface CumulativeRailFunnelCounters {
@@ -433,15 +435,38 @@ export class HolosolFunnelDO {
 
   private readonly ledger: SessionLedger;
   private readonly card: CardCharge;
+  private readonly lease: SessionLease;
+  private readonly edgeProxy: EdgeProxy;
+  private edgeMode: "lease" | "proxy" | null = null;
 
-  constructor(state: DurableObjectStateLike, env?: Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV">) {
+  constructor(
+    state: DurableObjectStateLike,
+    env?: Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV" | "FUNNEL_DO" | "HOLOSOL_FLEET_TOKEN">
+  ) {
     this.state = state;
     this.ledger = new SessionLedger(state, env);
     this.card = new CardCharge(state);
+    this.lease = new SessionLease(state, env as Pick<GatewayEnv, "HOLOSOL_TELEMETRY_KV" | "FUNNEL_DO">);
+    this.edgeProxy = new EdgeProxy(state, env);
   }
 
-  /** Only key ledgers set alarms. */
+  private async markEdgeMode(mode: "lease" | "proxy"): Promise<void> {
+    if (this.edgeMode === mode) return;
+    this.edgeMode = mode;
+    const storage = this.state.storage;
+    if (storage?.get && storage?.put) {
+      const existing = await storage.get<string>("__edge_mode");
+      if (existing !== mode) await storage.put({ __edge_mode: mode });
+    }
+  }
+
+  /** Only key ledgers / edge caches set alarms. */
   async alarm(): Promise<void> {
+    const mode =
+      this.edgeMode ??
+      ((await this.state.storage?.get?.<string>("__edge_mode")) as "lease" | "proxy" | undefined);
+    if (mode === "lease") return this.lease.alarm();
+    if (mode === "proxy") return this.edgeProxy.alarm();
     if (!(await this.card.alarm())) await this.ledger.alarm();
   }
 
@@ -758,6 +783,14 @@ export class HolosolFunnelDO {
       return Response.json(res, { status: 200 });
     }
     if (request.method === "POST" && url.pathname === "/ledger") return this.ledger.handle(request);
+    if (request.method === "POST" && url.pathname === "/lease") {
+      await this.markEdgeMode("lease");
+      return this.lease.handle(request);
+    }
+    if (request.method === "POST" && url.pathname === "/edge-proxy") {
+      await this.markEdgeMode("proxy");
+      return this.edgeProxy.handle(request);
+    }
     if (request.method === "POST" && url.pathname === "/card-charge") return this.card.handle(request);
     if (request.method === "POST" && (url.pathname === "/payment-grant" || url.pathname === "/tx-grant")) {
       const body = (await request.json().catch(() => null)) as PaymentGrantRequest | null;
