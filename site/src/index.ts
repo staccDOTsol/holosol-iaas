@@ -2004,6 +2004,38 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   const ssrTopGameCurl =
     ssrTopGame?.verifyCurl ??
     "curl -s https://lping.fun/api/x402/games";
+  const trimArenaGame = (g: any) => ({
+    gameId: g.gameId,
+    chains: Array.isArray(g.chains) ? g.chains.slice(0, 1) : [],
+    expectedValueBps: g.expectedValueBps ?? null,
+    netAprPct: g.netAprPct ?? null,
+    maxLossBps: g.maxLossBps ?? 0,
+    maxCapacityUsd: g.maxCapacityUsd ?? null,
+    verifyCurl: g.verifyCurl ?? "",
+    endpoint: g.endpoint ?? "",
+  });
+  const initialArena = cachedSnap
+    ? {
+        productsLive: cachedSnap.productsLive,
+        productsChecked: cachedSnap.productsChecked,
+        totalVerifiableGames: cachedSnap.totalVerifiableGames,
+        playableGamesCount: cachedSnap.playableGamesCount,
+        capitalPlayableGames: (cachedSnap.capitalPlayableGames ?? []).slice(0, 8).map(trimArenaGame),
+        infraBenchmarks: (cachedSnap.infraBenchmarks ?? []).slice(0, 8).map(trimArenaGame),
+        combos: (cachedSnap.combos ?? []).map((c) => ({
+          comboId: c.comboId,
+          playableNow: c.playableNow,
+          compositeEvBps: c.compositeEvBps ?? null,
+          summary: c.summary ?? "",
+        })),
+        topPlayableGame: cachedSnap.topPlayableGame ? trimArenaGame(cachedSnap.topPlayableGame) : null,
+      }
+    : null;
+  const initialArenaJson = JSON.stringify(initialArena)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
   const ssrArenaRowsHtml = ssrCapitalPlayable.length
     ? ssrCapitalPlayable
         .slice(0, 8)
@@ -2166,6 +2198,11 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   .kpi .sub { font-size:10.5px; color:var(--mut); margin-top:3px; line-height:1.3; white-space:normal; overflow-wrap:anywhere; }
   .pmf-bar-card { background:var(--card); border:1px solid var(--line); border-radius:11px; padding:12px 14px; }
   .pmf-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px 10px; font-size:11.5px; margin-bottom:8px; }
+  .cov-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin-bottom:9px; }
+  @media (max-width:700px) { .cov-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  .cov-kpi { background:#080b12; border:1px solid #161d2b; border-radius:8px; padding:8px 9px; min-width:0; }
+  .cov-kpi .l { font-size:9.5px; color:var(--mut); text-transform:uppercase; letter-spacing:0.04em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .cov-kpi .v { font-size:19px; font-weight:900; margin-top:2px; white-space:nowrap; letter-spacing:-0.02em; }
   .track { height:10px; background:#05070b; border:1px solid var(--line); border-radius:999px; overflow:hidden; }
   .fill { height:100%; background:linear-gradient(90deg,var(--acc),var(--cyan)); transition:width .25s ease; }
   .tier-mini { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; font-size:11px; color:var(--mut); }
@@ -2191,8 +2228,8 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   .drop-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; font-size:10.5px; }
   .proof-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; background:linear-gradient(90deg,#091914,#0c1421); border:1px solid #265f4b; border-radius:10px; padding:9px 14px; }
   .proof-pills { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:11.5px; }
-  .proof-cta { background:var(--acc); color:#04120b; border-radius:6px; padding:6px 12px; font:900 12px inherit; text-decoration:none; white-space:nowrap; }
-  .proof-cta:hover { filter:brightness(1.08); }
+  .proof-cta { background:#0a2219; color:var(--acc); border:1px solid #265f4b; border-radius:6px; padding:6px 12px; font:900 12px inherit; text-decoration:none; white-space:nowrap; }
+  .proof-cta:hover { border-color:var(--acc); background:#0d291e; }
   .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px 12px; min-width:0; }
   .node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:7px; font-size:12px; }
   .node-top b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
@@ -2276,6 +2313,9 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   .arena-list td, .arena-list th { padding-top:7px; padding-bottom:7px; }
   .arena-side .combo-bar:first-child { margin-top:0; }
   .arena-side .arena-out { margin-top:10px; }
+  #arena-alloc-btn { background:#0b241b; color:var(--acc); border:1px solid #2b7a5e; box-shadow:none; }
+  #arena-alloc-btn:hover { border-color:var(--acc); background:#0d291e; }
+  #main-stack[data-lens="arena"] #arena-alloc-btn { background:var(--acc); color:#04120b; border:0; box-shadow:0 6px 20px rgba(82,255,168,0.22); }
   .arena-deck { background:linear-gradient(90deg,#081713,#0d1119); border:1px solid #224a3c; border-radius:11px; padding:12px 14px; }
   .arena-top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:9px; font-size:11.5px; font-weight:800; }
   .arena-controls { display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
@@ -2321,10 +2361,10 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
     </div>
     <div class="cta-group">
       <div class="lens-seg" id="lens-seg" role="tablist" aria-label="Audience Lens">
-        <button class="lens-btn active" type="button" data-lens="live">LIVE</button>
-        <button class="lens-btn" type="button" data-lens="arena">ARENA</button>
-        <button class="lens-btn" type="button" data-lens="dev">DEV</button>
-        <button class="lens-btn" type="button" data-lens="agent">AGENT</button>
+        <button class="lens-btn active" type="button" role="tab" aria-selected="true" data-lens="live">LIVE</button>
+        <button class="lens-btn" type="button" role="tab" aria-selected="false" data-lens="arena">ARENA</button>
+        <button class="lens-btn" type="button" role="tab" aria-selected="false" data-lens="dev">DEV</button>
+        <button class="lens-btn" type="button" role="tab" aria-selected="false" data-lens="agent">AGENT</button>
       </div>
       <a class="d-link" href="/">Get a free key</a>
       <a class="d-link" href="/pricing" id="nav-pricing-link">Prepaid keys</a>
@@ -2461,6 +2501,12 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
     <div class="pmf-head">
       <span><b>EXTERNAL PMF COVERAGE</b> (lt-1 + chi-1 €${pmf.cherryBurnEurPerHr.toFixed(3)}/hr + Edge Upstream · Active BE <b class="hi" id="pmf-be-rps">${pmf.activeBreakEvenRps.toFixed(2)} RPS</b>)</span>
       <span id="pmf-detail" class="hi">$${pmf.external.revUsdPerHr.toFixed(4)} / $${pmf.liveBurnUsdPerHr.toFixed(3)} per hr (${pmf.external.coveragePct.toFixed(1)}%)</span>
+    </div>
+    <div class="cov-kpis">
+      <div class="cov-kpi"><div class="l">Burn Covered</div><div class="v" id="cov-big">${pmf.external.coveragePct.toFixed(1)}%</div></div>
+      <div class="cov-kpi"><div class="l">Ext Rev / hr</div><div class="v hi" id="cov-rev">$${pmf.external.revUsdPerHr.toFixed(4)}</div></div>
+      <div class="cov-kpi"><div class="l">Burn / hr</div><div class="v warn-t" id="cov-burn">$${pmf.liveBurnUsdPerHr.toFixed(3)}</div></div>
+      <div class="cov-kpi"><div class="l">Break-Even</div><div class="v hi" id="cov-be-big">${pmf.activeBreakEvenRps.toFixed(2)} RPS</div></div>
     </div>
     <div class="track"><div id="pmf-fill" class="fill" style="width:${Math.max(pmf.external.coveragePct, 1)}%"></div></div>
     <div class="tier-mini" id="tier-mini">
@@ -2691,13 +2737,22 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   }
 
   var CHAINS = ${safeChainsJson};
-  function setLens(lens){
+  function setLens(lens, opts){
     if (lens !== "live" && lens !== "arena" && lens !== "dev" && lens !== "agent") lens = "live";
     var stack = document.getElementById("main-stack");
     if (stack) stack.setAttribute("data-lens", lens);
     document.querySelectorAll(".lens-btn").forEach(function(el){
-      el.classList.toggle("active", el.getAttribute("data-lens") === lens);
+      var on = el.getAttribute("data-lens") === lens;
+      el.classList.toggle("active", on);
+      el.setAttribute("aria-selected", on ? "true" : "false");
     });
+    if (!opts || !opts.silent) {
+      try {
+        var u = new URL(window.location.href);
+        u.searchParams.set("lens", lens);
+        history.replaceState(null, "", u.pathname + u.search + u.hash);
+      } catch (e) {}
+    }
     if (lens === "arena") loadArenaLive();
   }
   var arenaCap = 1000, arenaRisk = "kelly", arenaLoaded = false, arenaData = null;
@@ -2745,16 +2800,20 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
     var out = document.getElementById("arena-alloc-out");
     if (!out) return;
     out.style.display = "block";
-    var legs = (j.legs || []).map(function(l){ return { gameId: l.gameId, usd: l.allocatedUsd != null ? l.allocatedUsd : l.usd, weightPct: l.weightPct }; });
-    var yz = (j.yzPairs || j.topYzPairs || []).slice(0, 3).map(function(p){ return { pair: p.pairId || p.pair, compositeEvBps: p.compositeEvBps }; });
+    var legs = (j.legs || []).map(function(l){ return { gameId: l.gameId, usd: Number(l.allocatedUsd != null ? l.allocatedUsd : l.usd), weightPct: l.weightPct }; }).filter(function(l){ return l.usd >= 0.25; });
     var curlCmd = "curl -s -X POST https://holosol.xyz/api/x402/arena/allocate -H 'Content-Type: application/json' -d '" + JSON.stringify({ capitalUsd: capUsd, riskProfile: risk }) + "'";
-    out.textContent = "LIVE PREVIEW (" + sourceTag + ") · $" + capUsd.toLocaleString() + " (" + risk + ") · Allocated $" + Number(j.allocatedUsd || 0).toLocaleString() + " · Reserve $" + Number(j.cashReserveUsd || 0).toLocaleString() + " · Exp EV +" + Number(j.expectedPortfolioEvBps || 0).toFixed(2) + " bps · Max DD " + Number(j.maxDrawdownBoundBps || 0) + " bps\\n" + JSON.stringify({ legs: legs, topYzPairs: yz }, null, 2) + "\\n# Agent x402 API: " + curlCmd;
+    var lines = [
+      "LIVE PREVIEW (" + sourceTag + ") · $" + capUsd.toLocaleString() + " (" + risk + ")",
+      "Allocated $" + Number(j.allocatedUsd || 0).toLocaleString() + " · Reserve $" + Number(j.cashReserveUsd || 0).toLocaleString() + " · Exp EV +" + Number(j.expectedPortfolioEvBps || 0).toFixed(2) + " bps · Max DD " + Number(j.maxDrawdownBoundBps || 0) + " bps"
+    ];
+    legs.slice(0, 6).forEach(function(l){
+      lines.push("• " + l.gameId + " · $" + l.usd.toLocaleString() + " (" + l.weightPct + "%)");
+    });
+    lines.push("# Agent x402 API: " + curlCmd);
+    out.textContent = lines.join("\\n");
   }
-  async function loadArenaLive(){
-    try {
-      var r = await fetch("/api/x402/arena", { cache: "no-store" });
-      if (!r.ok) return;
-      var a = await r.json();
+  var ARENA_INIT = ${initialArenaJson};
+  function applyArenaSnapshot(a, sourceTag){
       arenaData = a;
       arenaLoaded = true;
       var liveTag = String(a.productsLive || 0) + "/" + String(a.productsChecked || 0);
@@ -2800,7 +2859,14 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
           return '<span class="pill ' + cls + '" title="' + esc(c.summary || "") + '">' + esc(c.comboId.replace("combo:", "")) + evs + '</span>';
         }).join("");
       }
-      renderArenaPreviewOut(computeLocalKellyPreview(a, arenaCap, arenaRisk), arenaCap, arenaRisk, "0ms instant");
+      renderArenaPreviewOut(computeLocalKellyPreview(a, arenaCap, arenaRisk), arenaCap, arenaRisk, sourceTag || "0ms instant");
+  }
+  async function loadArenaLive(){
+    if (ARENA_INIT) applyArenaSnapshot(ARENA_INIT, "0ms snapshot");
+    try {
+      var r = await fetch("/api/x402/arena", { cache: "no-store" });
+      if (!r.ok) return;
+      applyArenaSnapshot(await r.json(), "live");
     } catch (e) {}
   }
   async function runBridgeQuoteInstant(){
@@ -2861,18 +2927,20 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
   loadArenaLive();
   try {
     var initLens = new URLSearchParams(window.location.search).get("lens");
-    if (initLens) setLens(initLens);
+    if (initLens) setLens(initLens, { silent: true });
   } catch (e) {}
 
   document.addEventListener("click", function(ev){
     var lb = ev.target && ev.target.closest ? ev.target.closest(".lens-btn[data-lens]") : null;
     if (lb) {
       setLens(lb.getAttribute("data-lens"));
+      if (window.scrollY > 8 && window.scrollTo) window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
     var lj = ev.target && ev.target.closest ? ev.target.closest("[data-lens-jump]") : null;
     if (lj) {
       setLens(lj.getAttribute("data-lens-jump"));
+      if (window.scrollY > 8 && window.scrollTo) window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
     if (ev.target && ev.target.closest && (ev.target.closest("#hero-bridge-btn") || ev.target.closest('[data-action="bridge-quote"]'))) {
@@ -3348,6 +3416,10 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
 
       setTxt("pmf-be-rps", Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
       setTxt("pmf-detail", "$" + Number(ext.revUsdPerHr || 0).toFixed(4) + " / $" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + " per hr (" + Number(ext.coveragePct || 0).toFixed(1) + "%)");
+      setTxt("cov-big", Number(ext.coveragePct || 0).toFixed(1) + "%");
+      setTxt("cov-rev", "$" + Number(ext.revUsdPerHr || 0).toFixed(4));
+      setTxt("cov-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3));
+      setTxt("cov-be-big", Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
       var fill = document.getElementById("pmf-fill");
       if (fill) fill.style.width = Math.max(Number(ext.coveragePct || 0), 1) + "%";
       setTxt("tape-meta", "2s poll · " + new Date().toISOString().slice(11, 19) + " UTC");
