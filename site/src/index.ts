@@ -2531,7 +2531,7 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
     <div class="panel">
       <div class="p-head">
         <span>Live Activity Tape</span>
-        <span id="tape-meta" class="hi">2s poll</span>
+        <span id="tape-meta" class="hi">15s poll</span>
       </div>
       <div class="tape" id="activity-tape">${initialEventsHtml || '<div class="tape-row"><span class="mut">live</span><span class="pill">READY</span><span>Streaming fleet deltas</span></div>'}</div>
       <div class="uncap-bar" title="Click any chip to fire a live 402 quote probe">
@@ -3434,7 +3434,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       if (!(Number(pmf.activeBreakEvenRps || 0) > 0)) setTxt("cov-be-big", "0.00 RPS");
       var fill = document.getElementById("pmf-fill");
       if (fill) fill.style.width = Math.max(Number(ext.coveragePct || 0), 1) + "%";
-      setTxt("tape-meta", "2s poll · " + new Date().toISOString().slice(11, 19) + " UTC");
+      setTxt("tape-meta", "15s poll · " + new Date().toISOString().slice(11, 19) + " UTC");
 
       var mt = document.getElementById("methods-tbody");
       if (mt && Array.isArray(d.methodFees)) {
