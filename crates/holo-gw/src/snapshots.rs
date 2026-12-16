@@ -112,6 +112,13 @@ pub fn parse_snapshot_filename(name: &str) -> Option<(SnapshotKind, u64)> {
     None
 }
 
+/// True when the snapshots directory holds at least one full or incremental archive.
+pub fn any_snapshot_published(dir: &str) -> bool {
+    let d = FsPath::new(dir);
+    find_latest_snapshot(d, SnapshotKind::Full).is_some()
+        || find_latest_snapshot(d, SnapshotKind::Incremental).is_some()
+}
+
 fn find_latest_snapshot(dir: &FsPath, kind: SnapshotKind) -> Option<SnapshotEntry> {
     let rd = std::fs::read_dir(dir).ok()?;
     let mut best: Option<SnapshotEntry> = None;

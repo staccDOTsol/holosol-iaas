@@ -542,7 +542,12 @@ fn handle_plain_root_discovery(state: &AppState, method: &Method, headers: &Head
         "rpcEndpoint": format!("{base}/"),
         "wsEndpoint": format!("{}/ws", base.replace("https://", "wss://").replace("http://", "ws://")),
         "genesisEndpoint": format!("{base}/genesis.tar.bz2"),
-        "snapshotEndpoint": format!("{base}/snapshot.tar.bz2"),
+        // Only advertise a snapshot download when one is actually published on this node.
+        "snapshotEndpoint": if crate::snapshots::any_snapshot_published(&state.cfg.snapshots_dir) {
+            Value::String(format!("{base}/snapshot.tar.bz2"))
+        } else {
+            Value::Null
+        },
         "snapshotsManifest": format!("{base}/snapshots/latest.json"),
         "zeroSdkClaim": "https://holosol.xyz/x402/claim",
         "proxyCommand": "curl -fsSL https://holosol.xyz/proxy.mjs | node --input-type=module",
