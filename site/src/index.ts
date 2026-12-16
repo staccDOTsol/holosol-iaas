@@ -2230,7 +2230,8 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
   .proof-pills { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:11.5px; }
   .proof-cta { background:#0a2219; color:var(--acc); border:1px solid #265f4b; border-radius:6px; padding:6px 12px; font:900 12px inherit; text-decoration:none; white-space:nowrap; }
   .proof-cta:hover { border-color:var(--acc); background:#0d291e; }
-  .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px 12px; min-width:0; }
+  .node-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px 12px; min-width:0; transition:border-color .12s ease; }
+  .node-card:hover, .panel:hover, .score-box:hover, .funnel-card:hover, .pmf-bar-card:hover { border-color:#2d4054; }
   .node-top { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:7px; font-size:12px; }
   .node-top b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
   .node-metrics { display:flex; flex-wrap:wrap; gap:6px 10px; font-size:11px; color:var(--mut); }
@@ -3337,7 +3338,8 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       if (Number(pmf.maxSlot || 0) > 0) setTxt("sync-slot-pill", "SLOT #" + Number(pmf.maxSlot || 0).toLocaleString());
       setTxt("sync-402-pill", (Number(ext.challenges402PerHr || 0) >= 1000 ? (Number(ext.challenges402PerHr) / 1000).toFixed(1) + "k" : Math.round(Number(ext.challenges402PerHr || 0)).toLocaleString()) + " 402/HR · $" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k");
       var hRps = Math.max(Number(pmf.liveRps || 0), Number(st.sustainedRps || st.rps || 0) + Number(ext.challenges402Rps || 0));
-      setTxt("hero-rps", hRps.toFixed(1) + " RPS");
+      if (hRps > 0) rollMetric("rps", "hero-rps", hRps, function(v){ return v.toFixed(1) + " RPS"; }, 260);
+      else setTxt("hero-rps", "0.0 RPS");
       if (Array.isArray(d.nodes)) {
         var evmSyncedSum = d.nodes.reduce(function(a, x){ return a + Number(x.evmChainsSynced || 0); }, 0);
         setTxt("hero-sov", evmSyncedSum + "/13 EVM ARCHIVES SYNCING");
@@ -3364,19 +3366,25 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       var fn = d.funnel || {}, fnE = fn.external || {}, fnR = fn.ratesPerHr || {};
       var wm = Number(fnR.windowMinutes || 15);
       setTxt("ext-cov-pill", Number(ext.coveragePct || 0).toFixed(1) + "% OF $" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(2) + "/HR BURN");
-      setTxt("ext-rev", "$" + Number(ext.revUsdPerHr || 0).toFixed(4));
+      rollMetric("extRev", "ext-rev", Number(ext.revUsdPerHr || 0), function(v){ return "$" + v.toFixed(4); }, 260);
+      if (!(Number(ext.revUsdPerHr || 0) > 0)) setTxt("ext-rev", "$0.0000");
       setTxt("ext-settled", "Proj $" + Number(ext.projected24hUsd || 0).toFixed(2) + "/24h · " + Number(ext.coveragePct || 0).toFixed(1) + "%");
-      setTxt("ext-402", fmtRate(ext.challenges402PerHr) + "/hr");
+      rollMetric("ext402", "ext-402", Number(ext.challenges402PerHr || 0), function(v){ return fmtRate(v) + "/hr"; }, 260);
+      if (!(Number(ext.challenges402PerHr || 0) > 0)) setTxt("ext-402", "0/hr");
       setTxt("ext-reqs", Number(ext.challenges402Rps || 0).toFixed(2) + " RPS · " + wm + "m");
-      setTxt("ext-paid", fmtRate(ext.paidCallsPerHr) + "/hr");
+      rollMetric("extPaid", "ext-paid", Number(ext.paidCallsPerHr || 0), function(v){ return fmtRate(v) + "/hr"; }, 260);
+      if (!(Number(ext.paidCallsPerHr || 0) > 0)) setTxt("ext-paid", "0/hr");
       setTxt("ext-conv", Number(ext.convPct || 0).toFixed(1) + "% conv · $" + Number(p.effectiveCostPer1k || 0).toFixed(2) + "/1k");
-      setTxt("ext-uniq", Number(ext.activeCallersPerHr || ext.uniqueCallers || 0).toLocaleString());
+      rollMetric("extUniq", "ext-uniq", Number(ext.activeCallersPerHr || ext.uniqueCallers || 0), function(v){ return Math.round(v).toLocaleString(); }, 260);
+      if (!(Number(ext.activeCallersPerHr || ext.uniqueCallers || 0) > 0)) setTxt("ext-uniq", "0");
       setTxt("k-1k", "60m distinct · salted");
 
-      setTxt("st-reqs", fmtRate(st.reqsPerHr) + "/hr");
+      rollMetric("stReqs", "st-reqs", Number(st.reqsPerHr || 0), function(v){ return fmtRate(v) + "/hr"; }, 260);
+      if (!(Number(st.reqsPerHr || 0) > 0)) setTxt("st-reqs", "0/hr");
       setTxt("st-rps", Number(st.sustainedRps || st.rps || 0).toFixed(1) + " RPS · " + fmtRate(st.projected24hReqs) + "/24h");
       setTxt("st-onchain-pill", "ON-CHAIN " + Number(st.settledCalls || 0) + " TX · $" + Number(st.paidUsd || 0).toFixed(4) + " USDC");
-      setTxt("k-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + "/h");
+      rollMetric("burn", "k-burn", Number(pmf.liveBurnUsdPerHr || 0), function(v){ return "$" + v.toFixed(3) + "/h"; }, 260);
+      if (!(Number(pmf.liveBurnUsdPerHr || 0) > 0)) setTxt("k-burn", "$0.000/h");
       setTxt("k-burn-sub", "€" + Number(pmf.cherryBurnEurPerHr || 0).toFixed(3) + "/h · " + (pmf.cherryRunwayDays == null ? "credit not synced" : pmf.cherryRunwayDays + "d"));
       if (Array.isArray(st.activeApps)) {
         setTxt("st-apps-cnt", String(st.activeApps.length));
@@ -3416,10 +3424,14 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
 
       setTxt("pmf-be-rps", Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
       setTxt("pmf-detail", "$" + Number(ext.revUsdPerHr || 0).toFixed(4) + " / $" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3) + " per hr (" + Number(ext.coveragePct || 0).toFixed(1) + "%)");
-      setTxt("cov-big", Number(ext.coveragePct || 0).toFixed(1) + "%");
-      setTxt("cov-rev", "$" + Number(ext.revUsdPerHr || 0).toFixed(4));
-      setTxt("cov-burn", "$" + Number(pmf.liveBurnUsdPerHr || 0).toFixed(3));
-      setTxt("cov-be-big", Number(pmf.activeBreakEvenRps || 0).toFixed(2) + " RPS");
+      rollMetric("covPct", "cov-big", Number(ext.coveragePct || 0), function(v){ return v.toFixed(1) + "%"; }, 260);
+      if (!(Number(ext.coveragePct || 0) > 0)) setTxt("cov-big", "0.0%");
+      rollMetric("covRev", "cov-rev", Number(ext.revUsdPerHr || 0), function(v){ return "$" + v.toFixed(4); }, 260);
+      if (!(Number(ext.revUsdPerHr || 0) > 0)) setTxt("cov-rev", "$0.0000");
+      rollMetric("covBurn", "cov-burn", Number(pmf.liveBurnUsdPerHr || 0), function(v){ return "$" + v.toFixed(3); }, 260);
+      if (!(Number(pmf.liveBurnUsdPerHr || 0) > 0)) setTxt("cov-burn", "$0.000");
+      rollMetric("covBe", "cov-be-big", Number(pmf.activeBreakEvenRps || 0), function(v){ return v.toFixed(2) + " RPS"; }, 260);
+      if (!(Number(pmf.activeBreakEvenRps || 0) > 0)) setTxt("cov-be-big", "0.00 RPS");
       var fill = document.getElementById("pmf-fill");
       if (fill) fill.style.width = Math.max(Number(ext.coveragePct || 0), 1) + "%";
       setTxt("tape-meta", "2s poll · " + new Date().toISOString().slice(11, 19) + " UTC");
