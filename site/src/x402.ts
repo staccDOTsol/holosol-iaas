@@ -2303,7 +2303,7 @@ export async function loadSessionByToken(
       const maxAge = Math.max(
         1,
         Math.min(
-          3600,
+          10,
           Math.floor(((fresh.expiresAtMs ?? nowMs + 3600_000) - nowMs) / 1000) || 3600
         )
       );
@@ -7932,6 +7932,38 @@ async function serveRpcPost(
         { status: 502, headers: { "access-control-allow-origin": "*" } }
       );
     }
+  }
+
+  if (
+    pendingReservation &&
+    cachedBody !== null &&
+    upstreamOverride?.waitUntil &&
+    activeSession &&
+    !isTrialSession &&
+    !isDevTrial &&
+    !pendingFacilitatorSettle &&
+    usesLedger(env, activeSession.token) &&
+    activeSession.credits >= Math.max(reservedSessionCredits * 100, 20_000)
+  ) {
+    // Hot cache hits for a healthy balance can be answered as soon as the
+    // regional lease snapshot is decremented; the authoritative DO debit is
+    // still sent, just outside the response path. If it fails, drop the local
+    // snapshot so the next request reads the ledger again.
+    const inFlight = pendingReservation;
+    pendingReservation = null;
+    const token = activeSession.token;
+    activeSession.credits = Math.max(0, activeSession.credits - reservedSessionCredits);
+    activeSession.updatedAtMs = Date.now();
+    reservationApplied = true;
+    upstreamOverride.waitUntil(
+      inFlight
+        .then((ok) => {
+          if (!ok) runtime.sessions.delete(token);
+        })
+        .catch(() => {
+          runtime.sessions.delete(token);
+        })
+    );
   }
 
   if (pendingReservation) {
