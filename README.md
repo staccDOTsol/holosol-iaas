@@ -1,3 +1,9 @@
+<a href="https://fullstacc.fun"><img src="https://fullstacc.fun/hero.svg" alt="FullStacc Radio — Night Shift 24/7. Listen live." width="100%"></a>
+
+▶ **[Listen live — FullStacc Radio 24/7](https://fullstacc.fun)** · [Embed the player](https://fullstacc.fun/embed) · [Stream URL](https://fullstacc.fun/stream)
+
+---
+
 # Holosol IaaS: Day-1 x402 v2 Solana & 13-Chain EVM SuperRPC, Reth E8 Archive & 1-Click Cherry Bare Metal
 
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-staccdotsol-holosol-iaas-6913aed7/badge.svg)](https://www.tensorblock.co/mcp/servers/github-staccdotsol-holosol-iaas-6913aed7)
