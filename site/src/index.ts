@@ -1462,7 +1462,12 @@ async function computeFleetStats(env: Env, allowCache = true): Promise<FleetStat
       : 0;
 
   const extReqsPerHr = Number((unifiedExtReqs / rollingWindowHrs).toFixed(1));
-  const extChallenges402PerHr = Number((unifiedExtChallenges402 / rollingWindowHrs).toFixed(1));
+  // Node external_402s_60m counters are already a trailing-60-minute EVENT COUNT. Using them directly
+  // as 402s/hr (instead of multiplying the 15m rolling bucket by 4) prevents a 4x overstatement when
+  // the 15m delta is polluted by per-isolate cumulative state / node counter baselines.
+  const extChallenges402PerHr = Number(
+    (upstreamExt402s60m > 0 ? upstreamExt402s60m : unifiedExtChallenges402 / rollingWindowHrs).toFixed(1)
+  );
   const extChallenges402Rps = Number((extChallenges402PerHr / 3600).toFixed(3));
   const extPaidCallsPerHr = Number((unifiedExtPaidCalls / rollingWindowHrs).toFixed(1));
   const extRevUsdPerHr =

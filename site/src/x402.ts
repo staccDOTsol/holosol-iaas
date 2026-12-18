@@ -6205,14 +6205,14 @@ export async function handleRpcPost(
   // Prevents agent loops/scrapers from inflating paywall-hit rates with repeated getAccountInfo bursts.
   if (!hasAnyPaymentOrAuth && !hasExplicitTrialOptIn(request) && reqs.length > 0) {
     const rawClientUa = (request.headers.get("user-agent") || "").trim();
-    if (rawClientUa === "") {
+    if (rawClientUa === "" || /^(unknown|undefined|null)$/i.test(rawClientUa)) {
       return Response.json(
         {
           jsonrpc: "2.0",
           id: firstId,
           error: {
             code: -32029,
-            message: "User-Agent required for unauthenticated x402 probes. Use X-Holosol-Trial: 1 for 5 free reads/10m, a session token, or PAYMENT-SIGNATURE; no-UA getAccountInfo loops are rejected.",
+            message: "User-Agent required for unauthenticated x402 probes (empty or placeholder UA rejected). Use X-Holosol-Trial: 1 for 5 free reads/10m, a session token, or PAYMENT-SIGNATURE; no-UA getAccountInfo loops are rejected.",
           },
         },
         { status: 429, headers: { "cache-control": "no-store", "retry-after": "60", "access-control-allow-origin": "*" } }
