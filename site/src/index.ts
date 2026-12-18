@@ -4044,10 +4044,11 @@ async function routeRequest(
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
     const forceFresh = url.searchParams.get("fresh") === "1" && isArenaFleetAuthorized(request, env);
     const contextHint = url.searchParams.get("context")?.trim().toLowerCase() || "solana";
-    // Loop-breaker: sibling workers (torosol/starswar/surebets/etc) read cached Arena state only;
-    // normal clients still refresh through the bounded single-producer path.
-    const noFanout = isCatalogNoFanoutCaller(request);
-    const { snap, ctxObj } = await getLiveArenaSnapshot(env, forceFresh, { cacheOnly: noFanout });
+    // Loop-breaker: wares.json NEVER triggers an Arena refresh (unless explicitly authorized fresh=1).
+    // Every sibling worker (torosol/starswar/surebets/etc) reads wares.json while the Arena refresh
+    // is fetching that sibling; allowing a refresh here recursed into nested Arena refreshes and
+    // caused the 12s sibling timeouts. Only /api/x402/arena (or authorized fresh=1) refreshes.
+    const { snap, ctxObj } = await getLiveArenaSnapshot(env, forceFresh, { cacheOnly: true });
     const wares = buildDynamicWaresPayload(
       snap,
       ctxObj,
