@@ -3443,9 +3443,9 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false, opts: { cacheO
       if (rawSnap) {
         const parsed = JSON.parse(rawSnap) as { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> };
         const ageMs = typeof parsed?.savedAtMs === "number" ? nowMs - parsed.savedAtMs : Number.POSITIVE_INFINITY;
-        // Single-producer & circuit breaker: cacheOnly (wares.json / sibling workers) serves any KV snap < 60m old;
-        // normal callers serve < 5m old OR < 15m old while another isolate holds the 180s refresh lock.
-        const kvFresh = !forceFresh && (ageMs < (cacheOnly ? 60 * 60_000 : ARENA_CACHE_TTL_MS) || (Boolean(rawLock) && ageMs < 15 * 60_000));
+        // cacheOnly (wares.json / sibling workers) serves any KV snap < 60m old; normal callers
+        // refresh as soon as the 180s snapshot TTL expires (never let a stale lock keep old data).
+        const kvFresh = !forceFresh && ageMs < (cacheOnly ? 60 * 60_000 : ARENA_CACHE_TTL_MS);
         if (parsed?.snap && kvFresh) {
           if (edgeCache) {
             await edgeCache
