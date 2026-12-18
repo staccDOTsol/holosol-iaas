@@ -7,6 +7,11 @@ use std::collections::BTreeMap;
 /// Can be overridden via `HOLO_EVM_UPSTREAMS`.
 pub const DEFAULT_EVM_UPSTREAMS: &str = "elysium=https://rpc.montramarkets.xyz,base=https://mainnet.base.org,ethereum=https://ethereum-rpc.publicnode.com,hyperevm=https://rpc.hyperliquid.xyz/evm,arbitrum=https://arb1.arbitrum.io/rpc";
 
+/// More providers for batched reads, all of them already in the `holo-evm-archive` pools
+/// (`chain=url|url,...`). Ethereum and Polygon have no other public one that takes batches.
+/// Can be overridden via `HOLO_EVM_BATCH_PEERS`.
+pub const DEFAULT_EVM_BATCH_PEERS: &str = "arbitrum=https://arbitrum-one-rpc.publicnode.com,avalanche=https://api.avax.network/ext/bc/C/rpc,base=https://mainnet.base.org,bnb=https://bsc-dataseed.binance.org|https://bsc-dataseed1.defibit.io,hyperevm=https://rpc.hyperlend.finance,monad=https://rpc1.monad.xyz|https://rpc3.monad.xyz,optimism=https://mainnet.optimism.io,robinhood=https://robinhood-rpc.publicnode.com,sei=https://sei-evm-rpc.publicnode.com,xlayer=https://xlayerrpc.okx.com|https://rpc.xlayer.tech";
+
 /// Supported chains for 1-click dedicated Cherry bare-metal node provisioning (`POST /x402/nodes`).
 pub const SUPPORTED_DEDICATED_CHAINS: &[&str] = &[
     "solana",
@@ -216,13 +221,35 @@ pub fn parse_evm_upstreams(spec: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// Returns the well-known EIP-155 chain ID for built-in EVM chain slugs.
-pub fn known_evm_chain_id(chain: &str) -> Option<u64> {
+/// Normalizes EVM chain slug aliases (`4663` -> `robinhood`, `bsc` -> `bnb`, etc.).
+pub fn normalize_evm_chain_slug(chain: &str) -> String {
     match chain.trim().to_ascii_lowercase().as_str() {
+        "4663" => "robinhood".to_string(),
+        "bsc" => "bnb".to_string(),
+        "eth" => "ethereum".to_string(),
+        "arb" => "arbitrum".to_string(),
+        "op" => "optimism".to_string(),
+        "avax" => "avalanche".to_string(),
+        "matic" => "polygon".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns the well-known EIP-155 chain ID for all 13 built-in EVM chain slugs (+ aliases).
+pub fn known_evm_chain_id(chain: &str) -> Option<u64> {
+    match normalize_evm_chain_slug(chain).as_str() {
         "ethereum" => Some(1),
+        "optimism" => Some(10),
+        "bnb" => Some(56),
+        "polygon" => Some(137),
+        "monad" => Some(143),
+        "xlayer" => Some(196),
+        "hyperevm" => Some(999),
+        "sei" => Some(1329),
+        "robinhood" => Some(4663),
         "base" => Some(8453),
         "arbitrum" => Some(42161),
-        "hyperevm" => Some(999),
+        "avalanche" => Some(43114),
         "elysium" => Some(99901),
         _ => None,
     }
@@ -234,7 +261,7 @@ pub fn evm_pricing_menu_json(micro_usdc_per_credit: u64, lamports_per_credit: u6
         "x402Version": 2,
         "microUsdcPerCredit": micro_usdc_per_credit,
         "lamportsPerCredit": lamports_per_credit,
-        "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor(resp_bytes / 131072) + floor(exec_us / 25000), 1, 500)",
+        "dynamicCostFormula": "cache_hit ? 1 : clamp(admission_floor + floor((req_bytes + resp_bytes) / 131072) + floor(exec_us / 25000), 1, 500)",
         "admissionFloors": {
             "eth_blockNumber": 1,
             "eth_gasPrice": 1,

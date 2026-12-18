@@ -862,8 +862,10 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "futures-util",
  "hex",
  "lz4_flex",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -893,6 +895,7 @@ dependencies = [
  "hmac",
  "holo-common",
  "http",
+ "http-body",
  "moka",
  "prost",
  "protoc-bin-vendored",
@@ -3151,13 +3154,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "proc-macro2"
-version = "1.0.79"
-source = "git+https://github.com/dtolnay/proc-macro2?rev=1.0.79#4ba4ab1ec52d9e8286826a898430683ba002a002"
-
-[[patch.unused]]
-name = "quote"
-version = "1.0.35"
-source = "git+https://github.com/dtolnay/quote?rev=1.0.35#b01743f24cb5b19f96a3eac6bce0e7aee10f6199"

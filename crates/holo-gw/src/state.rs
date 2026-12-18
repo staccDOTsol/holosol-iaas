@@ -1,4 +1,4 @@
-use crate::{config::GwConfig, stream_hub::{RAM_RING_CAPACITY_SLOTS, StreamHub}};
+use crate::{config::GwConfig, stream_hub::StreamHub, wares::WaresCache};
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures_util::future::join_all;
@@ -74,12 +74,61 @@ pub struct VoucherChannelState {
     pub latest_voucher: BatchVoucher,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchivalTier {
+    /// Self-hosted Old Faithful (`faithful-cli rpc`): supports block/tx/blockTime/blocks/gsfa,
+    /// does NOT natively support `getSignatureStatuses` or default-build `jsonParsed`.
+    OldFaithful,
+    /// Full Solana JSON-RPC archival fallback (e.g. archival Cherry node or Helius): supports all 6 methods.
+    FullArchivalFallback,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchivalProvider {
+    pub tier: ArchivalTier,
+    pub label: &'static str,
+    pub url: String,
+}
+
+impl ArchivalProvider {
+    /// Returns whether this archival provider can natively serve `req` without a guaranteed-failing hop.
+    pub fn supports_request(&self, req: &holo_common::rpc::JsonRpcRequest) -> bool {
+        match self.tier {
+            ArchivalTier::FullArchivalFallback => true,
+            ArchivalTier::OldFaithful => {
+                // Upstream yellowstone-faithful@fe631879 has no getSignatureStatuses handler
+                if req.method == "getSignatureStatuses" {
+                    return false;
+                }
+                // Default Go builds of faithful-cli lack jsonParsed support unless built with jsonParsed-linux
+                if matches!(req.method.as_str(), "getTransaction" | "getBlock") {
+                    let encoding = req
+                        .params
+                        .as_array()
+                        .and_then(|a| a.get(1))
+                        .and_then(|cfg| cfg.get("encoding"))
+                        .and_then(|e| e.as_str());
+                    if encoding == Some("jsonParsed") {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// How long a probed `firstAvailableBlock` boundary is considered fresh before triggering safety refresh.
+pub const FIRST_AVAILABLE_BLOCK_MAX_AGE: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct LeafHealth {
     pub http_url: String,
     pub ws_url: String,
     pub healthy: bool,
     pub slot: u64,
+    pub first_available_block: Option<u64>,
+    pub first_available_block_checked_at: Option<Instant>,
     pub last_rtt_ms: u64,
     pub last_checked: Instant,
 }
@@ -94,6 +143,7 @@ pub struct WsTicket {
 pub struct CachedRpcBody {
     pub body: bytes::Bytes,
     pub expires_at: Instant,
+    pub stale_until: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -106,9 +156,12 @@ pub struct GwMetrics {
     pub total_plane1_leaf: AtomicU64,
     pub total_plane2_indexer: AtomicU64,
     pub total_plane3_archive: AtomicU64,
+    pub archival_overflow_requests_total: AtomicU64,
+    pub archival_overflow_hits_total: AtomicU64,
     pub total_plane4_sendtx: AtomicU64,
     pub total_evm_requests: AtomicU64,
     pub total_evm_cache_hits: AtomicU64,
+    pub total_evm_local_hits: AtomicU64,
     pub total_credits_spent: AtomicU64,
     pub x402_usdc_micro_settled: AtomicU64,
     pub x402_sol_lamports_settled: AtomicU64,
@@ -176,12 +229,40 @@ pub struct PeerSyncPayload {
     pub dedicated_nodes: Vec<DedicatedNodeRecord>,
 }
 
+/// Batch behaviour learned from one EVM provider.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvmBatchLimit {
+    /// How many of the batch sizes, largest first, it has refused
+    pub refused: usize,
+    /// Rate limited until then
+    pub rest_until: Option<Instant>,
+    /// Rests in a row
+    pub rests: u32,
+}
+
+impl EvmBatchLimit {
+    pub fn is_resting(&self) -> bool {
+        self.rest_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Leaves the provider alone for `base`, and twice as long each time it is still limited afterwards.
+    pub fn rest(&mut self, base: Duration) {
+        if !self.is_resting() {
+            self.rest_until = Some(Instant::now() + base * (1 << self.rests.min(3)));
+            self.rests += 1;
+        }
+    }
+}
+
 pub struct AppState {
     pub cfg: GwConfig,
     pub http: Client,
     pub fee_payer_key: SigningKey,
     pub fee_payer_pubkey: String,
     pub tenants: DashMap<String, TenantRecord>,
+    pub app_usage: crate::app_usage::AppUsage,
+    /// Credits drawn from keys sold on holosol.xyz
+    pub site_keys: crate::site_keys::SiteKeys,
     /// Grow-only CRDT set of idempotent credit grants (`grant_id -> CreditGrant`)
     pub credit_grants: DashMap<String, CreditGrant>,
     /// Per-node G-Counter spend ledger (`api_key -> { node_id -> credits_spent }`)
@@ -199,14 +280,35 @@ pub struct AppState {
     /// Live health + slot lag of Plane 1 shared leaves
     pub leaf_health: DashMap<usize, LeafHealth>,
     pub rr_counter: AtomicUsize,
-    /// Short-TTL cache for safe read-only JSON-RPC responses
+    /// Pre-parsed, deduplicated archival overflow providers (parsed once at startup; zero per-request alloc)
+    pub archival_providers: Vec<ArchivalProvider>,
+    /// Answers from archival providers. Old history does not change, so repeat polls stay off the providers.
+    pub archival_cache: Cache<String, CachedRpcBody>,
+    /// Caps archival calls in flight, so a burst of misses cannot flood a provider
+    pub archival_permits: tokio::sync::Semaphore,
+    /// Short-TTL + stale-while-revalidate cache for safe read-only JSON-RPC responses
     pub response_cache: Cache<String, CachedRpcBody>,
+    /// Upstreams to leave alone for a while (`url`, or `url#method` for a per-method rate limit)
+    pub indexer_cooldowns: DashMap<String, Instant>,
+    /// In-flight singleflight coalescer for identical Plane 2 scan queries (`cache_key -> broadcast`)
+    pub inflight_scans: DashMap<String, tokio::sync::broadcast::Sender<bytes::Bytes>>,
+    /// Lets scans that waited out a rate limit through a few at a time, so they do not trip it again
+    pub indexer_queue: tokio::sync::Semaphore,
     /// Configured multi-chain EVM upstreams (`chain -> rpc_url`)
     pub evm_upstreams: BTreeMap<String, String>,
+    /// More providers per chain for batched EVM reads
+    pub evm_batch_peers: BTreeMap<String, Vec<String>>,
+    /// What each EVM provider has shown it accepts, keyed by URL
+    pub evm_batch_limits: DashMap<String, EvmBatchLimit>,
+    /// EVM chain slugs owned locally by this shard's `holo-evm-archive`
+    pub evm_local_chains: HashSet<String>,
+    /// Cached latest JSON snapshot from local `holo-evm-archive` `/stats`
+    pub evm_archive_stats: Mutex<Option<Value>>,
     /// Short-TTL & finalized-TTL cache for multi-chain EVM JSON-RPC responses
     pub evm_response_cache: Cache<String, CachedRpcBody>,
     pub metrics: GwMetrics,
     pub stream_hub: Arc<StreamHub>,
+    pub wares: Arc<WaresCache>,
 }
 
 fn default_zero_str() -> String {
@@ -232,6 +334,10 @@ struct PersistedMetrics {
     total_plane2_indexer: u64,
     #[serde(default)]
     total_plane3_archive: u64,
+    #[serde(default)]
+    archival_overflow_requests_total: u64,
+    #[serde(default)]
+    archival_overflow_hits_total: u64,
     #[serde(default)]
     total_plane4_sendtx: u64,
     #[serde(default)]
@@ -285,25 +391,41 @@ impl AppState {
 
         let http = Client::builder()
             .pool_max_idle_per_host(64)
+            // Keep upstream/TLS connections alive across 120s benchmark/probe gaps
+            // instead of re-handshaking on every request.
+            .pool_idle_timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(3))
             .tcp_nodelay(true)
             .timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client");
 
         let response_cache = Cache::builder()
-            .max_capacity(50_000)
+            .max_capacity(10_000)
             .time_to_live(Duration::from_secs(65))
             .build();
 
         let evm_response_cache = Cache::builder()
-            .max_capacity(50_000)
+            .max_capacity(10_000)
             .time_to_live(Duration::from_secs(65))
             .build();
         let evm_upstreams = cfg.parsed_evm_upstreams();
+        let evm_batch_peers = cfg.parsed_evm_batch_peers();
+        let evm_local_chains: HashSet<String> = cfg
+            .evm_local_chains
+            .iter()
+            .map(|s| holo_common::evm::normalize_evm_chain_slug(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let archival_providers = Self::build_archival_providers(&cfg);
         let now_unix = chrono::Utc::now().timestamp();
         let metrics = GwMetrics::default();
         metrics.started_at_unix.store(now_unix, Ordering::Relaxed);
-        let stream_hub = StreamHub::new(cfg.node_id.clone(), cfg.node_region_label(), RAM_RING_CAPACITY_SLOTS);
+        let stream_hub = StreamHub::new(
+            cfg.node_id.clone(),
+            cfg.node_region_label(),
+            cfg.stream_ring_slots.max(1),
+        );
 
         let state = Arc::new(Self {
             cfg: cfg.clone(),
@@ -311,6 +433,8 @@ impl AppState {
             fee_payer_key,
             fee_payer_pubkey,
             tenants: DashMap::new(),
+            app_usage: Default::default(),
+            site_keys: Default::default(),
             credit_grants: DashMap::new(),
             spend_by_node: DashMap::new(),
             wallet_to_key: DashMap::new(),
@@ -320,11 +444,26 @@ impl AppState {
             dedicated_nodes: DashMap::new(),
             leaf_health: DashMap::new(),
             rr_counter: AtomicUsize::new(0),
+            archival_providers,
+            archival_cache: Cache::builder()
+                .weigher(|k: &String, v: &CachedRpcBody| (k.len() + v.body.len()) as u32)
+                .max_capacity(64 * 1024 * 1024)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+            archival_permits: tokio::sync::Semaphore::new(16),
             response_cache,
+            indexer_cooldowns: DashMap::new(),
+            inflight_scans: DashMap::new(),
+            indexer_queue: tokio::sync::Semaphore::new(2),
             evm_upstreams,
+            evm_batch_peers,
+            evm_batch_limits: DashMap::new(),
+            evm_local_chains,
+            evm_archive_stats: Mutex::new(None),
             evm_response_cache,
             metrics,
             stream_hub,
+            wares: Arc::new(WaresCache::new_default()),
         });
 
         // Initialize leaf health slots
@@ -341,6 +480,8 @@ impl AppState {
                     ws_url,
                     healthy: true,
                     slot: 0,
+                    first_available_block: None,
+                    first_available_block_checked_at: None,
                     last_rtt_ms: 0,
                     last_checked: Instant::now(),
                 },
@@ -487,6 +628,12 @@ impl AppState {
                         .total_plane3_archive
                         .store(m.total_plane3_archive, Ordering::Relaxed);
                     self.metrics
+                        .archival_overflow_requests_total
+                        .store(m.archival_overflow_requests_total, Ordering::Relaxed);
+                    self.metrics
+                        .archival_overflow_hits_total
+                        .store(m.archival_overflow_hits_total, Ordering::Relaxed);
+                    self.metrics
                         .total_plane4_sendtx
                         .store(m.total_plane4_sendtx, Ordering::Relaxed);
                     self.metrics
@@ -604,6 +751,10 @@ impl AppState {
             total_plane1_leaf: m.total_plane1_leaf.load(Ordering::Relaxed),
             total_plane2_indexer: m.total_plane2_indexer.load(Ordering::Relaxed),
             total_plane3_archive: m.total_plane3_archive.load(Ordering::Relaxed),
+            archival_overflow_requests_total: m
+                .archival_overflow_requests_total
+                .load(Ordering::Relaxed),
+            archival_overflow_hits_total: m.archival_overflow_hits_total.load(Ordering::Relaxed),
             total_plane4_sendtx: m.total_plane4_sendtx.load(Ordering::Relaxed),
             total_evm_requests: m.total_evm_requests.load(Ordering::Relaxed),
             total_evm_cache_hits: m.total_evm_cache_hits.load(Ordering::Relaxed),
@@ -832,6 +983,7 @@ impl AppState {
         self.metrics
             .total_credits_spent
             .fetch_add(cost, Ordering::Relaxed);
+        self.site_keys.after_debit(api_key, rem);
         Ok(rem)
     }
 
@@ -1182,6 +1334,33 @@ impl AppState {
         candidates[idx].clone()
     }
 
+    /// Returns ordered leaf URLs (primary healthy leaf first, followed by remaining configured leaves)
+    /// so `router.rs` can immediately fail over on HTTP 429 / 5xx without dropping a single call.
+    pub fn leaf_http_failover_chain(&self, api_key: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.pick_leaf_http(api_key);
+        out.push(primary.clone());
+        let mut healthy_others: Vec<(usize, String)> = self
+            .leaf_health
+            .iter()
+            .filter(|e| e.healthy && e.http_url != primary)
+            .map(|e| (*e.key(), e.http_url.clone()))
+            .collect();
+        healthy_others.sort_by_key(|(idx, _)| *idx);
+        for (_, u) in healthy_others {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        for u in &self.cfg.leaf_urls {
+            let trimmed = u.trim().to_string();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
     pub fn pick_leaf_ws(&self, api_key: Option<&str>) -> String {
         if let Some(k) = api_key
             && let Some(rec) = self.tenants.get(k)
@@ -1230,12 +1409,89 @@ impl AppState {
         self.evm_upstreams.get(chain).cloned()
     }
 
-    /// Probes every configured Plane 1 Solana leaf via `getHealth` AND `getSlot` concurrently.
+    /// Parses and deduplicates archival overflow endpoints once at startup, rejecting
+    /// duplicates and self-references to leaves or the public gateway URL.
+    ///
+    /// Full-history fallbacks are tried in order. When none are set, the indexer fallbacks are used, so a
+    /// node never answers from its own pruned ledger alone.
+    fn build_archival_providers(cfg: &GwConfig) -> Vec<ArchivalProvider> {
+        let mut forbidden: HashSet<String> = HashSet::new();
+        for leaf in &cfg.leaf_urls {
+            forbidden.insert(crate::config::normalize_endpoint_identity(leaf));
+        }
+        forbidden.insert(crate::config::normalize_endpoint_identity(&cfg.public_url));
+
+        let mut providers = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let full_fallbacks = if cfg.archival_fallback_rpc_url.iter().any(|u| !u.trim().is_empty()) {
+            &cfg.archival_fallback_rpc_url
+        } else {
+            &cfg.indexer_fallback_urls
+        };
+        let candidates = cfg
+            .old_faithful_rpc_url
+            .iter()
+            .map(|u| (ArchivalTier::OldFaithful, "old-faithful", u))
+            .chain(
+                full_fallbacks
+                    .iter()
+                    .map(|u| (ArchivalTier::FullArchivalFallback, "archival-fallback", u)),
+            );
+        for (tier, label, raw) in candidates {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = crate::config::normalize_endpoint_identity(trimmed);
+            if forbidden.contains(&norm) {
+                warn!(
+                    tier = label,
+                    endpoint = %crate::config::redact_rpc_url(trimmed),
+                    "ignoring archival overflow URL that points back at a leaf or this gateway"
+                );
+                continue;
+            }
+            if seen.insert(norm) {
+                providers.push(ArchivalProvider {
+                    tier,
+                    label,
+                    url: trimmed.to_string(),
+                });
+            }
+        }
+        providers
+    }
+
+    /// Returns a FRESH `firstAvailableBlock` for `leaf_http_url` (expires after `FIRST_AVAILABLE_BLOCK_MAX_AGE`).
+    pub fn leaf_first_available_block(&self, leaf_http_url: &str) -> Option<u64> {
+        self.leaf_health
+            .iter()
+            .find(|e| e.http_url == leaf_http_url)
+            .and_then(|e| {
+                let checked = e.first_available_block_checked_at?;
+                if checked.elapsed() <= FIRST_AVAILABLE_BLOCK_MAX_AGE {
+                    e.first_available_block
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Returns the last observed healthy slot tip for `leaf_http_url` (if > 0).
+    pub fn leaf_slot(&self, leaf_http_url: &str) -> Option<u64> {
+        self.leaf_health
+            .iter()
+            .find(|e| e.http_url == leaf_http_url && e.healthy && e.slot > 0)
+            .map(|e| e.slot)
+    }
+
+    /// Probes every configured Plane 1 Solana leaf via `getHealth`, `getSlot`, and `getFirstAvailableBlock` concurrently.
     /// Marks a leaf `healthy = true` ONLY when `getHealth` returns `"ok"` AND its slot lag
     /// relative to the highest observed leaf slot is `<= max_slot_lag`.
     pub async fn probe_leaves_once(&self) {
         let slot_body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
         let health_body = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"getHealth"});
+        let fab_body = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"getFirstAvailableBlock"});
         // Probe every leaf concurrently: with a 200ms cadence a sequential sweep (3s timeout each)
         // would let one hung leaf stall the loop, and slots read seconds apart would make the
         // earlier-probed leaves look lagging against max_slot and get drained.
@@ -1243,9 +1499,10 @@ impl AppState {
         let probes = self.cfg.leaf_urls.iter().cloned().enumerate().map(|(i, url)| {
             let health_body = &health_body;
             let slot_body = &slot_body;
+            let fab_body = &fab_body;
             async move {
                 let t0 = Instant::now();
-                let (health_res, slot_res) = tokio::join!(
+                let (health_res, slot_res, fab_res) = tokio::join!(
                     self.http
                         .post(&url)
                         .timeout(probe_timeout)
@@ -1255,6 +1512,11 @@ impl AppState {
                         .post(&url)
                         .timeout(probe_timeout)
                         .json(slot_body)
+                        .send(),
+                    self.http
+                        .post(&url)
+                        .timeout(probe_timeout)
+                        .json(fab_body)
                         .send(),
                 );
                 let rtt = t0.elapsed().as_millis() as u64;
@@ -1282,23 +1544,43 @@ impl AppState {
                     _ => None,
                 };
 
-                (i, health_ok, slot_opt, rtt)
+                let fab_opt = match fab_res {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("result").and_then(|s| s.as_u64())),
+                    _ => None,
+                };
+
+                (i, health_ok, slot_opt, fab_opt, rtt)
             }
         });
-        let results: Vec<(usize, bool, Option<u64>, u64)> = join_all(probes).await;
+        let results: Vec<(usize, bool, Option<u64>, Option<u64>, u64)> = join_all(probes).await;
 
         let max_slot = results
             .iter()
-            .filter_map(|(_, _, slot, _)| *slot)
+            .filter_map(|(_, _, slot, _, _)| *slot)
             .max()
             .unwrap_or(0);
 
-        for (i, health_ok, slot_opt, rtt) in results {
+        for (i, health_ok, slot_opt, fab_opt, rtt) in results {
             if let Some(mut h) = self.leaf_health.get_mut(&i) {
                 h.last_checked = Instant::now();
                 h.last_rtt_ms = rtt;
                 if let Some(slot) = slot_opt {
                     h.slot = slot;
+                }
+                if let Some(fab) = fab_opt {
+                    h.first_available_block = Some(fab);
+                    h.first_available_block_checked_at = Some(Instant::now());
+                } else if h
+                    .first_available_block_checked_at
+                    .map(|t| t.elapsed() > FIRST_AVAILABLE_BLOCK_MAX_AGE)
+                    .unwrap_or(false)
+                {
+                    h.first_available_block = None;
+                    h.first_available_block_checked_at = None;
                 }
                 let lag_ok = match slot_opt {
                     Some(slot) => {
@@ -1311,8 +1593,50 @@ impl AppState {
         }
     }
 
+    /// Polls local `holo-evm-archive` `/stats` so `GET /metrics` exposes live E8 shard telemetry.
+    pub async fn probe_evm_archive_stats_once(&self) {
+        let Some(ref base) = self.cfg.evm_archive_url else {
+            return;
+        };
+        let url = format!("{}/stats", base.trim_end_matches('/'));
+        if let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+            && let Ok(mut guard) = self.evm_archive_stats.lock()
+        {
+            *guard = Some(val);
+        }
+    }
+
+    pub fn evm_archive_stats_snapshot(&self) -> Option<Value> {
+        self.evm_archive_stats
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns whether `chain` is supported either locally on this shard's `holo-evm-archive`
+    /// or via configured `HOLO_EVM_UPSTREAMS`.
+    pub fn supports_evm_chain(&self, chain: &str) -> bool {
+        self.evm_local_chains.contains(chain) || self.evm_upstreams.contains_key(chain)
+    }
+
+    pub fn supported_evm_chains(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = self.evm_upstreams.keys().cloned().collect();
+        for c in &self.evm_local_chains {
+            set.insert(c.clone());
+        }
+        set.into_iter().collect()
+    }
+
     /// Background task: probes every Plane 1 leaf every 200ms (~1 fast slot) for `getHealth` + `getSlot`
-    /// & drains lagging nodes (> max_slot_lag). Flushes metrics + tenant snapshot every 30s.
+    /// & drains lagging nodes (> max_slot_lag). Also polls local `holo-evm-archive` stats every 4s
+    /// and flushes metrics + tenant snapshot every 30s.
     pub fn spawn_health_loop(self: Arc<Self>) {
         tokio::spawn(async move {
             // Fixed-rate ticks (not sleep-after-probe) so cadence stays 200ms regardless of probe RTT,
@@ -1320,9 +1644,14 @@ impl AppState {
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_snapshot = Instant::now();
+            let mut ticks: u64 = 0;
             loop {
                 tick.tick().await;
                 self.probe_leaves_once().await;
+                if ticks.is_multiple_of(20) {
+                    self.probe_evm_archive_stats_once().await;
+                }
+                ticks = ticks.wrapping_add(1);
                 if last_snapshot.elapsed() >= Duration::from_secs(30) {
                     self.save_snapshot();
                     last_snapshot = Instant::now();

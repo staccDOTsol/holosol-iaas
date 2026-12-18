@@ -59,8 +59,9 @@ You can check the real receipt and drag the calculator live at https://holosol.x
 
 Two Cherry Servers AMD Threadripper PRO nodes running behind https://rpc.holosol.xyz with live per-node slots, requests, revenue, and exact hourly server burn streaming publicly at https://holosol.xyz/api/fleet-stats:
 
-- holosol-eu-1 (SE-Stockholm, eu1.holosol.xyz): 24c/48t Threadripper PRO, 503 GiB RAM, 3.5 TB NVMe E8-LZ4 archive (€2.011/hr)
-- holosol-fra-1 (DE-Frankfurt, fra1.holosol.xyz): 32c/64t Threadripper PRO, 754 GiB RAM, 10 TB NVMe, full in-RAM AccountsDB index (€2.567/hr)
+- holosol-lt-1 (LT-Siauliai, lt1.holosol.xyz): dedicated bare-metal Solana RPC + FTL + E8 EVM Shard B (€0.2652/hr)
+- holosol-chi-1 (US-Chicago, chi1.holosol.xyz): Ryzen 7700X, 64 GiB RAM, 2 TB NVMe Agave + 10G snapshots + E8 EVM Shard A (€0.3264/hr)
+- holosol-fra-1 (DE-Frankfurt, STANDBY): promotes automatically at 100% break-even (eu1 retired)
 - Total live fleet burn: €4.578/hr (€109.87/day) — zero VC subsidy theater, every euro of metal burn shown side-by-side with live x402 revenue.
 
 Verified live Solana mainnet receipts on holosol-fra-1 (cold boot -> live mainnet tip in 17 minutes; rpc.holosol.xyz routing 100% to live tip right now):

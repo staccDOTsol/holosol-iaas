@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "holosol-x402"
+version = "0.1.0"
+description = "Drop-in Holosol x402 v2 SuperRPC adapters for requests (web3.py) and httpx (solana-py)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+requests = ["requests>=2.31"]
+httpx = ["httpx>=0.27"]
+all = ["requests>=2.31", "httpx>=0.27"]
+
+[tool.setuptools]
+py-modules = ["holosol_x402"]

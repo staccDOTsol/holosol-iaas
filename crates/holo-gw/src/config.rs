@@ -20,6 +20,23 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_GRPC_PUBLIC_URL", default_value = "https://grpc.holosol.xyz")]
     pub grpc_public_url: String,
 
+    /// Yellowstone gRPC plugin on our own validator. When set, every `geyser.Geyser` call is metered and
+    /// passed to it; when unset, the smaller built-in stream answers. Must be in HOLO_OWNED_UPSTREAMS.
+    #[arg(long, env = "HOLO_GRPC_UPSTREAM")]
+    pub grpc_upstream: Option<String>,
+
+    /// Servers we run ourselves, as `host:port` or URLs. Loopback ports must be listed too.
+    #[arg(long, env = "HOLO_OWNED_UPSTREAMS", value_delimiter = ',')]
+    pub owned_upstreams: Vec<String>,
+
+    /// Site endpoint that moves credits from a holosol.xyz key to this server. Needs HOLO_FLEET_TOKEN.
+    #[arg(long, env = "HOLO_SESSION_DRAW_URL")]
+    pub session_draw_url: Option<String>,
+
+    /// Lanes that may only use HOLO_OWNED_UPSTREAMS: `solana`, `evm`
+    #[arg(long, env = "HOLO_OWNED_ONLY", value_delimiter = ',')]
+    pub owned_only: Vec<String>,
+
     /// Optional explicit region label (e.g. "eu-frankfurt", "eu-stockholm"); inferred from node_id if unset
     #[arg(long, env = "HOLO_NODE_REGION")]
     pub node_region: Option<String>,
@@ -40,9 +57,33 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_INDEXER_URL", default_value = "http://127.0.0.1:8891")]
     pub indexer_url: String,
 
+    /// Comma-separated Plane 2 GPA/indexer failover URLs (used automatically on 429/5xx)
+    #[arg(
+        long,
+        env = "HOLO_INDEXER_FALLBACK_URLS",
+        value_delimiter = ',',
+        default_value = "https://api.mainnet-beta.solana.com"
+    )]
+    pub indexer_fallback_urls: Vec<String>,
+
     /// Optional separate Plane 3 E8 Archive URL (defaults to indexer_url)
     #[arg(long, env = "HOLO_ARCHIVE_URL")]
     pub archive_url: Option<String>,
+
+    /// Optional dedicated Old Faithful full-history Solana RPC endpoint tried first on pruned archival misses
+    #[arg(long, env = "OLD_FAITHFUL_RPC_URL", hide_env_values = true)]
+    pub old_faithful_rpc_url: Option<String>,
+
+    /// Seconds a request may queue for a rate-limited upstream: one full 10 s window, and less than the
+    /// 12 s after which common clients give up. Set 0 on a node that serves as another node's leaf, so
+    /// the node facing the client does the waiting.
+    #[arg(long, env = "HOLO_UPSTREAM_WAIT_SECS", default_value_t = 11)]
+    pub upstream_wait_secs: u64,
+
+    /// Comma-separated full-history RPC endpoints, tried in order when the leaf has pruned the answer
+    /// (defaults to the indexer fallbacks)
+    #[arg(long, env = "ARCHIVAL_FALLBACK_RPC_URL", value_delimiter = ',', hide_env_values = true)]
+    pub archival_fallback_rpc_url: Vec<String>,
 
     /// Optional upstream SWQoS / Jito / Sender endpoints for Plane 4 sendTransaction fanout
     #[arg(long, env = "HOLO_SENDTX_FANOUT_URLS", value_delimiter = ',')]
@@ -61,11 +102,11 @@ pub struct GwConfig {
     pub usdc_mint: String,
 
     /// Solana USDC ATA receiving x402 payments
-    #[arg(long, env = "HOLO_PAY_TO_USDC", default_value = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv")]
+    #[arg(long, env = "HOLO_PAY_TO_USDC", default_value = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth")]
     pub pay_to_usdc: String,
 
     /// Solana native SOL pubkey receiving x402 SOL payments
-    #[arg(long, env = "HOLO_PAY_TO_SOL", default_value = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv")]
+    #[arg(long, env = "HOLO_PAY_TO_SOL", default_value = "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth")]
     pub pay_to_sol: String,
 
     /// Solana on-chain holo-escrow program ID for batch-settlement vouchers
@@ -74,7 +115,7 @@ pub struct GwConfig {
 
     /// Hex-encoded 32-byte Ed25519 seed for gateway feePayer sponsorship & ticket HMAC
     /// (generated ephemerally if omitted; set explicitly in production!)
-    #[arg(long, env = "HOLO_FEE_PAYER_SEED_HEX")]
+    #[arg(long, env = "HOLO_FEE_PAYER_SEED_HEX", hide_env_values = true)]
     pub fee_payer_seed_hex: Option<String>,
 
     /// Elysium CAIP-2 network for NOFLOWERS ERC-20 x402 rail
@@ -93,16 +134,29 @@ pub struct GwConfig {
     )]
     pub evm_upstreams: String,
 
-    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for historical fallback
+    /// More providers for batched EVM reads, tried in order when the upstream above is rate limited or
+    /// refuses the batch: `chain=url|url,chain2=url`
+    #[arg(
+        long,
+        env = "HOLO_EVM_BATCH_PEERS",
+        default_value = holo_common::evm::DEFAULT_EVM_BATCH_PEERS
+    )]
+    pub evm_batch_peers: String,
+
+    /// Optional Holosol E8 EVM archive HTTP URL (`holo-evm-archive`) for local-first serving & historical fallback
     #[arg(long, env = "HOLO_EVM_ARCHIVE_URL")]
     pub evm_archive_url: Option<String>,
+
+    /// Comma-separated EVM chain slugs owned locally by this shard's `holo-evm-archive`
+    #[arg(long, env = "HOLO_EVM_LOCAL_CHAINS", value_delimiter = ',')]
+    pub evm_local_chains: Vec<String>,
 
     /// NOFLOWERS ERC-20 contract address on Elysium (99901)
     #[arg(long, env = "HOLO_NOFLOWERS_TOKEN", default_value = NOFLOWERS_TOKEN_ADDRESS)]
     pub noflowers_token: String,
 
     /// EVM treasury address receiving NOFLOWERS x402 payments
-    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x000000000000000000000000000000000000dEaD")]
+    #[arg(long, env = "HOLO_PAY_TO_EVM", default_value = "0x8A193833B5a78dB53E70e3a4a4f9bbb5975F3FC1")]
     pub pay_to_evm: String,
 
     /// Price per credit in micro-USDC (1e-6 USDC). Default: 5 = $0.000005/credit ($5 / 1M credits)
@@ -126,15 +180,20 @@ pub struct GwConfig {
     pub dedicated_node_micro_usdc: u64,
 
     /// Pre-seeded API keys in format `key1:credits1,key2:credits2` (for internal apps like torosol.fun)
-    #[arg(long, env = "HOLO_BOOTSTRAP_API_KEYS", value_delimiter = ',')]
+    #[arg(long, env = "HOLO_BOOTSTRAP_API_KEYS", value_delimiter = ',', hide_env_values = true)]
     pub bootstrap_api_keys: Vec<String>,
 
     /// Admin bearer secret for minting/topping up API keys or inspecting fleet state
-    #[arg(long, env = "HOLO_ADMIN_SECRET", default_value = "holosol-dev-admin")]
+    #[arg(long, env = "HOLO_ADMIN_SECRET", default_value = "holosol-dev-admin", hide_env_values = true)]
     pub admin_secret: String,
 
+    /// Bearer token for trusted first-party apps (e.g. the FTL server) to charge prepaid sessions
+    /// via POST /x402/session/charge. Endpoint is disabled (404) when unset, empty or whitespace.
+    #[arg(long, env = "HOLOSOL_APP_CHARGE_TOKEN")]
+    pub app_charge_token: Option<String>,
+
     /// Cherry Servers API token (enables live 1-click POST /x402/nodes bare-metal provisioning)
-    #[arg(long, env = "CHERRY_AUTH_TOKEN")]
+    #[arg(long, env = "CHERRY_AUTH_TOKEN", hide_env_values = true)]
     pub cherry_auth_token: Option<String>,
 
     /// Cherry Servers Project ID for 1-click deployments
@@ -164,6 +223,34 @@ pub struct GwConfig {
     /// Hourly hardware burn rate for this node in EUR (exposed via `GET /metrics` for fleet P&L)
     #[arg(long, env = "HOLO_NODE_HOURLY_BURN_EUR", default_value_t = 0.0)]
     pub node_hourly_burn_eur: f64,
+
+    /// Max slots retained in the hot in-RAM stream replay ring (bounded for 64 GiB Agave co-residency)
+    #[arg(long, env = "HOLO_STREAM_RING_SLOTS", default_value_t = crate::stream_hub::RAM_RING_CAPACITY_SLOTS)]
+    pub stream_ring_slots: usize,
+
+    /// Optional internal fleet bypass token (serves local-Agave-first RPC & snapshots with X-Holosol-Caller: stacc-fleet)
+    #[arg(long, env = "HOLO_FLEET_TOKEN")]
+    pub fleet_token: Option<String>,
+
+    /// Local directory holding compact Solana mainnet snapshot archives (`snapshot-*.tar.zst`)
+    #[arg(long, env = "HOLO_SNAPSHOTS_DIR", default_value = "/mnt/ledger/snapshots")]
+    pub snapshots_dir: String,
+
+    /// Local path to Solana mainnet `genesis.tar.bz2`
+    #[arg(long, env = "HOLO_GENESIS_PATH", default_value = "/mnt/ledger/ledger/genesis.tar.bz2")]
+    pub genesis_path: String,
+
+    /// Optional 302 redirect target for `/genesis.tar.bz2` on gateway-only nodes without a local ledger
+    #[arg(long, env = "HOLO_GENESIS_FALLBACK_URL")]
+    pub genesis_fallback_url: Option<String>,
+
+    /// Credits charged per full mainnet snapshot download (default: 200 cr = $0.01 @ 50 micro-USDC/cr)
+    #[arg(long, env = "HOLO_SNAPSHOT_FULL_CREDITS", default_value_t = 200)]
+    pub snapshot_full_credits: u64,
+
+    /// Credits charged per incremental mainnet snapshot download (default: 20 cr = $0.001 @ 50 micro-USDC/cr)
+    #[arg(long, env = "HOLO_SNAPSHOT_INC_CREDITS", default_value_t = 20)]
+    pub snapshot_inc_credits: u64,
 }
 
 impl GwConfig {
@@ -183,11 +270,82 @@ impl GwConfig {
         }
     }
 
+    /// Configured first-party app charge token, or None if unset/empty/whitespace.
+    pub fn app_charge_token(&self) -> Option<&str> {
+        self.app_charge_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    }
+
     pub fn archive_endpoint(&self) -> &str {
         self.archive_url.as_deref().unwrap_or(&self.indexer_url)
+    }
+
+    /// Ordered deduplicated Plane 2 GPA/indexer failover chain: primary `indexer_url` followed
+    /// by configured `indexer_fallback_urls`.
+    pub fn indexer_failover_chain(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.indexer_url.trim();
+        if !primary.is_empty() {
+            out.push(primary.to_string());
+        }
+        for u in &self.indexer_fallback_urls {
+            let clean = u.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+            }
+        }
+        out
     }
 
     pub fn parsed_evm_upstreams(&self) -> std::collections::BTreeMap<String, String> {
         holo_common::evm::parse_evm_upstreams(&self.evm_upstreams)
     }
+
+    pub fn parsed_evm_batch_peers(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        holo_common::evm::parse_evm_upstreams(&self.evm_batch_peers)
+            .into_iter()
+            .map(|(chain, urls)| {
+                let urls = urls.split('|').map(str::trim).filter(|u| !u.is_empty());
+                (chain, urls.map(String::from).collect())
+            })
+            .collect()
+    }
+}
+
+/// Strips userinfo, path, query string, and fragment from an RPC URL so credentials in ANY
+/// position (`?api-key=...`, `/v2/<secret>`, `user:pass@host`) are never leaked in logs, errors, or `/health`.
+pub fn redact_rpc_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let scheme = parsed.scheme();
+        if let Some(host) = parsed.host_str() {
+            let formatted_host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            return match parsed.port() {
+                Some(port) => format!("{scheme}://{formatted_host}:{port}"),
+                None => format!("{scheme}://{formatted_host}"),
+            };
+        }
+        return format!("{scheme}://[REDACTED]");
+    }
+    "[REDACTED_URL]".to_string()
+}
+
+/// Normalizes an endpoint URL for duplicate/self-reference detection across logical tiers.
+pub fn normalize_endpoint_identity(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_fragment(None);
+        let path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&path);
+        return parsed.to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
 }

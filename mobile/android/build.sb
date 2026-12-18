@@ -1,0 +1,11 @@
+(version 1)
+(allow default)
+(deny file-read-data (subpath "/Users") (subpath "/Volumes"))
+(deny file-write*)
+(allow file-read-data (vnode-type DIRECTORY))
+(allow file-read-data
+  (subpath (param "TOOLS")) (subpath (param "PLATFORM"))
+  (literal (param "AAPT_JAR")) (literal (param "BUNDLE_JAR")) (literal (param "AAPT"))
+  (subpath (param "SOURCE")) (subpath (param "SCRATCH")))
+(allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
+(deny network*)

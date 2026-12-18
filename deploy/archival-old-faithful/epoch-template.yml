@@ -1,0 +1,30 @@
+# Upstream-compliant Old Faithful Epoch Manifest (rpcpool/yellowstone-faithful@fe631879)
+# Place one YAML per epoch in /mnt/old-faithful/epochs/epoch-<N>.yml (auto-reloaded by `faithful-cli rpc --watch`).
+# NOTE: All index entries MUST be nested `{ uri: ... }` objects and CID-qualified per OF1 file layout.
+# For Filecoin-only retrieval mode (instead of HTTP CAR range streaming), add:
+#   data:
+#     filecoin:
+#       enable: true
+#       root_cid: <EPOCH_ROOT_CID>
+epoch: 950
+version: 1
+data:
+  car:
+    # Option A (remote HTTP 206 range streaming) OR Option B/C (local NVMe path):
+    uri: https://files.old-faithful.net/950/epoch-950.car
+indexes:
+  cid_to_offset_and_size:
+    uri: https://files.old-faithful.net/950/epoch-950-<EPOCH_CID>-mainnet-cid-to-offset-and-size.index
+  slot_to_cid:
+    uri: https://files.old-faithful.net/950/epoch-950-<EPOCH_CID>-mainnet-slot-to-cid.index
+  sig_to_cid:
+    uri: https://files.old-faithful.net/950/epoch-950-<EPOCH_CID>-mainnet-sig-to-cid.index
+  sig_exists:
+    uri: https://files.old-faithful.net/950/epoch-950-<EPOCH_CID>-mainnet-sig-exists.index
+  slot_to_blocktime:
+    uri: https://files.old-faithful.net/950/epoch-950-<EPOCH_CID>-mainnet-slot-to-blocktime.index
+  blocks:
+    uri: https://files.old-faithful.net/950/950.slots.txt
+  # Optional local extracted GSFA indexdir (required only if serving getSignaturesForAddress from Old Faithful):
+  # gsfa:
+  #   uri: /mnt/old-faithful/indexes/epoch-950/gsfa

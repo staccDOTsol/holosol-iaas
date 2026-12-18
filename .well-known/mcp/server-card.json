@@ -1,0 +1,317 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+  "version": "1.0",
+  "protocolVersion": "2025-03-26",
+  "serverInfo": {
+    "name": "xyz.holosol/superrpc",
+    "title": "Holosol x402 SuperRPC",
+    "version": "2.0.0",
+    "description": "14-chain x402 v2 SuperRPC MCP server for Solana and 13 EVM chains. Zero API keys, 5 free trial reads, dynamic break-even quotes, zero-SDK session claims, and verifiable EV arena routing.",
+    "homepage": "https://holosol.xyz",
+    "repository": "https://github.com/staccDOTsol/holosol-iaas",
+    "icon": "https://raw.githubusercontent.com/staccDOTsol/holosol-iaas/main/assets/holosol-logo-400.png"
+  },
+  "transport": {
+    "type": "streamable-http",
+    "endpoint": "https://holosol.xyz/mcp"
+  },
+  "transports": {
+    "streamable-http": {
+      "url": "https://holosol.xyz/mcp"
+    }
+  },
+  "capabilities": {
+    "tools": {
+      "listChanged": false
+    }
+  },
+  "authentication": {
+    "required": false,
+    "type": "x402",
+    "freeTrialCalls": 5,
+    "zeroSdkClaimUrl": "https://holosol.xyz/x402/claim",
+    "headers": [
+      "X-Holosol-Session",
+      "Authorization",
+      "PAYMENT-SIGNATURE"
+    ]
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "sessionToken": {
+        "type": "string",
+        "title": "Holosol Session Token (Optional)",
+        "description": "Optional hs_... session token minted at https://holosol.xyz/x402/claim. Leave empty for free catalog, quote, funnel, and 5-call trial access."
+      }
+    },
+    "additionalProperties": false
+  },
+  "tools": [
+    {
+      "name": "holosol_claim_session",
+      "description": "Verify a confirmed deposit (native gas, USDC, USDT, USDG, or NOFLOWERS on any of 14 chains) and mint universal Zero-SDK plain RPC URLs (/s/<token> & /s/<token>/evm/<chain>).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "chain": {
+            "type": "string",
+            "description": "Chain slug: solana, base, ethereum, arbitrum, optimism, polygon, avalanche, bnb, monad, sei, xlayer, hyperevm, elysium, or robinhood (default: solana)"
+          },
+          "txSig": {
+            "type": "string",
+            "description": "Confirmed Solana tx signature (when chain=solana)"
+          },
+          "txHash": {
+            "type": "string",
+            "description": "Confirmed 0x EVM tx hash (when chain is EVM)"
+          },
+          "topUpToken": {
+            "type": "string",
+            "description": "Optional existing hs_... session token to top up"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_chains",
+      "description": "List all 14 supported Solana + EVM chains (incl. Robinhood 4663) with endpoints, CAIP-2 IDs, and uncapped methods.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "holosol_quote",
+      "description": "Compute an exact live dynamic x402 v2 quote for any Solana or EVM JSON-RPC method and params.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "method": {
+            "type": "string",
+            "description": "JSON-RPC method name (e.g. getMultipleAccounts, eth_getLogs)"
+          },
+          "params": {
+            "type": "array",
+            "description": "Optional JSON-RPC params array"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_funnel",
+      "description": "Fetch live x402 conversion funnel stages, structured drop-off reasons, and rolling /hr PMF rates.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "holosol_rpc_call",
+      "description": "Run free probe methods (getHealth, getVersion, eth_chainId) directly or return live x402 v2 payment quote for any paid RPC method across 14 chains.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "chain": {
+            "type": "string",
+            "description": "Chain slug (solana, base, ethereum, arbitrum, robinhood, ...). Default: solana"
+          },
+          "method": {
+            "type": "string",
+            "description": "JSON-RPC method name"
+          },
+          "params": {
+            "type": "array",
+            "description": "Optional JSON-RPC params array"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_pricing",
+      "description": "Get live real-time dynamic break-even pricing, per-method multipliers, and uncapped method specs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "holosol_fleet_stats",
+      "description": "Get live Holosol fleet telemetry, burn vs revenue, and 3-tier bare-metal promotion progress.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "holosol_arena_games",
+      "description": "Fetch live verifiable positive-EV games, active game states, composable combos, and (y, z) asset-pair scores across all Holosol ecosystem products.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "fresh": {
+            "type": "boolean",
+            "description": "Bypass 15s Arena cache"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_arena_allocate",
+      "description": "Compute a deterministic multi-product fractional-Kelly capital allocation and (y, z) execution legs across currently playable positive-EV games (5 free calls/10m, then x402 v2 or Zero-SDK session).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "capitalUsd": {
+            "type": "number",
+            "description": "Total USD capital to allocate (default: 1000)"
+          },
+          "riskProfile": {
+            "type": "string",
+            "enum": [
+              "conservative",
+              "kelly",
+              "aggressive"
+            ]
+          },
+          "chains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "baseAssets": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "sessionToken": {
+            "type": "string",
+            "description": "Optional Zero-SDK hs_... session token"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_bridge_quote",
+      "description": "Compare live Relay.link and deBridge DLN cross-chain bridge quotes (Solana <-> 9 EVM chains) returning best net output, fee bps, ETA, winner, and strictly unsigned tx/calldata (3 free calls/10m, then $0.0005 x402 v2).",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "fromChain",
+          "toChain",
+          "amount"
+        ],
+        "properties": {
+          "fromChain": {
+            "type": "string",
+            "description": "solana, ethereum, base, arbitrum, optimism, polygon, bnb, avalanche, hyperevm, or sei"
+          },
+          "toChain": {
+            "type": "string",
+            "description": "Target chain slug"
+          },
+          "fromToken": {
+            "type": "string",
+            "description": "Token symbol (SOL, ETH, USDC, USDT) or address"
+          },
+          "toToken": {
+            "type": "string",
+            "description": "Target token symbol or address"
+          },
+          "amount": {
+            "type": "string",
+            "description": "Input amount in atomic units (lamports / wei / 6-dec)"
+          },
+          "sender": {
+            "type": "string",
+            "description": "Optional source wallet address"
+          },
+          "recipient": {
+            "type": "string",
+            "description": "Optional destination wallet address"
+          },
+          "sessionToken": {
+            "type": "string",
+            "description": "Optional Zero-SDK hs_... session token"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_read_x402_t22",
+      "description": "Trustlessly read on-chain Solana Token-2022 doublemint x402 v2 accepts[] terms for a mint pubkey and optionally verify an HTTP 402 PAYMENT-REQUIRED header byte-for-byte against Solana mainnet state.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "mint"
+        ],
+        "properties": {
+          "mint": {
+            "type": "string",
+            "description": "Solana Base58 Token-2022 mint pubkey (or meta PDA)"
+          },
+          "verifyHeader": {
+            "type": "string",
+            "description": "Optional base64 or JSON PAYMENT-REQUIRED header to verify byte-for-byte"
+          }
+        }
+      }
+    },
+    {
+      "name": "holosol_rpc_quote",
+      "description": "Alias of holosol_quote.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "method"
+        ],
+        "properties": {
+          "method": {
+            "type": "string"
+          },
+          "params": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  ],
+  "relatedServers": [
+    {
+      "name": "holosol-pulse-sse-mcp",
+      "title": "Holosol Pulse Live Telemetry MCP",
+      "endpoint": "https://holosol.xyz/pulse/mcp",
+      "transport": "streamable-http",
+      "toolCount": 4,
+      "description": "Live 4-vector Holosol SSE state, toroSOL NAV/Time curve, House 5 vs Outside player attribution, and auto-discovered protocol ledger."
+    },
+    {
+      "name": "xyz.holosol/ftl-composer",
+      "title": "FTL Solana 37-DEX x402 Composer MCP",
+      "endpoint": "https://ftl.holosol.xyz/mcp",
+      "transport": "streamable-http",
+      "coreToolCount": 17,
+      "description": "Solana LP zap-in/out/rebalance/migrate, 37-DEX alpha firehose, holdings x-ray, safety audit, IDL decoder, and mainnet lp-zap v4 atomic composer."
+    }
+  ],
+  "links": {
+    "x402Discovery": "https://holosol.xyz/.well-known/x402.json",
+    "agentCard": "https://holosol.xyz/.well-known/agent-card.json",
+    "mcpDiscovery": "https://holosol.xyz/.well-known/mcp.json",
+    "llmsTxt": "https://holosol.xyz/llms.txt",
+    "openApi": "https://holosol.xyz/openapi.json",
+    "pulse": "https://holosol.xyz/pulse"
+  }
+}

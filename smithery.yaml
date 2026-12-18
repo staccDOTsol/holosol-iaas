@@ -1,0 +1,18 @@
+# Smithery configuration for Holosol x402 SuperRPC (Remote Streamable HTTP MCP)
+# Live endpoints:
+#   Primary SuperRPC (12 tools, 14 chains): https://holosol.xyz/mcp
+#   Live Pulse Telemetry (4 tools):         https://holosol.xyz/pulse/mcp
+#   FTL Solana 37-DEX Composer:             https://ftl.holosol.xyz/mcp
+# Official MCP Registry: xyz.holosol/superrpc | xyz.holosol/ftl-composer
+
+startCommand:
+  type: http
+  configSchema:
+    type: object
+    required: []
+    properties:
+      sessionToken:
+        type: string
+        title: Holosol Session Token (Optional)
+        description: Optional hs_... session token minted at https://holosol.xyz/x402/claim. Leave empty for free chain catalog, live quotes, funnel telemetry, and 5-call trial access.
+  exampleConfig: {}

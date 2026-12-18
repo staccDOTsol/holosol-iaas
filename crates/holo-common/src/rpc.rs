@@ -30,6 +30,8 @@ fn default_jsonrpc() -> String {
     "2.0".to_string()
 }
 
+pub const MAX_JSONRPC_BATCH: usize = 500;
+
 #[derive(Debug, Clone)]
 pub enum JsonRpcPayload {
     Single(JsonRpcRequest),
@@ -73,7 +75,15 @@ impl JsonRpcPayload {
         let mut names: Vec<&str> = self.requests().iter().map(|r| r.method.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        names.join(",")
+        let joined = names.join(",");
+        if joined.len() <= 120 {
+            return joined;
+        }
+        let mut end = 117;
+        while !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &joined[..end])
     }
 }
 
@@ -95,7 +105,17 @@ pub fn classify_method(method: &str) -> TargetPlane {
         | "getLargestAccounts"
         | "getSupply"
         | "getAsset"
+        | "getAssetBatch"
         | "getAssetsByOwner"
+        | "getAssetsByGroup"
+        | "getAssetsByCreator"
+        | "getAssetsByAuthority"
+        | "getAssetProof"
+        | "getAssetProofBatch"
+        | "getSignaturesForAsset"
+        | "getNftEditions"
+        | "getTokenAccounts"
+        | "getPriorityFeeEstimate"
         | "searchAssets" => TargetPlane::Indexer,
 
         // Plane 1 by default; gateway falls back to Plane 3 (E8 Archive) / Plane 2 (Indexer)
@@ -104,12 +124,22 @@ pub fn classify_method(method: &str) -> TargetPlane {
     }
 }
 
-/// Returns whether a leaf `null` or pruned-block error should transparently fall back to Plane 3/2.
-pub fn supports_archive_fallback(method: &str) -> bool {
+/// Single source of truth for methods supporting historical archive / archival overflow fallback.
+pub fn supports_archival_overflow(method: &str) -> bool {
     matches!(
         method,
-        "getBlock" | "getTransaction" | "getSignaturesForAddress" | "getBlocks"
+        "getTransaction"
+            | "getBlock"
+            | "getBlockTime"
+            | "getBlocks"
+            | "getSignaturesForAddress"
+            | "getSignatureStatuses"
     )
+}
+
+/// Alias retained for local Plane 3 archive lookup eligibility (excludes status-only backfill).
+pub fn supports_archive_fallback(method: &str) -> bool {
+    supports_archival_overflow(method) && method != "getSignatureStatuses"
 }
 
 /// Method credit weight (1 credit = 5 micro-USDC = $0.000005 by default, i.e., $5 / 1M credits).
@@ -168,10 +198,23 @@ pub fn method_credit_cost(req: &JsonRpcRequest) -> u64 {
 /// Absorbs 50-80% of dApp read RPS at Plane 0 with zero origin load.
 pub fn cache_ttl_ms(req: &JsonRpcRequest) -> Option<u64> {
     match req.method.as_str() {
-        "getSlot" | "getBlockHeight" | "getHealth" => Some(250),
-        "getLatestBlockhash" | "getRecentPrioritizationFees" => Some(400),
+        "getSlot" | "getBlockHeight" | "getHealth" => Some(400),
+        "getLatestBlockhash" | "getRecentPrioritizationFees" => Some(1_000),
+        "getAccountInfo"
+        | "getMultipleAccounts"
+        | "getBalance"
+        | "getTokenSupply"
+        | "getTokenAccountBalance" => Some(400),
+        "getProgramAccounts"
+        | "getProgramAccountsV2"
+        | "getTokenAccountsByOwner"
+        | "getTokenAccountsByDelegate"
+        | "getTokenLargestAccounts"
+        | "getAsset"
+        | "getAssetBatch"
+        | "getAssetsByOwner" => Some(3_000),
         "getEpochInfo" | "getVersion" | "getMinimumBalanceForRentExemption" => Some(5_000),
-        "getBlock" | "getTransaction" => {
+        "getBlock" | "getBlockTime" | "getTransaction" => {
             // Only cache finalized lookups aggressively
             let commitment = req
                 .params
@@ -230,22 +273,85 @@ pub fn admission_floor_credits(payload: &JsonRpcPayload) -> u64 {
         .max(1)
 }
 
+pub const ZERO_SDK_CLAIM_URL: &str = "https://holosol.xyz/x402/claim";
+
+pub fn format_zero_sdk_unlock_message(
+    reason: Option<&str>,
+    chain: &str,
+    pay_to_sol: &str,
+    pay_to_evm: &str,
+) -> String {
+    let prefix = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Payment Required (x402 v2)");
+    if prefix.contains(ZERO_SDK_CLAIM_URL) && prefix.contains("curl -sX POST") {
+        return prefix.to_string();
+    }
+    let (chain_arg, tx_field, tx_val, drop_in) = if chain == "solana" {
+        (
+            "solana",
+            "txSig",
+            "<sig>",
+            "https://holosol.xyz/s/<token>".to_string(),
+        )
+    } else if chain == "multi" {
+        (
+            "ethereum",
+            "txHash",
+            "0x...",
+            "https://holosol.xyz/s/<token>/evm/ethereum or https://holosol.xyz/s/<token>"
+                .to_string(),
+        )
+    } else {
+        (
+            chain,
+            "txHash",
+            "0x...",
+            format!("https://holosol.xyz/s/<token>/evm/{chain}"),
+        )
+    };
+    format!(
+        "{prefix}. Unlock zero-SDK plain URL: send ETH/USDC to {pay_to_evm} (EVM) or SOL/USDC to {pay_to_sol} (Solana), then run: curl -sX POST {ZERO_SDK_CLAIM_URL} -H 'Content-Type: application/json' -d '{{\"chain\":\"{chain_arg}\",\"{tx_field}\":\"{tx_val}\"}}' for {drop_in} (or attach PAYMENT-SIGNATURE header; manifest https://holosol.xyz/.well-known/x402.json)."
+    )
+}
+
 pub fn payment_required_jsonrpc_body(
     id: Value,
     credits_required: u64,
     credits_remaining: u64,
     pr: &PaymentRequired,
 ) -> Value {
+    let message = pr
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Payment Required (x402 v2). Unlock via https://holosol.xyz/x402/claim");
     json!({
         "jsonrpc": "2.0",
         "id": id,
+        "x402Version": pr.x402_version,
+        "resource": &pr.resource,
+        "accepts": &pr.accepts,
+        "extensions": &pr.extensions,
+        "freeTrialHeader": "X-Holosol-Trial: 1",
+        "freeTrial": {
+            "credits": 100,
+            "standardCalls": 50,
+            "claimUrl": "https://holosol.xyz/api/trial-key",
+            "upgradeUrl": "https://holosol.xyz/pricing",
+            "mppUrl": "https://holosol.xyz/api/mpp/pack",
+            "note": "POST https://holosol.xyz/api/trial-key for 50 free calls (100 credits, 24h TTL) or upgrade at https://holosol.xyz/pricing"
+        },
         "error": {
             "code": JSONRPC_ERR_PAYMENT_REQUIRED,
-            "message": "Payment Required",
+            "message": message,
             "data": {
                 "creditsRequired": credits_required,
                 "creditsRemaining": credits_remaining,
                 "x402Version": pr.x402_version,
+                "zeroSdkClaimEndpoint": ZERO_SDK_CLAIM_URL,
                 "paymentRequired": pr,
             }
         }

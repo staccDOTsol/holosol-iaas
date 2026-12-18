@@ -24,9 +24,13 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use holo_common::x402::{
-    HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
-    HEADER_SIGN_IN_WITH_X, PaymentPayload, decode_header_json, encode_header_json,
+use holo_common::{
+    pricing::StreamUsage,
+    rpc::{ZERO_SDK_CLAIM_URL, format_zero_sdk_unlock_message},
+    x402::{
+        HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
+        HEADER_SIGN_IN_WITH_X, PaymentPayload, decode_header_json, encode_header_json,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -170,6 +174,7 @@ pub async fn handle_x402_stream(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let request_bytes = body.len();
     let req: HttpStreamRequest = if body.is_empty() {
         HttpStreamRequest::default()
     } else {
@@ -273,8 +278,8 @@ pub async fn handle_x402_stream(
         let _guard = state_task.stream_hub.track_sse_stream();
         let mut live_rx = snapshot.live_rx;
         let mut last_emitted_seq = snapshot.watermark_seq;
-        let mut frame_counter: u64 = 0;
-        let mut byte_accumulator: usize = 0;
+        let mut usage = StreamUsage::default();
+        let mut request_bytes = request_bytes;
 
         let format_chunk = |event_type: &str, payload: &Value| -> Bytes {
             let line = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
@@ -287,16 +292,7 @@ pub async fn handle_x402_stream(
 
         let mut send_metered = |event_type: &str, payload: &Value| -> Result<Bytes, Value> {
             let chunk = format_chunk(event_type, payload);
-            frame_counter += 1;
-            byte_accumulator += chunk.len();
-            let mut due = 0u64;
-            if frame_counter.is_multiple_of(100) {
-                due += 1;
-            }
-            if byte_accumulator >= 65_536 {
-                due += (byte_accumulator / 65_536) as u64;
-                byte_accumulator %= 65_536;
-            }
+            let due = usage.add((std::mem::take(&mut request_bytes) + chunk.len()) as u64, 1);
             if due > 0
                 && let Err(rem) = state_task.try_debit(&api_key, due)
             {
@@ -306,6 +302,7 @@ pub async fn handle_x402_stream(
                     "message": format!("Payment Required: credits exhausted ({rem} < {due})")
                 }));
             }
+            usage.mark_paid(due);
             Ok(chunk)
         };
 
@@ -503,21 +500,34 @@ fn stream_402(state: &AppState, err: Option<String>) -> Response {
         .metrics
         .total_402_challenges
         .fetch_add(1, Ordering::Relaxed);
+    let unlock_msg = format_zero_sdk_unlock_message(
+        err.as_deref(),
+        "solana",
+        &state.cfg.pay_to_sol,
+        &state.cfg.pay_to_evm,
+    );
     let pr = build_rpc_payment_required(
         state,
         "/x402/stream",
         "Holosol continuous filtered Solana stream (NDJSON/SSE + fromSlot replay)".into(),
         HTTP_STREAM_OPEN_CREDITS,
-        err,
+        Some(unlock_msg.clone()),
     );
     let mut resp = (
         StatusCode::PAYMENT_REQUIRED,
         Json(json!({
             "error": pr.error,
+            "message": unlock_msg,
+            "zeroSdkClaim": ZERO_SDK_CLAIM_URL,
             "paymentRequired": pr,
+            "wares": crate::wares::wares_for_context(state, "stream"),
         })),
     )
         .into_response();
+    resp.headers_mut().insert(
+        "x-holosol-claim",
+        HeaderValue::from_static(ZERO_SDK_CLAIM_URL),
+    );
     if let Ok(enc) = encode_header_json(&pr)
         && let Ok(hv) = HeaderValue::from_str(&enc)
     {
@@ -1169,7 +1179,10 @@ mod tests {
         assert_eq!(info["grpcEndpoint"], "https://grpc.holosol.xyz");
         assert_eq!(info["wsEndpoint"], "wss://rpc.holosol.xyz/ws");
         assert_eq!(info["streamEndpoint"], "https://rpc.holosol.xyz/x402/stream");
-        assert_eq!(info["ramRingCapacitySlots"], 4096);
+        assert_eq!(
+            info["ramRingCapacitySlots"],
+            crate::stream_hub::RAM_RING_CAPACITY_SLOTS
+        );
         assert_eq!(info["ramRingBufferedSlots"], 5);
         assert_eq!(info["headSlot"], 504);
         assert_eq!(info["firstSeenDedupedCount"], 1);

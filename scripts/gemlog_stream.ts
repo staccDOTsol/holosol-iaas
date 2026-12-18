@@ -10,7 +10,7 @@
  * - Tagging format on EVERY event:
  *     [<iso>] [<hostname>] [fleet=holosol region=<region> workstream=<workstream>] <msg>
  * - Live 30s telemetry: polls https://holosol.xyz/api/fleet-stats + per-replica health
- *   (https://fra1.holosol.xyz/health & https://eu1.holosol.xyz/health) for feePayer parity,
+ *   (https://chi1.holosol.xyz/health & https://lt1.holosol.xyz/health) for feePayer parity,
  *   replica slot/status, and tenant/session continuity
  * - Defense-in-depth idempotent secret redaction before writing to file OR emitting to socket
  *
@@ -34,9 +34,9 @@ const CURSOR_FILE =
 const FLEET_STATS_URL =
   process.env.GEMLOG_FLEET_STATS_URL || "https://holosol.xyz/api/fleet-stats";
 const FRA1_HEALTH_URL =
-  process.env.GEMLOG_FRA1_HEALTH_URL || "https://fra1.holosol.xyz/health";
+  process.env.GEMLOG_FRA1_HEALTH_URL || "https://chi1.holosol.xyz/health";
 const EU1_HEALTH_URL =
-  process.env.GEMLOG_EU1_HEALTH_URL || "https://eu1.holosol.xyz/health";
+  process.env.GEMLOG_EU1_HEALTH_URL || "https://lt1.holosol.xyz/health";
 const POLL_INTERVAL_MS = Number(process.env.GEMLOG_POLL_MS || 30_000);
 const TAIL_POLL_MS = 200;
 const REPLAY_LINES = 60;

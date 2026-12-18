@@ -1,0 +1,564 @@
+{
+  "schemaVersion": "1.0.0",
+  "benchmark": "holosol-live-rpc-benchmarks",
+  "startedUtc": "2026-12-13T19:39:05.793810+00:00",
+  "clientEnvironment": {
+    "python": "3.14.5",
+    "os": "Darwin 25.4.0",
+    "arch": "arm64",
+    "authMode": "bearer-token-in-memory",
+    "note": "Measured from single vantage point over public internet HTTPS; all tokens and IPs redacted."
+  },
+  "suitesRun": [
+    "getlogs500k",
+    "gma10k"
+  ],
+  "results": {
+    "gma10k": {
+      "fixture_count": 10000,
+      "fixture_sampled_slot": 481126023,
+      "data_slice": {
+        "offset": 0,
+        "length": 0
+      },
+      "single_call_10000_keys": [
+        {
+          "id": "holosol_edge",
+          "label": "holosol.xyz (edge -> chi-1/lt-1)",
+          "url": "https://holosol.xyz/rpc",
+          "keys_requested": 10000,
+          "ok": true,
+          "http_status": 200,
+          "latency_ms": 1586.72,
+          "response_bytes": 1130188,
+          "accounts_returned": 10000,
+          "non_null_accounts": 6964,
+          "slot": 481128114,
+          "order_spot_check_ok": true,
+          "headers": {
+            "x-holosol-auto-chunks": "100",
+            "x-holosol-cache": "MISS",
+            "x-holosol-credits-charged": "1001",
+            "x-holosol-plane": "cherry-chi1",
+            "cf-ray": "a6976ed28e212633-EWR"
+          },
+          "error": null
+        },
+        {
+          "id": "solana_mainnet_beta",
+          "label": "api.mainnet-beta.solana.com",
+          "url": "https://api.mainnet-beta.solana.com",
+          "keys_requested": 10000,
+          "ok": false,
+          "http_status": 413,
+          "latency_ms": 561.5,
+          "response_bytes": 92,
+          "accounts_returned": 0,
+          "non_null_accounts": 0,
+          "slot": null,
+          "order_spot_check_ok": false,
+          "headers": {},
+          "error": {
+            "code": 413,
+            "message": "Request body too large"
+          }
+        },
+        {
+          "id": "publicnode_solana",
+          "label": "solana-rpc.publicnode.com",
+          "url": "https://solana-rpc.publicnode.com",
+          "keys_requested": 10000,
+          "ok": false,
+          "http_status": 403,
+          "latency_ms": 3460.5,
+          "response_bytes": 175,
+          "accounts_returned": 0,
+          "non_null_accounts": 0,
+          "slot": null,
+          "order_spot_check_ok": false,
+          "headers": {
+            "cf-ray": "a6976ee00be0e8a6-EWR"
+          },
+          "error": {
+            "code": -32602,
+            "message": "A maximum of 10 accounts is allowed. No limit on a dedicated node: https://www.allnodes.com/sol/host/full-node"
+          }
+        },
+        {
+          "id": "ankr_solana",
+          "label": "rpc.ankr.com/solana",
+          "url": "https://rpc.ankr.com/solana",
+          "keys_requested": 10000,
+          "ok": false,
+          "http_status": 403,
+          "latency_ms": 316.05,
+          "response_bytes": 103,
+          "accounts_returned": 0,
+          "non_null_accounts": 0,
+          "slot": null,
+          "order_spot_check_ok": false,
+          "headers": {},
+          "error": "message: API key is not allowed to access blockchain, json-rpc code: -32052, rest code: 403"
+        },
+        {
+          "id": "drpc_solana",
+          "label": "solana.drpc.org",
+          "url": "https://solana.drpc.org",
+          "keys_requested": 10000,
+          "ok": false,
+          "http_status": 400,
+          "latency_ms": 426.12,
+          "response_bytes": 125,
+          "accounts_returned": 0,
+          "non_null_accounts": 0,
+          "slot": null,
+          "order_spot_check_ok": false,
+          "headers": {
+            "cf-ray": "a6976ef7fb639dde-EWR"
+          },
+          "error": {
+            "message": "chain is not available on free plan, please upgrade to paid plan",
+            "code": 35
+          }
+        }
+      ],
+      "single_call_101_keys": [
+        {
+          "id": "holosol_edge",
+          "label": "holosol.xyz (edge -> chi-1/lt-1)",
+          "url": "https://holosol.xyz/rpc",
+          "keys_requested": 101,
+          "ok": true,
+          "http_status": 200,
+          "latency_ms": 221.81,
+          "accounts_returned": 101,
+          "headers": {
+            "x-holosol-auto-chunks": "2",
+            "x-holosol-cache": "MISS",
+            "x-holosol-credits-charged": "12",
+            "x-holosol-plane": "cherry-chi1",
+            "cf-ray": "a6976efa6b6f7c9a-EWR"
+          },
+          "error": null
+        },
+        {
+          "id": "solana_mainnet_beta",
+          "label": "api.mainnet-beta.solana.com",
+          "url": "https://api.mainnet-beta.solana.com",
+          "keys_requested": 101,
+          "ok": false,
+          "http_status": 200,
+          "latency_ms": 114.36,
+          "accounts_returned": 0,
+          "headers": {},
+          "error": {
+            "code": -32602,
+            "message": "Too many inputs provided; max 100"
+          }
+        },
+        {
+          "id": "publicnode_solana",
+          "label": "solana-rpc.publicnode.com",
+          "url": "https://solana-rpc.publicnode.com",
+          "keys_requested": 101,
+          "ok": false,
+          "http_status": 403,
+          "latency_ms": 3129.13,
+          "accounts_returned": 0,
+          "headers": {
+            "cf-ray": "a6976efc7a526e26-EWR"
+          },
+          "error": {
+            "code": -32602,
+            "message": "A maximum of 10 accounts is allowed. No limit on a dedicated node: https://www.allnodes.com/sol/host/full-node"
+          }
+        },
+        {
+          "id": "ankr_solana",
+          "label": "rpc.ankr.com/solana",
+          "url": "https://rpc.ankr.com/solana",
+          "keys_requested": 101,
+          "ok": false,
+          "http_status": 403,
+          "latency_ms": 284.72,
+          "accounts_returned": 0,
+          "headers": {},
+          "error": "message: API key is not allowed to access blockchain, json-rpc code: -32052, rest code: 403"
+        },
+        {
+          "id": "drpc_solana",
+          "label": "solana.drpc.org",
+          "url": "https://solana.drpc.org",
+          "keys_requested": 101,
+          "ok": false,
+          "http_status": 400,
+          "latency_ms": 181.9,
+          "accounts_returned": 0,
+          "headers": {
+            "cf-ray": "a6976f122b75d954-EWR"
+          },
+          "error": {
+            "message": "chain is not available on free plan, please upgrade to paid plan",
+            "code": 35
+          }
+        }
+      ],
+      "client_chunked_100x100": [
+        {
+          "id": "holosol_chi1",
+          "label": "holosol chi-1 (US-Chicago bare metal)",
+          "url": "https://chi1.holosol.xyz/",
+          "chunk_size": 100,
+          "total_chunks_planned": 100,
+          "concurrency": 6,
+          "ok_chunks": 100,
+          "err_chunks": 0,
+          "aborted_early_on_rate_or_cap": false,
+          "accounts_returned": 10000,
+          "non_null_accounts": 6964,
+          "wall_ms": 3349.45,
+          "chunk_latency": {
+            "count": 100,
+            "min_ms": 148.57,
+            "p50_ms": 172.3,
+            "mean_ms": 190.56,
+            "p95_ms": 262.66,
+            "p99_ms": 279.46,
+            "max_ms": 305.51
+          },
+          "http_statuses": {
+            "200": 100
+          },
+          "error_sample": null
+        },
+        {
+          "id": "holosol_lt1",
+          "label": "holosol lt-1 (LT-Siauliai bare metal)",
+          "url": "https://lt1.holosol.xyz/",
+          "chunk_size": 100,
+          "total_chunks_planned": 100,
+          "concurrency": 6,
+          "ok_chunks": 100,
+          "err_chunks": 0,
+          "aborted_early_on_rate_or_cap": false,
+          "accounts_returned": 10000,
+          "non_null_accounts": 6964,
+          "wall_ms": 33588.74,
+          "chunk_latency": {
+            "count": 100,
+            "min_ms": 635.29,
+            "p50_ms": 1041.9,
+            "mean_ms": 1986.17,
+            "p95_ms": 8071.39,
+            "p99_ms": 10751.76,
+            "max_ms": 10753.79
+          },
+          "http_statuses": {
+            "200": 100
+          },
+          "error_sample": null
+        },
+        {
+          "id": "solana_mainnet_beta",
+          "label": "api.mainnet-beta.solana.com",
+          "url": "https://api.mainnet-beta.solana.com",
+          "chunk_size": 100,
+          "total_chunks_planned": 100,
+          "concurrency": 6,
+          "ok_chunks": 39,
+          "err_chunks": 6,
+          "aborted_early_on_rate_or_cap": true,
+          "accounts_returned": 3900,
+          "non_null_accounts": 1403,
+          "wall_ms": 1159.02,
+          "chunk_latency": {
+            "count": 39,
+            "min_ms": 105.2,
+            "p50_ms": 120.66,
+            "mean_ms": 143.53,
+            "p95_ms": 222.25,
+            "p99_ms": 223.5,
+            "max_ms": 223.97
+          },
+          "http_statuses": {
+            "200": 39,
+            "429": 6
+          },
+          "error_sample": {
+            "code": 429,
+            "message": "Connection rate limits exceeded"
+          }
+        },
+        {
+          "id": "publicnode_solana",
+          "label": "solana-rpc.publicnode.com",
+          "url": "https://solana-rpc.publicnode.com",
+          "chunk_size": 100,
+          "total_chunks_planned": 100,
+          "concurrency": 6,
+          "ok_chunks": 0,
+          "err_chunks": 6,
+          "aborted_early_on_rate_or_cap": true,
+          "accounts_returned": 0,
+          "non_null_accounts": 0,
+          "wall_ms": 3262.58,
+          "chunk_latency": {
+            "count": 0,
+            "min_ms": null,
+            "p50_ms": null,
+            "mean_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "http_statuses": {
+            "403": 6
+          },
+          "error_sample": {
+            "code": -32602,
+            "message": "A maximum of 10 accounts is allowed. No limit on a dedicated node: https://www.allnodes.com/sol/host/full-node"
+          }
+        }
+      ]
+    },
+    "getlogs500k": {
+      "base": {
+        "filter_label": "Base Uniswap V2 Factory (0x8909...8eC6) PairCreated logs",
+        "address": "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6",
+        "topics": null,
+        "from_block": 69502088,
+        "to_block": 70002087,
+        "span_blocks": 500000,
+        "single_call_500k": [
+          {
+            "id": "holosol_edge_base",
+            "label": "holosol.xyz/evm/base",
+            "url": "https://holosol.xyz/evm/base",
+            "span_blocks": 500000,
+            "ok": true,
+            "http_status": 200,
+            "latency_ms": 2457.12,
+            "response_bytes": 262464,
+            "logs_returned": 358,
+            "headers": {
+              "x-holosol-auto-chunks": "100",
+              "x-holosol-cache": "MISS",
+              "x-holosol-credits-charged": "300",
+              "x-holosol-plane": "cherry-chi1-evm",
+              "x-holosol-shard-plane": "cherry-chi1-evm",
+              "cf-ray": "a6977019edf38113-EWR"
+            },
+            "error": null
+          },
+          {
+            "id": "publicnode_base",
+            "label": "base-rpc.publicnode.com",
+            "url": "https://base-rpc.publicnode.com",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 200,
+            "latency_ms": 151.57,
+            "response_bytes": 100,
+            "logs_returned": 0,
+            "headers": {
+              "cf-ray": "a69770294e8debf8-EWR"
+            },
+            "error": {
+              "code": -32701,
+              "message": "exceed maximum block range: 50000"
+            }
+          },
+          {
+            "id": "mainnet_base_org",
+            "label": "mainnet.base.org",
+            "url": "https://mainnet.base.org",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 429,
+            "latency_ms": 126.57,
+            "response_bytes": 87,
+            "logs_returned": 0,
+            "headers": {
+              "cf-ray": "a697702a1fbe3cdd-EWR"
+            },
+            "error": {
+              "code": -32011,
+              "message": "request limit reached"
+            }
+          },
+          {
+            "id": "drpc_base",
+            "label": "base.drpc.org",
+            "url": "https://base.drpc.org",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 400,
+            "latency_ms": 141.12,
+            "response_bytes": 115,
+            "logs_returned": 0,
+            "headers": {
+              "cf-ray": "a697702b0802d923-EWR"
+            },
+            "error": {
+              "message": "ranges over 100 blocks are not supported on free plan",
+              "code": 35
+            }
+          },
+          {
+            "id": "ankr_base",
+            "label": "rpc.ankr.com/base",
+            "url": "https://rpc.ankr.com/base",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 200,
+            "latency_ms": 185.33,
+            "response_bytes": 229,
+            "logs_returned": 0,
+            "headers": {},
+            "error": {
+              "code": -32000,
+              "message": "Unauthorized: You must authenticate your request with an API key. Create an account on https://www.ankr.com/rpc/ and generate your personal API key for free."
+            }
+          }
+        ],
+        "bare_metal_shard_100x5k": {
+          "id": "holosol_chi1_base",
+          "label": "holosol chi-1/evm/base (E8 shard)",
+          "url": "https://chi1.holosol.xyz/evm/base",
+          "windows_total": 100,
+          "window_size_blocks": 5000,
+          "concurrency": 6,
+          "ok_windows": 100,
+          "err_windows": 0,
+          "logs_returned": 358,
+          "wall_ms": 4618.1,
+          "window_latency": {
+            "count": 100,
+            "min_ms": 191.86,
+            "p50_ms": 258.09,
+            "mean_ms": 265.07,
+            "p95_ms": 340.31,
+            "p99_ms": 462.95,
+            "max_ms": 579.72
+          },
+          "http_statuses": {
+            "200": 100
+          },
+          "error_sample": null
+        }
+      },
+      "ethereum": {
+        "filter_label": "Ethereum Uniswap V3 Factory (0x1F98...F984) PoolCreated logs",
+        "address": "0x1F98431c8aD98523631AE4a59f267346ea31F984",
+        "topics": [
+          "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
+        ],
+        "from_block": 26123470,
+        "to_block": 26623469,
+        "span_blocks": 500000,
+        "single_call_500k": [
+          {
+            "id": "holosol_edge_eth",
+            "label": "holosol.xyz/evm/ethereum",
+            "url": "https://holosol.xyz/evm/ethereum",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 502,
+            "latency_ms": 59029.6,
+            "response_bytes": 226,
+            "logs_returned": 0,
+            "headers": {
+              "cf-ray": "a697704a18c54e4d-EWR"
+            },
+            "error": {
+              "code": -32005,
+              "message": "You've reached the usage limit for your current plan. To continue with higher limits and uninterrupted access, please upgrade here: https://www.1rpc.io/#pricing"
+            }
+          },
+          {
+            "id": "publicnode_eth",
+            "label": "ethereum-rpc.publicnode.com",
+            "url": "https://ethereum-rpc.publicnode.com",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 403,
+            "latency_ms": 126.82,
+            "response_bytes": 157,
+            "logs_returned": 0,
+            "headers": {
+              "cf-ray": "a69771baec7643ab-EWR"
+            },
+            "error": {
+              "code": -32602,
+              "message": "Archive requests require a personal token. Get one at: https://www.allnodes.com/publicnode"
+            }
+          },
+          {
+            "id": "drpc_eth",
+            "label": "eth.drpc.org",
+            "url": "https://eth.drpc.org",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 400,
+            "latency_ms": 192.77,
+            "response_bytes": 115,
+            "logs_returned": 0,
+            "headers": {
+              "cf-ray": "a69771bc1b1a5709-EWR"
+            },
+            "error": {
+              "message": "ranges over 100 blocks are not supported on free plan",
+              "code": 35
+            }
+          },
+          {
+            "id": "ankr_eth",
+            "label": "rpc.ankr.com/eth",
+            "url": "https://rpc.ankr.com/eth",
+            "span_blocks": 500000,
+            "ok": false,
+            "http_status": 200,
+            "latency_ms": 213.56,
+            "response_bytes": 229,
+            "logs_returned": 0,
+            "headers": {},
+            "error": {
+              "code": -32000,
+              "message": "Unauthorized: You must authenticate your request with an API key. Create an account on https://www.ankr.com/rpc/ and generate your personal API key for free."
+            }
+          }
+        ],
+        "bare_metal_shard_100x5k": {
+          "id": "holosol_lt1_eth",
+          "label": "holosol lt-1/evm/ethereum (E8 shard)",
+          "url": "https://lt1.holosol.xyz/evm/ethereum",
+          "windows_total": 100,
+          "window_size_blocks": 5000,
+          "concurrency": 6,
+          "ok_windows": 0,
+          "err_windows": 100,
+          "logs_returned": 0,
+          "wall_ms": 13247.02,
+          "window_latency": {
+            "count": 0,
+            "min_ms": null,
+            "p50_ms": null,
+            "mean_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null
+          },
+          "http_statuses": {
+            "200": 100
+          },
+          "error_sample": {
+            "code": -32602,
+            "message": "Archive requests require a personal token. Get one at: https://www.allnodes.com/publicnode"
+          }
+        }
+      }
+    }
+  },
+  "finishedUtc": "2026-12-13T19:41:18.833083+00:00",
+  "totalDurationSec": 133.04
+}

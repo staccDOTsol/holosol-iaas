@@ -1,0 +1,39 @@
+{
+  "name": "holosol-proxy",
+  "version": "0.1.3",
+  "description": "Zero-dependency local HTTP JSON-RPC x402 v2 bridge defaulting to https://rpc.holosol.xyz + 13 EVM chains with built-in free reads (X-Holosol-Trial) and opt-in, loud public RPC fallback.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "holosol-proxy": "bin/holosol-proxy.mjs"
+  },
+  "exports": {
+    ".": "./lib/server.mjs",
+    "./x402": "./lib/x402.mjs",
+    "./solana-tx": "./lib/solana-tx.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/holosol-proxy.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "holosol",
+    "x402",
+    "solana",
+    "evm",
+    "rpc",
+    "proxy",
+    "json-rpc",
+    "payai",
+    "kobaru",
+    "ultravioleta"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/staccDOTsol/holosol-iaas.git",
+    "directory": "sdks/holosol-proxy"
+  }
+}

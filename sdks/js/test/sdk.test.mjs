@@ -1,0 +1,184 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import {
+  HEADER_HOLOSOL_SESSION,
+  HEADER_PAYMENT_REQUIRED,
+  HEADER_PAYMENT_RESPONSE,
+  HEADER_PAYMENT_SIGNATURE,
+  HOLOSOL_EVM_CHAINS,
+  HOLOSOL_FACILITATORS,
+  HOLOSOL_RPC_URL,
+  SOLANA_MAINNET_CAIP2,
+  USDC_SOLANA_MINT,
+  createHolosolEthersGetUrl,
+  createHolosolFetch,
+  createHolosolKitTransport,
+  createHolosolSolanaConnectionOptions,
+  createHolosolViemTransport,
+  createKeypairFromSecretBytes,
+  decodeBase64Json,
+  encodeBase64Json,
+  getHolosolEvmUrl,
+  redactSecrets,
+} from "../src/index.mjs";
+
+const TREASURY = "EimgziyPcdpPeQArPdAf1FBLh8G4Mtw8payWdEaXn7cv";
+const DUMMY_BH = "11111111111111111111111111111111";
+
+function mock402Response() {
+  const pr = {
+    x402Version: 2,
+    resource: { url: HOLOSOL_RPC_URL, mimeType: "application/json" },
+    accepts: [
+      {
+        scheme: "exact",
+        network: SOLANA_MAINNET_CAIP2,
+        amount: "100",
+        asset: USDC_SOLANA_MINT,
+        payTo: TREASURY,
+        extra: {
+          feePayer: HOLOSOL_FACILITATORS.kobaru.feePayer,
+          facilitator: HOLOSOL_FACILITATORS.kobaru.url,
+          symbol: "USDC",
+          decimals: 6,
+        },
+      },
+    ],
+    extensions: {
+      bazaar: { info: { input: { type: "http", method: "POST" } } },
+    },
+  };
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32002, message: "pay" } }), {
+    status: 402,
+    headers: {
+      "content-type": "application/json",
+      [HEADER_PAYMENT_REQUIRED]: encodeBase64Json(pr),
+    },
+  });
+}
+
+test("createHolosolFetch + Solana ConnectionOptions + KitTransport + ViemTransport + EthersGetUrl", async () => {
+  const kp = createKeypairFromSecretBytes(crypto.randomBytes(32));
+  let calls = 0;
+
+  const mockFetch = async (_url, init) => {
+    calls++;
+    const h = new Headers(init?.headers);
+    if (h.get(HEADER_HOLOSOL_SESSION) === "hk_js_session_777") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480888222 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const sig = h.get(HEADER_PAYMENT_SIGNATURE);
+    if (sig) {
+      const payload = decodeBase64Json(sig);
+      assert.equal(payload.x402Version, 2);
+      assert.equal(payload.accepted.extra.feePayer, HOLOSOL_FACILITATORS.ultravioleta.feePayer);
+      assert.ok(payload.extensions?.bazaar);
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 480888111 }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          [HEADER_PAYMENT_RESPONSE]: encodeBase64Json({
+            success: true,
+            transaction: "5mockUvSig",
+            sessionToken: "hk_js_session_777",
+          }),
+        },
+      });
+    }
+    return mock402Response();
+  };
+
+  // 1. Solana ConnectionOptions
+  const connOpts = createHolosolSolanaConnectionOptions({
+    payerKeypair: kp,
+    facilitator: "ultravioleta",
+    recentBlockhash: DUMMY_BH,
+    baseFetch: mockFetch,
+  });
+  assert.equal(connOpts.commitment, "confirmed");
+  const r1 = await connOpts.fetch(HOLOSOL_RPC_URL, { method: "POST", body: "{}" });
+  assert.equal((await r1.json()).result, 480888111);
+  assert.equal(connOpts.fetch.getSessionTokenPresent(), true);
+  const r2 = await connOpts.fetch(HOLOSOL_RPC_URL, { method: "POST", body: "{}" });
+  assert.equal((await r2.json()).result, 480888222);
+  assert.equal(calls, 3); // 402 + paid retry + cached session hit
+
+  // 2. @solana/kit transport
+  const kit = createHolosolKitTransport({
+    payerKeypair: kp,
+    facilitator: "ultravioleta",
+    recentBlockhash: DUMMY_BH,
+    baseFetch: mockFetch,
+  });
+  const kitRes = await kit({ payload: { jsonrpc: "2.0", id: 1, method: "getSlot" } });
+  assert.equal(kitRes.result, 480888111);
+
+  // 3. viem transport
+  const viemFactory = createHolosolViemTransport("robinhood", {
+    payerKeypair: kp,
+    facilitator: "ultravioleta",
+    recentBlockhash: DUMMY_BH,
+    baseFetch: mockFetch,
+  });
+  const viemInst = viemFactory();
+  assert.equal(viemInst.value.url, "https://holosol.xyz/evm/robinhood");
+  assert.equal(await viemInst.request({ method: "eth_blockNumber" }), 480888111);
+
+  // 4. ethers v6 FetchRequest.getUrlFunc
+  const ethersGetUrl = createHolosolEthersGetUrl({
+    payerKeypair: kp,
+    facilitator: "ultravioleta",
+    recentBlockhash: DUMMY_BH,
+    baseFetch: mockFetch,
+  });
+  const eResp = await ethersGetUrl({
+    url: getHolosolEvmUrl("4663"),
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: new TextEncoder().encode("{}"),
+  });
+  assert.equal(eResp.statusCode, 200);
+  assert.equal(JSON.parse(new TextDecoder().decode(eResp.body)).result, 480888111);
+
+  assert.equal(Object.keys(HOLOSOL_EVM_CHAINS).length, 13);
+  assert.ok(!redactSecrets("Bearer hk_test_secret_123456").includes("hk_test_secret_123456"));
+});
+
+test("LIVE E2E sdks/js against https://holosol.xyz (getVersion, viem Base & Robinhood eth_chainId, simulateOnly 402)", async () => {
+  const hFetch = createHolosolFetch({ simulateOnly: true });
+
+  // Free Solana getVersion (0-credit probe)
+  const solRes = await hFetch(HOLOSOL_RPC_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getVersion" }),
+  });
+  assert.equal(solRes.status, 200);
+  const solJson = await solRes.json();
+  assert.equal(typeof solJson.result?.["solana-core"], "string");
+
+  // viem transport live free eth_chainId on Base + Robinhood
+  const baseClient = createHolosolViemTransport("base")();
+  assert.equal(String(await baseClient.request({ method: "eth_chainId" })).toLowerCase(), "0x2105");
+  const rhClient = createHolosolViemTransport("robinhood")();
+  assert.equal(String(await rhClient.request({ method: "eth_chainId" })).toLowerCase(), "0x1237");
+
+  // Live simulateOnly 402 quote parsing
+  const quotes = [];
+  const qFetch = createHolosolFetch({ simulateOnly: true, facilitator: "payai", onQuote: (q) => quotes.push(q) });
+  const r402 = await qFetch(HOLOSOL_RPC_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-holosol-force-402": "1" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot" }),
+  });
+  assert.equal(r402.status, 402);
+  assert.equal(quotes.length, 1);
+  assert.equal(quotes[0].facilitator, "payai");
+  assert.equal(quotes[0].memoIncluded, true);
+  assert.equal(quotes[0].zeroSolGas, true);
+  assert.equal(quotes[0].bazaarPresent, true);
+});

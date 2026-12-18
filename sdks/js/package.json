@@ -1,0 +1,34 @@
+{
+  "name": "holosol-x402",
+  "version": "0.1.0",
+  "description": "Zero-dependency drop-in x402 v2 SuperRPC fetch & transport wrappers for @solana/web3.js, @solana/kit, viem, ethers, and stock fetch()",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "holosol",
+    "x402",
+    "solana",
+    "web3.js",
+    "viem",
+    "ethers",
+    "evm",
+    "rpc",
+    "payai",
+    "kobaru",
+    "ultravioleta"
+  ]
+}
