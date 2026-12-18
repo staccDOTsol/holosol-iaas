@@ -3359,13 +3359,48 @@ function buildArenaNativeContext(env: Env): HolosolNativeArenaContext {
   };
 }
 
-async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
+function isArenaFleetAuthorized(request: Request, env: Env): boolean {
+  const fleetTok = (env.HOLOSOL_FLEET_TOKEN || "").trim();
+  if (!fleetTok) return false;
+  const reqTok = (request.headers.get("x-holosol-fleet-token") || "").trim();
+  return reqTok === fleetTok;
+}
+
+function isCatalogNoFanoutCaller(request: Request): boolean {
+  if (request.headers.get("x-holosol-no-fanout") === "1" || request.headers.get("x-holosol-probe") === "1") {
+    return true;
+  }
+  // Any Cloudflare Worker subrequest (sibling product workers included) must never trigger
+  // an arena fanout, otherwise arena -> starswar -> wares.json recurses and times out.
+  if (request.headers.get("cf-worker")) return true;
+  const caller = (request.headers.get("x-holosol-caller") || "").toLowerCase();
+  if (caller.includes("stacc-fleet")) return true;
+  const ua = (request.headers.get("user-agent") || "").toLowerCase();
+  return /stacc-fleet|torosol-worker|staccgoldmine|surebets-x402|holosol-combos|holosol-pulse|noflowers-fyi|starswar-x402|qwencoin-games|wave0-games|gameception|lping-/.test(ua);
+}
+
+async function getLiveArenaSnapshot(env: Env, forceFresh = false, opts: { cacheOnly?: boolean } = {}) {
+  const cacheOnly = Boolean(opts.cacheOnly) && !forceFresh;
   const nowMs = Date.now();
   const ctxObj = buildArenaNativeContext(env);
   const edgeCache = getWorkerEdgeCache();
 
   const applyArenaToRuntime = (snap: Awaited<ReturnType<typeof fetchArenaSnapshot>>, tsMs: number) => {
     const wares = buildDynamicWaresPayload(snap, ctxObj, "solana", tsMs, runtime.metrics.x402Challenges);
+    // Seed per-product LKG from the cached snapshot so a transient sibling timeout during a
+    // new-isolate refresh does not blank out a product that was live minutes ago.
+    if (snap?.origins && arenaCache.lkgByProduct.size === 0) {
+      for (const o of snap.origins) {
+        if (o.status !== "live" || arenaCache.lkgByProduct.has(o.product)) continue;
+        const games = snap.games.filter((g) => g.product === o.product);
+        arenaCache.lkgByProduct.set(o.product, {
+          status: o,
+          games,
+          savedAtMs: tsMs,
+          ...(o.product === "torosol" && typeof snap.toroSolNavSol === "number" ? { torosolNavSol: snap.toroSolNavSol } : {}),
+        });
+      }
+    }
     arenaCache.snapshot = snap;
     arenaCache.snapshotAtMs = tsMs;
     arenaCache.wares = wares;
@@ -3381,7 +3416,8 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
     return { snap, wares, ctxObj };
   };
 
-  if (!forceFresh && arenaCache.snapshot && nowMs - arenaCache.snapshotAtMs < ARENA_CACHE_TTL_MS) {
+  const memMaxAgeMs = cacheOnly ? 60 * 60_000 : ARENA_CACHE_TTL_MS;
+  if (!forceFresh && arenaCache.snapshot && nowMs - arenaCache.snapshotAtMs < memMaxAgeMs) {
     return applyArenaToRuntime(arenaCache.snapshot, arenaCache.snapshotAtMs);
   }
 
@@ -3391,7 +3427,7 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
         const hit = await edgeCache.match(EDGE_ARENA_CACHE_URL);
         if (hit) {
           const cached = (await hit.json()) as { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> };
-          if (cached?.snap && typeof cached.savedAtMs === "number" && nowMs - cached.savedAtMs < ARENA_CACHE_TTL_MS) {
+          if (cached?.snap && typeof cached.savedAtMs === "number" && nowMs - cached.savedAtMs < memMaxAgeMs) {
             return applyArenaToRuntime(cached.snap, cached.savedAtMs);
           }
         }
@@ -3407,14 +3443,16 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
       if (rawSnap) {
         const parsed = JSON.parse(rawSnap) as { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> };
         const ageMs = typeof parsed?.savedAtMs === "number" ? nowMs - parsed.savedAtMs : Number.POSITIVE_INFINITY;
-        // Circuit breaker: serve shared KV snapshot when < 60s old OR while another isolate holds the 60s refresh lock
-        if (parsed?.snap && ((!forceFresh && ageMs < ARENA_CACHE_TTL_MS) || (Boolean(rawLock) && ageMs < 5 * 60_000))) {
+        // Single-producer & circuit breaker: cacheOnly (wares.json / sibling workers) serves any KV snap < 60m old;
+        // normal callers serve < 5m old OR < 15m old while another isolate holds the 180s refresh lock.
+        const kvFresh = !forceFresh && (ageMs < (cacheOnly ? 60 * 60_000 : ARENA_CACHE_TTL_MS) || (Boolean(rawLock) && ageMs < 15 * 60_000));
+        if (parsed?.snap && kvFresh) {
           if (edgeCache) {
             await edgeCache
               .put(
                 EDGE_ARENA_CACHE_URL,
                 new Response(rawSnap, {
-                  headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
+                  headers: { "content-type": "application/json", "cache-control": "public, max-age=180, stale-while-revalidate=600" },
                 })
               )
               .catch(() => {});
@@ -3422,7 +3460,7 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
           return applyArenaToRuntime(parsed.snap, parsed.savedAtMs!);
         }
       }
-      await env.HOLOSOL_TELEMETRY_KV.put(ARENA_KV_LOCK_KEY, String(nowMs), { expirationTtl: 60 }).catch(() => {});
+      await env.HOLOSOL_TELEMETRY_KV.put(ARENA_KV_LOCK_KEY, String(nowMs), { expirationTtl: 180 }).catch(() => {});
     } catch {
       // fall through to single live refresh
     }
@@ -3438,7 +3476,7 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false) {
         .put(
           EDGE_ARENA_CACHE_URL,
           new Response(serialized, {
-            headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
+            headers: { "content-type": "application/json", "cache-control": "public, max-age=180, stale-while-revalidate=600" },
           })
         )
         .catch(() => {});
@@ -3738,14 +3776,14 @@ async function routeRequest(
     }
     if (rawSegs.length === 1) {
       const beforeSettled = runtime.metrics.x402Settlements;
-      const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+      const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed;
       const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
       const resp = await handleRpcPost(request, env, runtime, activeBurn, {
         sessionTokenOverride: token,
         waitUntil: waitUntilFn,
       });
       const settledNow = runtime.metrics.x402Settlements > beforeSettled;
-      const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+      const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed > beforeDrop;
       const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
       if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
       return resp;
@@ -3766,7 +3804,7 @@ async function routeRequest(
         );
       }
       const beforeSettled = runtime.metrics.x402Settlements;
-      const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+      const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed;
       const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
       const resp = await handleRpcPost(request, env, runtime, activeBurn, {
         url: evmUrl,
@@ -3775,7 +3813,7 @@ async function routeRequest(
         waitUntil: waitUntilFn,
       });
       const settledNow = runtime.metrics.x402Settlements > beforeSettled;
-      const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+      const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed > beforeDrop;
       const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
       if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
       return resp;
@@ -3859,11 +3897,11 @@ async function routeRequest(
 
   if (request.method === "POST" && (url.pathname === "/rpc" || url.pathname === "/")) {
     const beforeSettled = runtime.metrics.x402Settlements;
-    const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+    const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed;
     const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
     const resp = await handleRpcPost(request, env, runtime, activeBurn, { waitUntil: waitUntilFn });
     const settledNow = runtime.metrics.x402Settlements > beforeSettled;
-    const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+    const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed > beforeDrop;
     const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
     if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
     return resp;
@@ -3892,7 +3930,7 @@ async function routeRequest(
       );
     }
     const beforeSettled = runtime.metrics.x402Settlements;
-    const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed;
+    const beforeDrop = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed;
     const beforeTrial = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed;
     const resp = await handleRpcPost(request, env, runtime, activeBurn, {
       url: evmUrl,
@@ -3900,7 +3938,7 @@ async function routeRequest(
       waitUntil: waitUntilFn,
     });
     const settledNow = runtime.metrics.x402Settlements > beforeSettled;
-    const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed > beforeDrop;
+    const droppedNow = runtime.funnel.external.verifyFailed + runtime.funnel.external.settleFailed + runtime.funnel.stacc.verifyFailed + runtime.funnel.stacc.settleFailed > beforeDrop;
     const trialNow = runtime.trialMetrics.trialKeysIssued + runtime.trialMetrics.trialCallsServed > beforeTrial;
     if (settledNow || droppedNow || trialNow) schedulePersist(settledNow || trialNow);
     return resp;
@@ -3989,23 +4027,27 @@ async function routeRequest(
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/x402/arena") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
-    const forceFresh = url.searchParams.get("fresh") === "1";
-    const { snap } = await getLiveArenaSnapshot(env, forceFresh);
+    const forceFresh = url.searchParams.get("fresh") === "1" && isArenaFleetAuthorized(request, env);
+    const noFanout = isCatalogNoFanoutCaller(request);
+    const { snap } = await getLiveArenaSnapshot(env, forceFresh, { cacheOnly: noFanout });
     return new Response(request.method === "HEAD" ? null : JSON.stringify(snap, null, 2), {
       status: 200,
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": forceFresh ? "no-store" : `public, max-age=${Math.round(ARENA_CACHE_TTL_MS / 1000)}`,
+        "cache-control": forceFresh ? "no-store" : `public, max-age=${Math.round(ARENA_CACHE_TTL_MS / 1000)}, stale-while-revalidate=600`,
       },
     });
   }
 
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/api/x402/wares.json") {
     recordFunnelDiscovery(runtime, request, env, url.pathname, request.method);
-    const forceFresh = url.searchParams.get("fresh") === "1";
+    const forceFresh = url.searchParams.get("fresh") === "1" && isArenaFleetAuthorized(request, env);
     const contextHint = url.searchParams.get("context")?.trim().toLowerCase() || "solana";
-    const { snap, ctxObj } = await getLiveArenaSnapshot(env, forceFresh);
+    // Loop-breaker: sibling workers (torosol/starswar/surebets/etc) read cached Arena state only;
+    // normal clients still refresh through the bounded single-producer path.
+    const noFanout = isCatalogNoFanoutCaller(request);
+    const { snap, ctxObj } = await getLiveArenaSnapshot(env, forceFresh, { cacheOnly: noFanout });
     const wares = buildDynamicWaresPayload(
       snap,
       ctxObj,
@@ -4018,7 +4060,7 @@ async function routeRequest(
       headers: {
         "content-type": "application/json; charset=utf-8",
         "access-control-allow-origin": "*",
-        "cache-control": forceFresh ? "no-store" : `public, max-age=${Math.round(WARES_CACHE_TTL_MS / 1000)}`,
+        "cache-control": forceFresh ? "no-store" : `public, max-age=${Math.round(WARES_CACHE_TTL_MS / 1000)}, stale-while-revalidate=600`,
         "x-holosol-top-ev": wares.topEvHeader,
       },
     });
@@ -5032,7 +5074,9 @@ export default {
     const task = (async () => {
       await refreshFacilitatorSupported(runtime.facilitators, env);
       await computeFleetStats(env, false);
-      await getLiveArenaSnapshot(env, true).catch(() => {});
+      // Arena refresh runs in HTTP request context: scheduled-event subrequests to same-account
+      // workers.dev origins were returning 404s and poisoning the shared snapshot. On-demand
+      // requests refresh through the bounded single-producer path when the snapshot TTL expires.
       await cancelExpiredUnpaidMppIntents(env).catch(() => {});
       await persistTelemetryToKv(env, runtime, true);
     })();

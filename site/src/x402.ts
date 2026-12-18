@@ -734,6 +734,7 @@ export interface FunnelDropoffRecord {
   sampleMethod: string;
   sampleUa: string;
   facilitator?: string;
+  bucket?: CallerBucket;
 }
 
 export interface FunnelAttemptRecord {
@@ -1196,6 +1197,7 @@ export function recordFunnelDropoff(
       lastSeen: tsIso,
       sampleMethod: opts.method,
       sampleUa: safeUa,
+      bucket,
       ...(opts.facilitator ? { facilitator: opts.facilitator } : {}),
     });
   }
@@ -1454,7 +1456,7 @@ export function buildFunnelSnapshot(
     let settle_failed = state.settleFailed + upSf;
     const settled_200 = state.settled200 + up200;
     let attempted_payment = state.attemptedPayment + upAtt;
-    if (up !== undefined) {
+    {
       let dropVf = 0;
       let dropSf = 0;
       for (const d of state.dropoffs.values()) {
@@ -1596,7 +1598,14 @@ export function buildFunnelSnapshot(
       runtime.funnel.external.dropoffs.delete(k);
       continue;
     }
-    dropMap.set(k, { ...v });
+    dropMap.set(k, { ...v, bucket: "external" });
+  }
+  for (const [k, v] of runtime.funnel.stacc.dropoffs.entries()) {
+    if (!isDropoffFresh(v, nowMs)) {
+      runtime.funnel.stacc.dropoffs.delete(k);
+      continue;
+    }
+    dropMap.set(`stacc:${k}`, { ...v, bucket: "stacc" });
   }
   if (extRes.summary.no_retry_after_402 > 0) {
     dropMap.set("challenged_402:no_retry_after_402", {
@@ -1795,6 +1804,7 @@ interface PersistedTelemetryBlob {
   trialCallsServed?: number;
   trialConvertedToPaid?: number;
   extDropoffs: FunnelDropoffRecord[];
+  staccDropoffs?: FunnelDropoffRecord[];
   recentAttempts: FunnelAttemptRecord[];
   recentExternalX402?: ExternalX402RequestRecord[];
   rollingExtBuckets?: RollingFunnelMinuteBucket[];
@@ -1848,7 +1858,21 @@ export async function hydrateTelemetryFromKv(
         const key = `${d.stage}:${d.reason}`;
         const cur = runtime.funnel.external.dropoffs.get(key);
         if (!cur) {
-          runtime.funnel.external.dropoffs.set(key, { ...d });
+          runtime.funnel.external.dropoffs.set(key, { ...d, bucket: "external" });
+        } else if (d.count > cur.count) {
+          cur.count = d.count;
+          cur.lastSeen = d.lastSeen;
+        }
+      }
+    }
+    if (Array.isArray(blob.staccDropoffs)) {
+      for (const d of blob.staccDropoffs.slice(0, 32)) {
+        if (!d || typeof d.reason !== "string" || typeof d.stage !== "string") continue;
+        if (!isDropoffFresh(d, nowMs)) continue;
+        const key = `${d.stage}:${d.reason}`;
+        const cur = runtime.funnel.stacc.dropoffs.get(key);
+        if (!cur) {
+          runtime.funnel.stacc.dropoffs.set(key, { ...d, bucket: "stacc" });
         } else if (d.count > cur.count) {
           cur.count = d.count;
           cur.lastSeen = d.lastSeen;
@@ -1924,7 +1948,23 @@ export async function persistTelemetryToKv(
         continue;
       }
       const cur = mergedDropoffs.get(k);
-      if (!cur || d.count >= cur.count) mergedDropoffs.set(k, { ...d });
+      if (!cur || d.count >= cur.count) mergedDropoffs.set(k, { ...d, bucket: "external" });
+    }
+    const mergedStaccDropoffs = new Map<string, FunnelDropoffRecord>();
+    if (Array.isArray(prev.staccDropoffs)) {
+      for (const d of prev.staccDropoffs) {
+        if (d?.stage && d?.reason && isDropoffFresh(d, nowMs)) {
+          mergedStaccDropoffs.set(`${d.stage}:${d.reason}`, { ...d, bucket: "stacc" });
+        }
+      }
+    }
+    for (const [k, d] of runtime.funnel.stacc.dropoffs.entries()) {
+      if (!isDropoffFresh(d, nowMs)) {
+        runtime.funnel.stacc.dropoffs.delete(k);
+        continue;
+      }
+      const cur = mergedStaccDropoffs.get(k);
+      if (!cur || d.count >= cur.count) mergedStaccDropoffs.set(k, { ...d, bucket: "stacc" });
     }
     const cutoff60 = Math.floor(nowMs / 60_000) - 59;
     const mergedByMin = new Map<number, RollingFunnelMinuteBucket>();
@@ -1958,6 +1998,9 @@ export async function persistTelemetryToKv(
       trialCallsServed: Math.max(Number(prev.trialCallsServed ?? 0), runtime.trialMetrics.trialCallsServed),
       trialConvertedToPaid: Math.max(Number(prev.trialConvertedToPaid ?? 0), runtime.trialMetrics.trialConvertedToPaid),
       extDropoffs: Array.from(mergedDropoffs.values())
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 32),
+      staccDropoffs: Array.from(mergedStaccDropoffs.values())
         .sort((a, b) => b.count - a.count)
         .slice(0, 32),
       recentAttempts: runtime.funnel.recentAttempts.slice(0, 20).map(normalizeFunnelAttempt),
@@ -4551,12 +4594,16 @@ export function build402Response(
   const encoded = encodeHeaderJson(headerPr);
   const payToEvm = env.TREASURY_EVM ?? TREASURY_EVM_DEFAULT;
   const isEvmAffinity = Boolean(affinityChainSlug && affinityChainSlug !== "solana" && affinityChainSlug !== "arena");
-  const zeroSdkHint =
+  const paymentError = (errorMsg ?? "").trim();
+  const zeroSdkHintBase =
     errorMsg && /top up at|session unknown|session credits exhausted/i.test(errorMsg)
       ? `${errorMsg}`
       : isEvmAffinity
         ? `Payment Required ($0.001 = 20 cr / 10 reads, $0.01 = 200 cr / 100 reads). Zero-SDK plain URL for viem/ethers/cast: send native gas or USDC/USDT on ${affinityChainSlug} to ${payToEvm} & POST https://holosol.xyz/x402/claim {"chain":"${affinityChainSlug}","txHash":"0x..."} -> https://holosol.xyz/s/<token>/evm/${affinityChainSlug}; or pay per-call via x402 v2 (opt-in 5 free reads: -H "X-Holosol-Trial: 1").`
         : `Payment Required ($0.001 = 20 cr / 10 reads, $0.01 = 200 cr / 100 reads). Zero-SDK plain URL for unmodified web3.js/solana-cli: send SOL or USDC/USDT/USDG to ${env.TREASURY_SOL} & POST https://holosol.xyz/x402/claim {"chain":"solana","txSig":"..."} -> https://holosol.xyz/s/<token>; or pay per-call via x402 v2 (opt-in 5 free reads: -H "X-Holosol-Trial: 1").`;
+  const zeroSdkHint = paymentError && !zeroSdkHintBase.includes(paymentError)
+    ? `${zeroSdkHintBase} Payment error: ${paymentError.slice(0, 240)}`
+    : zeroSdkHintBase;
   const resolvedFreeTrial: FreeTrial402Offer = freeTrialOffer ?? {
     credits: 100,
     standardCalls: 50,
@@ -4586,6 +4633,7 @@ export function build402Response(
       code: JSONRPC_ERR_PAYMENT_REQUIRED,
       message: zeroSdkHint,
       data: {
+        ...(paymentError ? { paymentError: paymentError.slice(0, 240) } : {}),
         creditsRequired: quote.totalCredits,
         creditsRemaining,
         liveUsdPerCredit: pricing.liveUsdPerCredit,
@@ -4641,8 +4689,9 @@ export function build402Response(
       "content-type": "application/json; charset=utf-8",
       "access-control-allow-origin": "*",
       "access-control-expose-headers":
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Url, X-Holosol-Trial-Header, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Holosol-Payment-Error, X-Holosol-Arena, X-Holosol-Wares, X-Holosol-Top-EV, X-Holosol-Price-Usd-Per-Credit, X-Holosol-Fee-Usd, X-Holosol-Usage-Mult, X-Holosol-Caller-Mult, X-Holosol-Credits-Required, X-Holosol-Credits-Charged, X-Holosol-Credits-Remaining, X-Holosol-Trial-Url, X-Holosol-Trial-Header, X-Holosol-Trial-Credits-Remaining, X-Holosol-Upgrade-Url, X-Holosol-Trial-Remaining, X-Holosol-Trial-Limit, X-Holosol-Cache, X-Holosol-Plane, X-Holosol-Upstream, X-Holosol-Auto-Chunks",
       [HEADER_PAYMENT_REQUIRED]: encoded,
+      ...(paymentError ? { "x-holosol-payment-error": paymentError.slice(0, 240) } : {}),
       "x-holosol-trial-url": resolvedFreeTrial.sessionUrl ?? resolvedFreeTrial.claimUrl,
       "x-holosol-trial-header": "X-Holosol-Trial: 1",
       "x-holosol-arena": "https://holosol.xyz/api/x402/arena",
@@ -5932,6 +5981,8 @@ function trialRpcSucceeded(body: string, preview: boolean): boolean {
   }
 }
 
+const unauthBurstWindows = new Map<string, number[]>();
+
 export async function handleRpcPost(
   request: Request,
   env: GatewayEnv,
@@ -6144,6 +6195,44 @@ export async function handleRpcPost(
 
   const rawMethodsSummary = Array.from(new Set(reqs.map((r) => r.method))).sort().join(",");
   const methodsSummary = rawMethodsSummary.length > 96 ? `${rawMethodsSummary.slice(0, 93)}...` : rawMethodsSummary;
+  // Anti-burst guard: unauthenticated callers get at most 3 x402 challenges/min per IP+path.
+  // Prevents agent loops/scrapers from inflating paywall-hit rates with repeated getAccountInfo bursts.
+  if (!hasAnyPaymentOrAuth && !hasExplicitTrialOptIn(request) && reqs.length > 0) {
+    const rawClientUa = (request.headers.get("user-agent") || "").trim();
+    if (rawClientUa === "") {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: firstId,
+          error: {
+            code: -32029,
+            message: "User-Agent required for unauthenticated x402 probes. Use X-Holosol-Trial: 1 for 5 free reads/10m, a session token, or PAYMENT-SIGNATURE; no-UA getAccountInfo loops are rejected.",
+          },
+        },
+        { status: 429, headers: { "cache-control": "no-store", "retry-after": "60", "access-control-allow-origin": "*" } }
+      );
+    }
+    const burstIp = (request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
+    const burstKey = `${shortFnvHash(burstIp)}:${safePath}`;
+    const cut = nowMs - 60_000;
+    const wins = (unauthBurstWindows.get(burstKey) ?? []).filter((t) => t > cut);
+    if (wins.length >= 3) {
+      unauthBurstWindows.set(burstKey, wins);
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: firstId,
+          error: {
+            code: -32029,
+            message: "Rate limit exceeded: unauthenticated x402 challenge burst (max 3/min per IP+path). Retry in 60s, opt into 5 free reads with X-Holosol-Trial: 1, or pay with PAYMENT-SIGNATURE.",
+          },
+        },
+        { status: 429, headers: { "cache-control": "no-store", "retry-after": "60", "access-control-allow-origin": "*" } }
+      );
+    }
+    wins.push(nowMs);
+    unauthBurstWindows.set(burstKey, wins);
+  }
   const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
 
   // Check cache eligibility for single read-only request

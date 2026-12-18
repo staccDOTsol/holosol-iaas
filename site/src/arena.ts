@@ -10,9 +10,10 @@ import { TREASURY_USDC_ATA, redactSecrets } from "./x402";
 
 export const ARENA_SCHEMA_VERSION = "holosol.arena.v1";
 export const GAME_SCHEMA_VERSION = "holosol.game.v1";
-export const ARENA_CACHE_TTL_MS = 60_000;
-export const WARES_CACHE_TTL_MS = 60_000;
-export const SIBLING_FETCH_TIMEOUT_MS = 2_500;
+export const ARENA_CACHE_TTL_MS = 180_000;
+export const WARES_CACHE_TTL_MS = 180_000;
+export const SIBLING_FETCH_TIMEOUT_MS = 12_000;
+export const SIBLING_FETCH_CONCURRENCY = 4;
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
 export const WRAP_LAUNCHPAD_URL = "https://torosol.fun/wrap";
@@ -89,6 +90,7 @@ export const ARENA_SIBLING_ORIGINS: SiblingOriginConfig[] = [
     product: "starswar",
     name: "Stars War FOMO3D & toroSOL Pot",
     origin: "https://starswar.holosol.xyz",
+    fetchOrigin: "https://starswar-x402.jarettrsdunn.workers.dev",
     gamesUrl: "https://starswar.holosol.xyz/api/x402/games",
     mcpUrl: "https://starswar.holosol.xyz/mcp",
     chains: ["solana"],
@@ -493,7 +495,7 @@ export interface ArenaCacheState {
   wares: DynamicWaresPayload | null;
   waresAtMs: number;
   lastRefreshKickMs: number;
-  lkgByProduct: Map<string, { status: ArenaOriginStatus; games: ArenaGameEntry[]; savedAtMs: number }>;
+  lkgByProduct: Map<string, { status: ArenaOriginStatus; games: ArenaGameEntry[]; savedAtMs: number; torosolNavSol?: number | null }>;
   wrapCoinsLkg: { coins: string[]; savedAtMs: number } | null;
 }
 
@@ -804,6 +806,7 @@ async function fetchSingleOriginGamesUrl(
         accept: "application/json",
         "user-agent": "holosol-arena/1.0 (stacc-fleet)",
         "x-holosol-probe": "1",
+        "x-holosol-no-fanout": "1",
       },
     });
     const rttMs = Date.now() - started;
@@ -852,7 +855,7 @@ async function fetchSingleOriginGamesUrl(
     if (isPulseSnap) {
       const oc = (parsed.onchain && typeof parsed.onchain === "object" ? parsed.onchain : {}) as Record<string, unknown>;
       const ts = (oc.toroSol && typeof oc.toroSol === "object" ? oc.toroSol : {}) as Record<string, unknown>;
-      extractedToroNav = toFiniteOrNull(ts.navSol ?? ts.nav);
+      extractedToroNav = toFiniteOrNull(ts.navSol ?? ts.navFloorSol ?? ts.nav);
       const pulseSlot = toFiniteOrNull(oc.slot ?? (parsed.holosol as Record<string, unknown> | undefined)?.slot);
       return {
         status: {
@@ -956,6 +959,24 @@ async function fetchSingleOriginGamesUrl(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, () => worker()));
+  return results;
 }
 
 async function fetchSiblingOriginGames(
@@ -1255,7 +1276,7 @@ export async function fetchArenaSnapshot(
   // Skip redundant HTTP fetches for mirrorOf siblings (e.g. ftl-lping shares :8090 with ftl); derive status from primary.
   const primaryCfgs = ARENA_SIBLING_ORIGINS.filter((cfg) => !cfg.mirrorOf);
   const [primaryFetched, liveWrapCoins] = await Promise.all([
-    Promise.all(primaryCfgs.map((cfg) => fetchSiblingOriginGames(cfg, fetchFn))),
+    mapWithConcurrency(primaryCfgs, SIBLING_FETCH_CONCURRENCY, (cfg) => fetchSiblingOriginGames(cfg, fetchFn)),
     fetchLiveWrapPlayableCoins(fetchFn),
   ]);
   let resolvedWrapCoins: string[];
@@ -1298,6 +1319,7 @@ export async function fetchArenaSnapshot(
         status: res.status,
         games: res.games,
         savedAtMs: nowMs,
+        torosolNavSol: (res as { torosolNavSol?: number | null }).toroSolNavSol ?? null,
       });
       return res;
     }
@@ -1306,6 +1328,7 @@ export async function fetchArenaSnapshot(
       return {
         status: { ...lkg.status, rttMs: res.status.rttMs },
         games: lkg.games,
+        ...(lkg.torosolNavSol ? { torosolNavSol: lkg.torosolNavSol } : {}),
       };
     }
     return res;

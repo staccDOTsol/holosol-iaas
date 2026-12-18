@@ -447,6 +447,13 @@ export async function refreshFacilitatorSupported(
 }
 
 export function getActiveSolanaFeePayer(pool: FacilitatorPool, nowMs = Date.now()): string {
+  // Keep the advertised Solana feePayer deterministic (PayAI first) so client PAYMENT-SIGNATURE
+  // headers built from one 402/x402.json challenge keep matching the next challenge.
+  const order = ["PayAI", "Kobaru", "Ultravioleta", "Dexter"];
+  for (const name of order) {
+    const n = pool.nodes.find((x) => x.name === name && x.cooldownUntilMs <= nowMs && x.solanaFeePayer);
+    if (n?.solanaFeePayer) return n.solanaFeePayer;
+  }
   const ordered = pickHealthyFacilitators(pool, SOLANA_MAINNET_CAIP2, "exact", nowMs);
   for (const n of ordered) {
     if (n.solanaFeePayer) return n.solanaFeePayer;
@@ -496,7 +503,31 @@ export function buildMultiChainAccepts(opts: {
   nowMs?: number;
 }): MultiChainAcceptEntry[] {
   const nowMs = opts.nowMs ?? Date.now();
-  const solFacs = pickHealthyFacilitators(opts.pool, SOLANA_MAINNET_CAIP2, "exact", nowMs).filter((f) => {
+  // Deterministic Solana rail facilitator order: PayAI first, then Kobaru/Ultravioleta/Dexter.
+  // `pickHealthyFacilitators` rotates for load spreading, which made 402 accepts alternate feePayers
+  // between requests and broke agents that cached one challenge's PayAI feePayer.
+  const solPreference = ["PayAI", "Kobaru", "Ultravioleta", "Dexter"];
+  const seenSolUrls = new Set<string>();
+  const orderedSolNodes: FacilitatorNodeState[] = [];
+  for (const name of solPreference) {
+    const n = opts.pool.nodes.find(
+      (f) => f.name === name && f.cooldownUntilMs <= nowMs && Boolean(f.solanaFeePayer)
+    );
+    if (n && !seenSolUrls.has(n.url)) {
+      seenSolUrls.add(n.url);
+      orderedSolNodes.push(n);
+    }
+  }
+  for (const n of pickHealthyFacilitators(opts.pool, SOLANA_MAINNET_CAIP2, "exact", nowMs)) {
+    if (!seenSolUrls.has(n.url)) {
+      seenSolUrls.add(n.url);
+      orderedSolNodes.push(n);
+    }
+  }
+  const solFacs = orderedSolNodes.filter((f) => {
+    if (f.kinds.length > 0 && !f.kinds.some((k) => k.network === SOLANA_MAINNET_CAIP2 && k.scheme === "exact")) {
+      return false;
+    }
     if (f.name === "Dexter") {
       const solKind = f.kinds.find((k) => k.network === SOLANA_MAINNET_CAIP2 && k.scheme === "exact");
       const liveFloor = Number(solKind?.extra?.minPaymentAmountAtomic ?? 1000);

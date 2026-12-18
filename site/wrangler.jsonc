@@ -14,7 +14,7 @@
     { "pattern": "www.holosol.xyz", "custom_domain": true }
   ],
   "triggers": {
-    "crons": ["*/15 * * * *"]
+    "crons": ["*/5 * * * *"]
   },
   "kv_namespaces": [
     {
