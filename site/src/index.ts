@@ -3416,7 +3416,9 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false, opts: { cacheO
     return { snap, wares, ctxObj };
   };
 
-  const memMaxAgeMs = cacheOnly ? 60 * 60_000 : ARENA_CACHE_TTL_MS;
+  // In-memory / edge copies are only trusted while fresh (180s). Older snapshots are read from KV
+  // (cacheOnly callers accept KV up to 60m) so wares.json never sticks on an isolate-local stale snapshot.
+  const memMaxAgeMs = ARENA_CACHE_TTL_MS;
   if (!forceFresh && arenaCache.snapshot && nowMs - arenaCache.snapshotAtMs < memMaxAgeMs) {
     return applyArenaToRuntime(arenaCache.snapshot, arenaCache.snapshotAtMs);
   }
