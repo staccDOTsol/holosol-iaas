@@ -5982,6 +5982,12 @@ function trialRpcSucceeded(body: string, preview: boolean): boolean {
 }
 
 const unauthBurstWindows = new Map<string, number[]>();
+const unauthEvmIpWindows = new Map<string, number[]>();
+const unauthScraperPathWindows = new Map<string, number[]>();
+// Known RPC monitors/scrapers that poll holosol.xyz/evm/* without ever paying.
+// They still get one valid x402 challenge per IP+path per 10 min (so a real buyer using the same UA
+// can pay on the first try), but repeated probe loops get 429 instead of inflating 402 counts.
+const EVM_SCRAPER_UA_RE = /(?:noti-milo-rpc|rpchub|fcb-relay|rpcscan-prober|lumiere-paycheck-prober|myrpc\/)/i;
 
 export async function handleRpcPost(
   request: Request,
@@ -6213,25 +6219,101 @@ export async function handleRpcPost(
       );
     }
     const burstIp = (request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
-    const burstKey = `${shortFnvHash(burstIp)}:${safePath}`;
+    const ipHash = shortFnvHash(burstIp);
+    const burstKey = `${ipHash}:${safePath}`;
     const cut = nowMs - 60_000;
+    const isScraperUa = isEvmRoute && EVM_SCRAPER_UA_RE.test(rawClientUa);
+    const rateLimited = (message: string, retryAfter: string) =>
+      Response.json(
+        { jsonrpc: "2.0", id: firstId, error: { code: -32029, message } },
+        { status: 429, headers: { "cache-control": "no-store", "retry-after": retryAfter, "access-control-allow-origin": "*" } }
+      );
+
+    // 1) Known monitor/scraper UA on EVM: one challenge per IP+path per 10 min (durable via KV).
+    if (isScraperUa) {
+      const sCut = nowMs - 600_000;
+      const sKey = `holosol:rl:evm-scraper:v1:${burstKey}`;
+      const sWins = (unauthScraperPathWindows.get(burstKey) ?? []).filter((t) => t > sCut);
+      let kvBlocked = false;
+      if (env.HOLOSOL_TELEMETRY_KV) {
+        try {
+          const raw = await env.HOLOSOL_TELEMETRY_KV.get(sKey);
+          const ts = raw ? Number(raw) : NaN;
+          if (Number.isFinite(ts) && nowMs - ts < 600_000) kvBlocked = true;
+        } catch {
+          // ignore KV errors; in-memory guard still applies
+        }
+      }
+      if (sWins.length >= 1 || kvBlocked) {
+        unauthScraperPathWindows.set(burstKey, sWins);
+        return rateLimited(
+          "Rate limit exceeded: known scraper User-Agent on unauthenticated EVM RPC (max 1 x402 challenge per IP+path per 10 min). Use X-Holosol-Trial: 1, a session token, or PAYMENT-SIGNATURE.",
+          "600"
+        );
+      }
+    }
+
+    // 2) Per IP+path challenge cap: 2/min for EVM (down from 3), 3/min for /rpc.
+    const pathLimit = isEvmRoute ? 2 : 3;
     const wins = (unauthBurstWindows.get(burstKey) ?? []).filter((t) => t > cut);
-    if (wins.length >= 3) {
+    if (wins.length >= pathLimit) {
       unauthBurstWindows.set(burstKey, wins);
-      return Response.json(
-        {
-          jsonrpc: "2.0",
-          id: firstId,
-          error: {
-            code: -32029,
-            message: "Rate limit exceeded: unauthenticated x402 challenge burst (max 3/min per IP+path). Retry in 60s, opt into 5 free reads with X-Holosol-Trial: 1, or pay with PAYMENT-SIGNATURE.",
-          },
-        },
-        { status: 429, headers: { "cache-control": "no-store", "retry-after": "60", "access-control-allow-origin": "*" } }
+      return rateLimited(
+        `Rate limit exceeded: unauthenticated x402 challenge burst (max ${pathLimit}/min per IP+path). Retry in 60s, opt into 5 free reads with X-Holosol-Trial: 1, or pay with PAYMENT-SIGNATURE.`,
+        "60"
       );
     }
+
+    // 3) Cross-path EVM per-IP cap: 4 challenges/min across all /evm/* paths (durable via KV).
+    if (isEvmRoute) {
+      const evmKey = `holosol:rl:evm-ip:v1:${ipHash}`;
+      const evmWins = (unauthEvmIpWindows.get(ipHash) ?? []).filter((t) => t > cut);
+      let kvWins: number[] = [];
+      if (env.HOLOSOL_TELEMETRY_KV) {
+        try {
+          const raw = await env.HOLOSOL_TELEMETRY_KV.get(evmKey);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) kvWins = parsed.filter((t) => typeof t === "number" && t > cut);
+          }
+        } catch {
+          // ignore KV errors
+        }
+      }
+      const effectiveCount = Math.max(evmWins.length, kvWins.length);
+      if (effectiveCount >= 4) {
+        unauthEvmIpWindows.set(ipHash, evmWins);
+        return rateLimited(
+          "Rate limit exceeded: unauthenticated EVM challenge burst (max 4/min per IP across /evm/*). Retry in 60s, opt into 5 free reads with X-Holosol-Trial: 1, or pay with PAYMENT-SIGNATURE.",
+          "60"
+        );
+      }
+      evmWins.push(nowMs);
+      unauthEvmIpWindows.set(ipHash, evmWins);
+      if (env.HOLOSOL_TELEMETRY_KV) {
+        const merged = [...kvWins, nowMs].slice(-8);
+        try {
+          await env.HOLOSOL_TELEMETRY_KV.put(evmKey, JSON.stringify(merged), { expirationTtl: 120 });
+        } catch {
+          // ignore KV write errors
+        }
+      }
+    }
+
     wins.push(nowMs);
     unauthBurstWindows.set(burstKey, wins);
+
+    // 4) Commit scraper path challenge after all checks pass (so 429s do not burn the 10-min allowance).
+    if (isScraperUa) {
+      unauthScraperPathWindows.set(burstKey, [nowMs]);
+      if (env.HOLOSOL_TELEMETRY_KV) {
+        try {
+          await env.HOLOSOL_TELEMETRY_KV.put(`holosol:rl:evm-scraper:v1:${burstKey}`, String(nowMs), { expirationTtl: 660 });
+        } catch {
+          // ignore KV write errors
+        }
+      }
+    }
   }
   const pricing = getCurrentPricingSnapshot(runtime, activeBurnUsdPerHr, 0, false, nowMs);
 
