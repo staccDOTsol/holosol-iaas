@@ -482,6 +482,20 @@ async fn serve_snapshot_request(
         SnapshotKind::Incremental => state.cfg.snapshot_inc_credits.max(1),
     };
 
+    // 0. Nothing on disk: answer 503 before any 402 or payment check, so no caller pays for a missing file.
+    if entry.is_none() {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "snapshot not yet available on this node",
+                "manifest": "/snapshots/latest.json"
+            })),
+        )
+            .into_response();
+        attach_discovery_headers(&mut resp);
+        return resp;
+    }
+
     // 1. Internal fleet bypass (zero credit charge, tagged stacc-fleet)
     if is_fleet_authorized(&state, &headers, &query) {
         let Some(e) = entry else {
@@ -773,6 +787,24 @@ mod tests {
             .with_state(state.clone());
 
         (app, state, base)
+    }
+
+    #[tokio::test]
+    async fn missing_snapshot_returns_503_before_any_402() {
+        let (app, _state, tmp) = mk_snapshot_test_app();
+        for entry in std::fs::read_dir(tmp.join("snapshots")).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        for uri in ["/snapshot.tar.bz2", "/incremental-snapshot.tar.bz2"] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "expected 503 on {uri}");
+            assert!(r.headers().get(HEADER_PAYMENT_REQUIRED).is_none(), "no 402 terms on {uri}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
