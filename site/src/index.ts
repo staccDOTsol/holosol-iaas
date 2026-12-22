@@ -1990,7 +1990,8 @@ function renderDashboard(env: Env, stats: FleetStatsPayload): string {
       : ftl.msgsPerHr > 0
         ? `${fmtCompactRate(ftl.msgsPerHr)} msgs/hr`
         : "no stream data";
-  const totalEvmSynced = stats.nodes.reduce((acc, n) => acc + (n.evmChainsSynced ?? 0), 0);
+  // Each node syncs the same 13 chains, so the fleet figure is the best node, not the sum.
+  const totalEvmSynced = stats.nodes.reduce((acc, n) => Math.max(acc, n.evmChainsSynced ?? 0), 0);
   const heroSovLabel = `${totalEvmSynced}/13 EVM ARCHIVES SYNCING`;
   const heroRpsVal = Math.max(pmf.liveRps, pmf.stacc.sustainedRps + pmf.external.challenges402Rps);
   const cachedSnap = arenaCache.snapshot;
@@ -3342,7 +3343,7 @@ Snapshots (10G x402): https://holosol.xyz/snapshots/latest.json</pre>
       if (hRps > 0) rollMetric("rps", "hero-rps", hRps, function(v){ return v.toFixed(1) + " RPS"; }, 260);
       else setTxt("hero-rps", "0.0 RPS");
       if (Array.isArray(d.nodes)) {
-        var evmSyncedSum = d.nodes.reduce(function(a, x){ return a + Number(x.evmChainsSynced || 0); }, 0);
+        var evmSyncedSum = d.nodes.reduce(function(a, x){ return Math.max(a, Number(x.evmChainsSynced || 0)); }, 0);
         setTxt("hero-sov", evmSyncedSum + "/13 EVM ARCHIVES SYNCING");
       }
 
