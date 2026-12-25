@@ -1,10 +1,10 @@
-# Holosol Live RPC Speed, Slot-Lead, and 100x+ Auto-Chunking Benchmarks
+# Holosol Live RPC Speed, Slot-Race, and 100x+ Auto-Chunking Benchmarks
 
 Reproducible live mainnet benchmarks comparing **`holosol.xyz`** (Cloudflare edge routing to sovereign Cherry bare metal `holosol-chi-1` in US-Chicago and `holosol-lt-1` in LT-Siauliai) against public Solana and EVM RPC endpoints (`api.mainnet-beta.solana.com`, `publicnode`, `mainnet.base.org`, `ankr`, `drpc`).
 
 All measurements below were collected live on **2026-12-13 UTC** from a single North America vantage (`CF-Ray: EWR`) using the zero-dependency Python 3 harness in [`benchmarks/benchmark_holosol.py`](./benchmarks/benchmark_holosol.py), backed by sanitized raw JSON receipts:
 
-- Latency and synchronized slot/block tip lead: [`benchmarks/receipts/latency-and-lead.json`](./benchmarks/receipts/latency-and-lead.json) (`2026-12-13T19:33:54Z` to `19:38:45Z`)
+- Latency and synchronized slot/block tip races: [`benchmarks/receipts/latency-and-lead.json`](./benchmarks/receipts/latency-and-lead.json) (`2026-12-13T19:33:54Z` to `19:38:45Z`)
 - 10,000-key `getMultipleAccounts` and 500,000-block `eth_getLogs`: [`benchmarks/receipts/gma10k-and-getlogs500k.json`](./benchmarks/receipts/gma10k-and-getlogs500k.json) (`2026-12-13T19:39:05Z` to `19:41:18Z`)
 - 10,000 unique real Solana mainnet account pubkeys fixture: [`benchmarks/fixtures/solana_10k_pubkeys.json`](./benchmarks/fixtures/solana_10k_pubkeys.json) (sampled at slot `481126023`)
 
@@ -12,7 +12,7 @@ All measurements below were collected live on **2026-12-13 UTC** from a single N
 
 1. **10,000-key `getMultipleAccounts` in a single JSON-RPC call**: `https://holosol.xyz/rpc` auto-chunked `10,000` unique mainnet pubkeys across `100` chunks on `cherry-chi1` in **`1,586.7 ms`** (`HTTP 200`, `10,000/10,000` accounts returned, `6,964` non-null live accounts, exact order verified, `1,001` credits = `$0.050` at cold-start ceiling or `$0.005` at floor). That is **`2.11x` faster** than client-side `100 x 100` chunking against `chi-1` (`3,349.4 ms`, identical `6,964` non-null accounts). Every tested public Solana RPC rejected the single call (`api.mainnet-beta.solana.com`: `HTTP 413`, and `-32602 max 100` at 101 keys; `publicnode`: `HTTP 403 max 10 accounts`; `ankr`: `HTTP 403` key-gated; `drpc`: `HTTP 400` paid-plan-gated). Under client-side `100 x 100` chunking (concurrency 6), `api.mainnet-beta.solana.com` hit `HTTP 429` after 39 chunks (`3,900` accounts).
 2. **500,000-block `eth_getLogs` on Base in a single JSON-RPC call**: `https://holosol.xyz/evm/base` auto-split `500,000` Base mainnet blocks (`69,502,088` to `70,002,087`, ~11.5 days) across `100` windows on `cherry-chi1-evm` in **`2,457.1 ms`**, returning all **`358`** real Uniswap V2 Factory `PairCreated` logs (`358 == 358` exact match with a direct bare-metal `chi-1` `100 x 5,000`-block sweep taking `4,618.1 ms`, **`1.88x` faster** end-to-end, `300` credits = `$0.015` ceiling / `$0.0015` floor). Every tested public Base RPC failed (`publicnode`: `exceed maximum block range: 50000`; `mainnet.base.org`: `HTTP 429`; `drpc`: `ranges over 100 blocks`; `ankr`: `Unauthorized`).
-3. **Solana latency and synchronized slot lead**: `holosol-chi-1` achieved **`50.15 ms` p50 / `89.95 ms` p95** on uncached `getSlot` (`15/15`), beating `publicnode` (`73.18 ms` p50 / `162.17 ms` p95) and beating `api.mainnet-beta.solana.com` on p95 tail (`112.58 ms`). Across 15 barrier-synchronized rounds, `holosol.xyz/rpc` averaged **`+0.20` slots ahead of `api.mainnet-beta.solana.com`** on both `processed` and `confirmed` commitment, and ahead of `publicnode` by **`+3.67` slots (`processed`)** and **`+1.27` slots (`confirmed`)**.
+3. **Solana latency and synchronized slot races**: `holosol-chi-1` achieved **`50.15 ms` p50 / `89.95 ms` p95** on `getSlot` (`15/15`, 6 of them from its own cache), beating `publicnode` (`73.18 ms` p50 / `162.17 ms` p95) and beating `api.mainnet-beta.solana.com` on p95 tail (`112.58 ms`). In 30 barrier-synchronized rounds (15 `processed`, 15 `confirmed`), `holosol.xyz/rpc` was ahead of `api.mainnet-beta.solana.com` in **3**, tied in **12** and behind in **15**. Its mean is still `+0.20` slots on both, because one round in each counts `+11`: there its answer came about 2.5 seconds after the official one. Without those two rounds the mean is `-0.57` on both. Against `publicnode` it was ahead in **21** of the 30 rounds, tied in 6 and behind in 3, on average by **`+3.67` slots (`processed`)** and **`+1.27` slots (`confirmed`)**.
 4. **Base latency**: `holosol-chi-1` E8 EVM shard achieved **`49.69 ms` p50 / `115.11 ms` p95** on `eth_blockNumber` (`15/15`), ahead of `publicnode` (`57.74 ms` / `142.42 ms`), `drpc` (`52.09 ms` / `149.44 ms`), and `mainnet.base.org` p95 (`116.87 ms`).
 5. **Honest limitations observed**:
    - **Vantage and EU node tail**: `holosol-lt-1` is hosted in Lithuania (EU). From a US East vantage, transatlantic RTT plus shared fleet workload produced `171.31 ms` p50 on Ethereum `eth_blockNumber` and `674.41 ms` p50 spaced (`14/15`, 1 read timeout) / `209.08 ms` p50 burst (`15/15`) on Solana `getSlot`. Because `holosol.xyz/rpc` weights `chi-1` (`2`) alongside `lt-1` (`1`), the 5/15 spaced calls routed to `lt-1` raised edge p95 to `886.9 ms`.
@@ -70,7 +70,7 @@ Warm latency uses persistent HTTPS keep-alive connections (2 warmup requests exc
 
 ---
 
-## 2. Synchronized Slot Lead and Block Tip Lead
+## 2. Synchronized Slot and Block Tip Races
 
 All live endpoints are pre-warmed and dispatched simultaneously using a `threading.Barrier` across synchronized rounds spaced beyond edge cache TTLs (`1.2 s` on Solana, `1.5 s` on Base, `2.0 s` on Ethereum). Positive `Mean Delta vs Baseline` means ahead of baseline; `0` means tied with the round leader.
 
@@ -93,6 +93,8 @@ All live endpoints are pre-warmed and dispatched simultaneously using a `threadi
 | `lt1.holosol.xyz` | 8/15 (53.3%) | -1.20 | -0.40 | 1 / 7 / 7 | 591.38 |
 | `api.mainnet-beta.solana.com` | 13/15 (86.7%) | -0.80 | 0.00 | 0 / 15 / 0 | 39.10 |
 | `solana-rpc.publicnode.com` | 2/15 (13.3%) | -1.87 | -1.07 | 0 / 2 / 13 | 62.83 |
+
+**Why the mean of `holosol.xyz/rpc` is positive in both tables.** The requests start together, but the answers do not come back together, and a later answer can carry a newer slot. Two rounds show it: `processed` round 8 (`+11`, answer after `2,583.68 ms` against `37.96 ms`) and `confirmed` round 11 (`+11`, `2,586.20 ms` against `36.45 ms`). Slots rose by about 4.7 per second during the test, so 2.5 seconds are about 12 slots. Without those two rounds both means against `api.mainnet-beta.solana.com` are `-0.57`; the medians over all rounds are `-1` (`processed`) and `0` (`confirmed`). The same two rounds are in the means against `publicnode`: `+3.67` and `+1.27` with them, `+2.93` and `+0.50` without.
 
 ### 2.3 EVM Synchronized Block Tip (`eth_blockNumber`, 10 rounds, baseline = PublicNode)
 
