@@ -1,4 +1,5 @@
 mod ingest;
+mod leaf_refresh;
 mod live_feeder;
 mod replay;
 mod rpc_handlers;
@@ -56,6 +57,11 @@ struct IndexerCli {
     /// Extra program IDs to subscribe to at `confirmed` commitment (SPL Token & Token-2022 always included)
     #[arg(long, env = "HOLO_WATCHED_PROGRAMS", value_delimiter = ',')]
     watched_programs: Vec<String>,
+
+    /// Optional leaf JSON-RPC HTTP URL. When set, token-account answers are re-read from the leaf
+    /// first, so closed accounts and balances the live feeder missed are corrected.
+    #[arg(long, env = "HOLO_LEAF_HTTP")]
+    leaf_http: Option<String>,
 }
 
 struct IndexerState {
@@ -64,6 +70,8 @@ struct IndexerState {
     archive_dir: Option<PathBuf>,
     reader_bin: PathBuf,
     archive_stats: Arc<RwLock<ArchiveStats>>,
+    leaf_http: Option<String>,
+    http: reqwest::Client,
 }
 
 #[tokio::main]
@@ -114,6 +122,8 @@ async fn main() -> anyhow::Result<()> {
         archive_dir: cli.archive_dir,
         reader_bin: cli.reader_bin,
         archive_stats,
+        leaf_http: cli.leaf_http.filter(|u| !u.trim().is_empty()),
+        http: reqwest::Client::new(),
     });
 
     let app = Router::new()
@@ -153,16 +163,28 @@ async fn handle_rpc(State(state): State<Arc<IndexerState>>, body: Bytes) -> Resp
 
     match payload {
         JsonRpcPayload::Single(req) => {
+            refresh_token_accounts(&state, &req).await;
             let res = handle_indexer_rpc(&state.store, &req);
             (StatusCode::OK, Json(res)).into_response()
         }
         JsonRpcPayload::Batch(reqs) => {
+            for r in &reqs {
+                refresh_token_accounts(&state, r).await;
+            }
             let out: Vec<Value> = reqs
                 .iter()
                 .map(|r| handle_indexer_rpc(&state.store, r))
                 .collect();
             (StatusCode::OK, Json(out)).into_response()
         }
+    }
+}
+
+async fn refresh_token_accounts(state: &IndexerState, req: &holo_common::rpc::JsonRpcRequest) {
+    let Some(leaf) = state.leaf_http.as_deref() else { return };
+    let keys = leaf_refresh::keys_to_check(&state.store, req);
+    if !keys.is_empty() {
+        leaf_refresh::refresh(&state.store, &state.http, leaf, &keys).await;
     }
 }
 

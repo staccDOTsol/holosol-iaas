@@ -46,14 +46,14 @@ fn handle_get_account_info(store: &IndexStore, req: &JsonRpcRequest, slot: u64) 
         .and_then(|e| e.as_str())
         .unwrap_or("base64");
     match store.get_account(pubkey) {
-        Ok(Some(acct)) => json!({
-            "jsonrpc": "2.0",
-            "id": req.id,
-            "result": {
-                "context": { "slot": slot },
-                "value": format_account_json(&acct, encoding, None)
-            }
-        }),
+        Ok(Some(acct)) => match format_account_json(store, &acct, encoding, None) {
+            Ok(value) => json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "result": { "context": { "slot": slot }, "value": value }
+            }),
+            Err(e) => jsonrpc_error(req.id.clone(), -32603, e),
+        },
         Ok(None) => json!({
             "jsonrpc": "2.0",
             "id": req.id,
@@ -126,10 +126,11 @@ fn handle_get_program_accounts(
             next_pagination_key = Some(acct.pubkey.clone());
             break;
         }
-        matched.push(json!({
-            "pubkey": acct.pubkey,
-            "account": format_account_json(&acct, encoding, data_slice),
-        }));
+        let account = match format_account_json(store, &acct, encoding, data_slice) {
+            Ok(v) => v,
+            Err(e) => return jsonrpc_error(req.id.clone(), -32603, e),
+        };
+        matched.push(json!({ "pubkey": acct.pubkey, "account": account }));
     }
     if next_pagination_key.is_none() {
         next_pagination_key = raw_next;
@@ -176,15 +177,19 @@ fn handle_token_accounts_by_owner(store: &IndexStore, req: &JsonRpcRequest, slot
 
     match store.scan_token_accounts_by_owner(owner, mint_filter, prog_filter) {
         Ok(accts) => {
-            let value: Vec<Value> = accts
+            let value: Result<Vec<Value>, String> = accts
                 .into_iter()
                 .map(|a| {
-                    json!({
+                    Ok(json!({
                         "pubkey": a.pubkey,
-                        "account": format_account_json(&a, encoding, None),
-                    })
+                        "account": format_account_json(store, &a, encoding, None)?,
+                    }))
                 })
                 .collect();
+            let value = match value {
+                Ok(v) => v,
+                Err(e) => return jsonrpc_error(req.id.clone(), -32603, e),
+            };
             json!({
                 "jsonrpc": "2.0",
                 "id": req.id,
@@ -213,15 +218,19 @@ fn handle_token_accounts_by_delegate(store: &IndexStore, req: &JsonRpcRequest, s
 
     match store.scan_token_accounts_by_delegate(delegate, mint_filter, prog_filter) {
         Ok(accts) => {
-            let value: Vec<Value> = accts
+            let value: Result<Vec<Value>, String> = accts
                 .into_iter()
                 .map(|a| {
-                    json!({
+                    Ok(json!({
                         "pubkey": a.pubkey,
-                        "account": format_account_json(&a, encoding, None),
-                    })
+                        "account": format_account_json(store, &a, encoding, None)?,
+                    }))
                 })
                 .collect();
+            let value = match value {
+                Ok(v) => v,
+                Err(e) => return jsonrpc_error(req.id.clone(), -32603, e),
+            };
             json!({
                 "jsonrpc": "2.0",
                 "id": req.id,
@@ -525,31 +534,59 @@ fn matches_filters(data: &[u8], filters: &[Value]) -> bool {
     true
 }
 
+/// Decimals of an indexed mint, or None when the mint is not in the index.
+fn mint_decimals(store: &IndexStore, mint_b58: &str) -> Option<u8> {
+    let acct = store.get_account(mint_b58).ok()??;
+    let raw = STANDARD.decode(&acct.data_base64).ok()?;
+    parse_mint_account(&acct.owner, &raw).map(|m| m.decimals)
+}
+
+/// Agave-style uiAmountString: the amount scaled by decimals, trailing zeros trimmed.
+pub(crate) fn ui_amount_string(amount: u64, decimals: u8) -> String {
+    if decimals == 0 {
+        return amount.to_string();
+    }
+    let d = decimals as usize;
+    let digits = format!("{:0>width$}", amount, width = d + 1);
+    let (int_part, frac_part) = digits.split_at(digits.len() - d);
+    let frac = frac_part.trim_end_matches('0');
+    if frac.is_empty() { int_part.to_string() } else { format!("{int_part}.{frac}") }
+}
+
+/// Errs when a parsed token account's mint is not indexed, so the gateway can fail over
+/// instead of serving a guessed decimals value.
 fn format_account_json(
+    store: &IndexStore,
     acct: &StoredAccount,
     encoding: &str,
     data_slice: Option<(usize, usize)>,
-) -> Value {
+) -> Result<Value, String> {
     let raw = STANDARD.decode(&acct.data_base64).unwrap_or_default();
     let space = raw.len();
 
     let data_field = if encoding == "jsonParsed"
         && let Some(tok) = parse_token_account(&acct.owner, &raw)
     {
+        let mint_b58 = bs58::encode(tok.mint).into_string();
+        let Some(decimals) = mint_decimals(store, &mint_b58) else {
+            return Err(format!("mint {mint_b58} not indexed"));
+        };
+        let ui_string = ui_amount_string(tok.amount, decimals);
         json!({
             "program": if tok.is_token_2022 { "spl-token-2022" } else { "spl-token" },
             "space": space,
             "parsed": {
                 "type": "account",
                 "info": {
-                    "mint": bs58::encode(tok.mint).into_string(),
+                    "mint": mint_b58,
                     "owner": bs58::encode(tok.owner).into_string(),
                     "isNative": tok.is_native,
                     "state": match tok.state { 1 => "initialized", 2 => "frozen", _ => "uninitialized" },
                     "tokenAmount": {
                         "amount": tok.amount.to_string(),
-                        "decimals": 9,
-                        "uiAmountString": tok.amount.to_string()
+                        "decimals": decimals,
+                        "uiAmount": ui_string.parse::<f64>().ok(),
+                        "uiAmountString": ui_string
                     }
                 }
             }
@@ -569,12 +606,26 @@ fn format_account_json(
         }
     };
 
-    json!({
+    Ok(json!({
         "lamports": acct.lamports,
         "owner": acct.owner,
         "data": data_field,
         "executable": acct.executable,
         "rentEpoch": acct.rent_epoch,
         "space": space
-    })
+    }))
+}
+
+#[cfg(test)]
+mod decimals_tests {
+    use super::ui_amount_string;
+
+    #[test]
+    fn ui_amount_uses_the_mint_decimals() {
+        assert_eq!(ui_amount_string(495_565_909_274, 6), "495565.909274");
+        assert_eq!(ui_amount_string(1_500_000, 6), "1.5");
+        assert_eq!(ui_amount_string(42, 0), "42");
+        assert_eq!(ui_amount_string(5, 9), "0.000000005");
+        assert_eq!(ui_amount_string(0, 6), "0");
+    }
 }
