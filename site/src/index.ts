@@ -5082,7 +5082,7 @@ async function routeRequest(
       mint: "CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
       extensions: {
         website: "https://holosol.xyz",
-        twitter: "https://x.com/STACCart",
+        twitter: "https://x.com/staccoverflow",
         x402: "https://holosol.xyz/.well-known/x402.json",
         pulse: "https://holosol.xyz/pulse",
         t22Verify: "https://holosol.xyz/api/x402/t22/CbVwNM5WuBhrGbZTc1Yfxy8Ec2r85trYznuZe4uJb24D",
