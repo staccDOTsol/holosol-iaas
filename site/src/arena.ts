@@ -1269,6 +1269,21 @@ export function buildArenaCombos(
   ];
 }
 
+// A refresh that loses half or more of the live origins at once is far more
+// likely to be a bad probe run (cold isolate, local network blip) than a real
+// outage. Keep serving the shared snapshot for a bounded window in that case,
+// instead of overwriting it for every caller.
+export const ARENA_COLLAPSE_GUARD_MS = 15 * 60_000;
+export function isArenaProbeCollapse(
+  prior: { savedAtMs?: number; snap?: Pick<ArenaSnapshot, "productsLive"> } | null,
+  next: Pick<ArenaSnapshot, "productsLive">,
+  nowMs: number
+): boolean {
+  if (!prior?.snap || typeof prior.savedAtMs !== "number") return false;
+  if (nowMs - prior.savedAtMs >= ARENA_COLLAPSE_GUARD_MS) return false;
+  return prior.snap.productsLive >= 4 && next.productsLive * 2 <= prior.snap.productsLive;
+}
+
 export async function fetchArenaSnapshot(
   cache: ArenaCacheState,
   ctx: HolosolNativeArenaContext,

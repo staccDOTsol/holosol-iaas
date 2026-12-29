@@ -13,6 +13,7 @@ import {
   createArenaCacheState,
   fetchArenaSnapshot,
   getCachedWaresFast,
+  isArenaProbeCollapse,
 } from "./arena";
 import {
   DEFAULT_PRICING_CONFIG,
@@ -3544,6 +3545,7 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false, opts: { cacheO
     return applyArenaToRuntime(arenaCache.snapshot, arenaCache.snapshotAtMs);
   }
 
+  let priorShared: { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> } | null = null;
   if (env.HOLOSOL_TELEMETRY_KV) {
     if (!forceFresh && edgeCache) {
       try {
@@ -3565,6 +3567,7 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false, opts: { cacheO
       ]);
       if (rawSnap) {
         const parsed = JSON.parse(rawSnap) as { savedAtMs?: number; snap?: Awaited<ReturnType<typeof fetchArenaSnapshot>> };
+        priorShared = parsed;
         const ageMs = typeof parsed?.savedAtMs === "number" ? nowMs - parsed.savedAtMs : Number.POSITIVE_INFINITY;
         // Circuit breaker: serve shared KV snapshot when < 60s old OR while another isolate holds the 60s refresh lock
         const kvFresh = !forceFresh && (ageMs < (cacheOnly ? 60 * 60_000 : ARENA_CACHE_TTL_MS) || (Boolean(rawLock) && ageMs < 15 * 60_000));
@@ -3589,6 +3592,10 @@ async function getLiveArenaSnapshot(env: Env, forceFresh = false, opts: { cacheO
   }
 
   const snap = await fetchArenaSnapshot(arenaCache, ctxObj, { forceFresh });
+  if (priorShared?.snap && isArenaProbeCollapse(priorShared, snap, nowMs)) {
+    // Don't let one failed probe run overwrite the shared snapshot for everyone.
+    return applyArenaToRuntime(priorShared.snap, priorShared.savedAtMs!);
+  }
   const res = applyArenaToRuntime(snap, nowMs);
   if (env.HOLOSOL_TELEMETRY_KV) {
     const serialized = JSON.stringify({ savedAtMs: nowMs, snap });
