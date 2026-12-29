@@ -1492,13 +1492,14 @@ impl AppState {
         let slot_body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]});
         let health_body = serde_json::json!({"jsonrpc":"2.0","id":2,"method":"getHealth"});
         let fab_body = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"getFirstAvailableBlock"});
+        let clock_body = serde_json::json!({"jsonrpc":"2.0","id":4,"method":"getAccountInfo","params":["SysvarC1ock11111111111111111111111111111111",{"encoding":"jsonParsed","commitment":"processed"}]});
         let count = self.cfg.leaf_urls.len();
         let mut results: Vec<(usize, bool, Option<u64>, Option<u64>, u64)> = Vec::with_capacity(count);
 
         for i in 0..count {
             let url = self.cfg.leaf_urls[i].clone();
             let t0 = Instant::now();
-            let (health_res, slot_res, fab_res) = tokio::join!(
+            let (health_res, slot_res, fab_res, clock_res) = tokio::join!(
                 self.http
                     .post(&url)
                     .timeout(Duration::from_secs(3))
@@ -1513,6 +1514,11 @@ impl AppState {
                     .post(&url)
                     .timeout(Duration::from_secs(3))
                     .json(&fab_body)
+                    .send(),
+                self.http
+                    .post(&url)
+                    .timeout(Duration::from_secs(3))
+                    .json(&clock_body)
                     .send(),
             );
             let rtt = t0.elapsed().as_millis() as u64;
@@ -1549,7 +1555,20 @@ impl AppState {
                 _ => None,
             };
 
-            results.push((i, health_ok, slot_opt, fab_opt, rtt));
+            let chain_ts = match clock_res {
+                Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().and_then(|v| {
+                    v.pointer("/result/value/data/parsed/info/unixTimestamp")
+                        .and_then(|t| t.as_i64())
+                }),
+                _ => None,
+            };
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let clock_ok = leaf_clock_within(chain_ts, now_ts, self.cfg.max_clock_lag_secs);
+
+            results.push((i, health_ok && clock_ok, slot_opt, fab_opt, rtt));
         }
 
         let max_slot = results
@@ -1721,5 +1740,28 @@ mod tests {
         assert!(state.leaf_health.get(&0).unwrap().healthy);
         assert!(!state.leaf_health.get(&1).unwrap().healthy);
         let _ = std::fs::remove_file(&state.cfg.state_path);
+    }
+}
+
+/// True when the leaf's on-chain Clock (unix seconds) is no more than
+/// `max_lag_secs` behind wall time. An unreadable clock counts as fine, so a
+/// failed sysvar read never drains a leaf on its own.
+pub(crate) fn leaf_clock_within(chain_ts: Option<i64>, now_ts: i64, max_lag_secs: i64) -> bool {
+    chain_ts
+        .map(|t| now_ts.saturating_sub(t) <= max_lag_secs)
+        .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod leaf_clock_tests {
+    use super::leaf_clock_within;
+
+    #[test]
+    fn leaf_clock_lag_marks_far_behind_leaf_unhealthy() {
+        let now = 1_800_000_000;
+        assert!(leaf_clock_within(Some(now - 2), now, 90));
+        assert!(leaf_clock_within(Some(now - 90), now, 90));
+        assert!(!leaf_clock_within(Some(now - 7738), now, 90));
+        assert!(leaf_clock_within(None, now, 90));
     }
 }

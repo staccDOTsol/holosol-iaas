@@ -93,6 +93,12 @@ pub struct GwConfig {
     #[arg(long, env = "HOLO_MAX_SLOT_LAG", default_value_t = 8)]
     pub max_slot_lag: u64,
 
+    /// Max seconds a leaf's on-chain Clock may trail wall time before it is
+    /// marked unhealthy. Catches a leaf that is far behind the cluster even
+    /// when every leaf this gateway sees is behind by the same amount.
+    #[arg(long, env = "HOLO_MAX_CLOCK_LAG_SECS", default_value_t = 90)]
+    pub max_clock_lag_secs: i64,
+
     /// Solana CAIP-2 network id
     #[arg(long, env = "HOLO_SOLANA_NETWORK", default_value = SOLANA_MAINNET_CAIP2)]
     pub solana_network: String,
