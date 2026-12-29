@@ -711,14 +711,23 @@ pub fn extract_payment_header(headers: &HeaderMap) -> Option<Result<&str, &'stat
 }
 
 pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let stream_processed_slot = state.stream_hub.local_processed_slot.load(Ordering::Relaxed);
+    let stream_head_slot = state.stream_hub.head_slot.load(Ordering::Relaxed);
     let leaves: Vec<Value> = state
         .leaf_health
         .iter()
         .map(|e| {
+            // Merge sub-ms WS local_processed_slot (frozen/slotNotification only, never pre-replay shreds)
+            // into local leaf (index 0) when healthy so /health tracks exact processed tip with 0 lag.
+            let live_slot = if *e.key() == 0 && e.healthy {
+                e.slot.max(stream_processed_slot)
+            } else {
+                e.slot
+            };
             json!({
                 "index": *e.key(),
                 "healthy": e.healthy,
-                "slot": e.slot,
+                "slot": live_slot,
                 "rttMs": e.last_rtt_ms,
                 "firstAvailableBlock": e.first_available_block,
             })
@@ -731,6 +740,7 @@ pub async fn handle_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "status": "ok",
         "feePayer": state.fee_payer_pubkey,
         "leaves": leaves,
+        "streamHeadSlot": stream_head_slot,
         "evmChains": evm_chains,
         "evmLocalChains": evm_local_chains,
         "indexerConfigured": !state.cfg.indexer_url.trim().is_empty(),
