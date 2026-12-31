@@ -15,6 +15,14 @@ export const WARES_CACHE_TTL_MS = 300_000;
 export const SIBLING_FETCH_TIMEOUT_MS = 6_000; // torosol.fun answers in ~5.7s cold; 2.5s marked live origins unreachable
 export const SIBLING_LKG_TTL_MS = 60 * 60_000; // 60m generous SWR LKG grace across sibling deploys/RPC blips (#775)
 export const CLOSED_PROGRAM_BLOCKLIST = "62c8kgj1";
+// Programs closed on chain Dec 29 2026 (ProgramData gone). A sibling game whose
+// legs name one of these as their programId cannot run, whatever its feed says.
+export const CLOSED_LEG_PROGRAM_IDS: ReadonlySet<string> = new Set([
+  "62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP",
+  "Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K",
+  "ETZVHjJsKTN6xdByfuEmaNmxmYDzpp8LmiTzpNqX4AnQ",
+  "EXne81o5kv69hVrGShNzj5QqEXNTJ2m9W2tWRYGxB2TY",
+]);
 export const WRAP_LAUNCHPAD_URL = "https://torosol.fun/wrap";
 export const WRAP_PROGRAM_ALT_ID = "62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP";
 export const SANCTUM_SP12_PROGRAM_ID = "SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY";
@@ -697,6 +705,17 @@ export function buildHolosolNativeGames(ctx: HolosolNativeArenaContext): ArenaGa
  * Arena does not pass that on: negative EV, a chain that has not mined past genesis,
  * or a product site the feed itself reports as down all read as not playable.
  */
+/** True when any nested key named exactly "programId" names a closed program. */
+export function hasClosedProgramLeg(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((v) => hasClosedProgramLeg(v, depth + 1));
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (k === "programId" && typeof v === "string" && CLOSED_LEG_PROGRAM_IDS.has(v.trim())) return true;
+    if (v && typeof v === "object" && hasClosedProgramLeg(v, depth + 1)) return true;
+  }
+  return false;
+}
+
 export function siblingGameBlockedReason(
   gameId: string,
   raw: Record<string, unknown>,
@@ -704,6 +723,7 @@ export function siblingGameBlockedReason(
 ): string | null {
   const playClass = classifyPlayClass(gameId, raw.category, raw.playClass);
   if (playClass !== "capital_game") return null;
+  if (hasClosedProgramLeg(raw)) return "closed-program-leg";
   if (expectedValueBps !== null && expectedValueBps < 0) return "negative-ev";
   const st =
     raw.activeGameState && typeof raw.activeGameState === "object" && !Array.isArray(raw.activeGameState)
