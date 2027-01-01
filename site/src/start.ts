@@ -106,7 +106,7 @@ const sharedScript = String.raw`
     $("notice").classList.toggle("error",error);
   };
   const slot = {jsonrpc:"2.0",id:1,method:"getSlot",params:[]};
-  const example = {model:"aichat/auto",messages:[{role:"user",content:"Explain a Solana slot in one sentence."}],max_tokens:512};
+  const example = {model:"Qwen/Qwen3.5-0.8B",messages:[{role:"user",content:"Explain a Solana slot in one sentence."}],max_tokens:512};
   const copies = {};
   function showKey(data, trial) {
     const url = new URL(data.rpcUrl || data.sessionUrl);
@@ -114,7 +114,7 @@ const sharedScript = String.raw`
     if (url.origin !== "https://holosol.xyz" || !/^hs_[A-Za-z0-9_-]{8,80}$/.test(token) || url.pathname !== "/s/"+token) throw new Error("Invalid key response");
     const rpc = "https://holosol.xyz/s/" + token;
     const json = " -H 'Content-Type: application/json' -d '";
-    example.max_tokens = trial ? 512 : 2048;
+    example.max_tokens = 512;
     Object.assign(copies, {key:token,endpoint:rpc,base:rpc+"/evm/base",
       rpc:"curl -sS "+rpc+json+JSON.stringify(slot)+"'",
       ai:"curl -sS https://aichat.fyi/v1/chat/completions -H 'X-Holosol-Session: "+token+"'"+json+JSON.stringify(example)+"'"});

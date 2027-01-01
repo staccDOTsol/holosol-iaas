@@ -196,7 +196,7 @@ test("agent docs show one shared balance and a usable hosted Qwen request", () =
     expect(doc).toContain("Heavier RPC methods cost more");
     const example = doc.match(/curl -fsS https:\/\/aichat\.fyi\/v1\/chat\/completions[^]+? -d '([^']+)'/);
     expect(example?.[0]).toContain('"X-Holosol-Session: $HOLOSOL_KEY"');
-    expect(JSON.parse(example![1])).toMatchObject({ model: "staccs/Qwen3.5-9B-Ablit-Qwencoin-GGUF", max_tokens: 128 });
+    expect(JSON.parse(example![1])).toMatchObject({ model: "Qwen/Qwen3.5-0.8B", max_tokens: 128 });
   }
   const html = buildPricingMcpAppHtml();
   expect(html).toContain('aria-pressed="true" data-id="try"');

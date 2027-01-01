@@ -253,7 +253,7 @@ export function buildOpenRpcDocument(chainSlug?: string) {
 
 export const HOSTED_CHAT = {
   endpoint: "https://aichat.fyi/v1/chat/completions",
-  model: "staccs/Qwen3.5-9B-Ablit-Qwencoin-GGUF",
+  model: "Qwen/Qwen3.5-0.8B",
   creditsPerCall: 2,
 } as const;
 
