@@ -153,6 +153,8 @@ export interface BridgeQuoteResponse {
   winner: "relay" | "debridge" | null;
   bestRoute: BridgeRouteQuote | null;
   routes: BridgeRouteQuote[];
+  comparisonComplete: boolean;
+  missingProviders: Array<BridgeRouteQuote["provider"]>;
   broadcast: false;
   note: string;
 }
@@ -559,6 +561,8 @@ export async function computeCrossChainBridgeQuote(
   });
 
   const bestRoute = validRoutes[0] ?? null;
+  const missingProviders = routes.filter((r) => !validRoutes.includes(r)).map((r) => r.provider);
+  const comparisonComplete = missingProviders.length === 0;
 
   return {
     ok: true,
@@ -576,9 +580,14 @@ export async function computeCrossChainBridgeQuote(
       winner: bestRoute ? bestRoute.provider : null,
       bestRoute,
       routes,
+      comparisonComplete,
+      missingProviders,
       broadcast: false,
       note:
-        "Unsigned bridge transaction / calldata only (never signed or broadcast by Holosol). Compare Relay.link vs deBridge DLN net output before signing.",
+        "Unsigned bridge transaction / calldata only (never signed or broadcast by Holosol). Compare Relay.link vs deBridge DLN net output before signing." +
+        (comparisonComplete
+          ? ""
+          : ` No usable quote from ${missingProviders.join(", ")}, so this is not a full comparison. Check that route before signing.`),
     },
   };
 }
